@@ -128,6 +128,9 @@ def _video(folder: Path) -> Path:
     for name in ("source-1080.mp4", "source.mp4"):
         if (folder / name).is_file():
             return folder / name
+    others = sorted(folder.glob("*.mp4"))
+    if others:
+        return others[0]
     link = folder / "source.txt"
     if not link.is_file():
         raise FileNotFoundError(f"{folder} 里没有视频，也没有 source.txt")

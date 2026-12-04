@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
@@ -37,7 +38,7 @@ from video2score.tab import (
     vote_frets,
 )
 from video2score.tabrhythm import multirest_digits, read_multirest, read_tab_rhythm, time_signature
-from video2score.tidy import geometry, has_multirest
+from video2score.tidy import geometry, has_multirest, simile_mark
 
 # 空弦音高（MIDI），第 1 弦（最细、音最高）在前。
 TUNINGS = {
@@ -259,6 +260,7 @@ def read_job(job_dir: Path, progress: Callable[[str], None] | None = None) -> li
     _notes_from_heads(measures, score_marks(job_dir))
     digits: list[list[np.ndarray]] = []
     rests: list[bool] = []
+    similes: list[int] = []
     for record in library:
         clean = read_gray(job_dir / record["image"])
         spacing = float(record["spacing"])
@@ -267,10 +269,14 @@ def read_job(job_dir: Path, progress: Callable[[str], None] | None = None) -> li
         if clean is None:
             digits.append([])
             rests.append(False)
+            similes.append(0)
             continue
         digits.append(multirest_digits(clean, top, spacing, bars))
         geo = geometry(record["staff_top"], tuple(record["lines"]), record["layout"], record["kind"], spacing, bars[0], bars[1])
-        rests.append(has_multirest((255.0 - clean.astype(np.float32)) / 255.0, geo))
+        ink = (255.0 - clean.astype(np.float32)) / 255.0
+        rests.append(has_multirest(ink, geo))
+        similes.append(simile_mark(ink, geo))
+    _copy_similes(measures, similes)
     _expand_multirests(measures, library, digits, rests)
     return _drop_held_tail(measures)
 
@@ -571,7 +577,7 @@ def _vote_bends(readings: list[list[tuple[float, float]]], spacing: float) -> li
     for cluster in clusters:
         if len(cluster) * 2 > len(readings):
             amounts = [amount for _x, amount in cluster]
-            out.append((float(np.median([x for x, _a in cluster])), max(set(amounts), key=amounts.count)))
+            out.append((float(np.median([x for x, _a in cluster])), max(amounts, key=amounts.count)))
     return out
 
 
@@ -1037,7 +1043,11 @@ def _link_ties(measures: list[ScoreMeasure]) -> None:
                     measure.issues.append("TAB 没读到、五线谱上没有延音弧线：按前一个音补成重复音")
                 else:
                     if not note.frets:
-                        note.frets = [replace(fret, paren=True) for fret in previous.frets]
+                        # TAB 上没印数字的延音：前一个音后面的斜线、弧线是前一个音的，不抄过来。
+                        note.frets = [
+                            replace(fret, paren=True, slide=None, slide_next=False, slide_x=None, arc=None, arc_next=False, slur_next=False, legato=False)
+                            for fret in previous.frets
+                        ]
                     previous.tie_to_next = True
             previous = note
 
@@ -1191,6 +1201,7 @@ def _tie_arcs(images: list[np.ndarray], staff, notes: list[ScoreNote]) -> None:
     if not pairs:
         return
     strokes_list = []
+    loose = []
     for image in images:
         # 延音线只有一像素粗，抗锯齿后偏灰：门槛放宽一些。
         ink = (image < 170).astype(np.uint8)
@@ -1199,6 +1210,7 @@ def _tie_arcs(images: list[np.ndarray], staff, notes: list[ScoreNote]) -> None:
         # 谱线只有一两像素粗，只抹线上那一行和上下各一行：贴着谱线走的弧线中段比它粗，还能留下一截。
         band = np.zeros_like(ink)
         crossing = np.zeros_like(ink)
+        touching = np.zeros_like(ink)
         for line in staff.lines:
             row = int(round(line))
             band[max(0, row - 1) : row + 2] = 1
@@ -1207,15 +1219,25 @@ def _tie_arcs(images: list[np.ndarray], staff, notes: list[ScoreNote]) -> None:
                 above = cv2.dilate(ink[row - 2 : row - 1], np.ones((1, 5), np.uint8))
                 below = cv2.dilate(ink[row + 2 : row + 3], np.ones((1, 5), np.uint8))
                 crossing[max(0, row - 1) : row + 2] = above & below
-        lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (length, 1))) & band & (1 - crossing)
+                touching[max(0, row - 1) : row + 2] = above | below
+        long = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (length, 1))) & band
+        lines = long & (1 - crossing)
         tall = max(9, int(round(1.2 * spacing)))
         stems = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, tall)))
         # 实心符头也抹掉（再往外扩一像素）：小的延音弧线紧贴着符头，不抹会连成一块。
         size = max(3, int(round(0.4 * spacing)))
         heads = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size)))
+        # 弧线底部压在谱线上时，弧线加谱线也有半个线距厚，开运算会留下一条扁长块：不到 0.55 个线距高的不是符头，不抹。
+        count, labels, stats, _centroids = cv2.connectedComponentsWithStats(heads, connectivity=8)
+        flat = [index for index in range(1, count) if stats[index][cv2.CC_STAT_HEIGHT] < 0.55 * spacing]
+        if flat:
+            heads[np.isin(labels, flat)] = 0
         heads = cv2.dilate(heads, np.ones((3, 3), np.uint8))
         strokes = cv2.subtract(cv2.subtract(cv2.subtract(ink, lines), stems), heads)
         strokes_list.append(strokes)
+        # 弧线顶（底）顺着谱线走一段时，只从一边贴着谱线，按上面的抹法会断成三截：另存一份只抹两边都没墨的谱线，
+        # 前面每帧都没找到时再看（一律这样抹会让别的弧线连上谱线残段、量不准弯度）。
+        loose.append(cv2.subtract(cv2.subtract(cv2.subtract(ink, long & (1 - touching)), stems), heads))
     # 只用第一帧看两个音中间有没有别的竖笔（升降号、别的音的符干）：有的话那儿挤，弧线常画走样（括号里的音、V 形连线），不下结论。
     first_ink = (images[0] < 128).astype(np.uint8)
     tall = max(9, int(round(1.2 * spacing)))
@@ -1230,7 +1252,7 @@ def _tie_arcs(images: list[np.ndarray], staff, notes: list[ScoreNote]) -> None:
         if between.size and between.any():
             continue
         found = False
-        for strokes in strokes_list:
+        for strokes in strokes_list + loose:
             x0c, x1c = max(0, x0), min(strokes.shape[1], x1)
             if x1c - x0c < 3:
                 continue
@@ -1313,7 +1335,22 @@ def _settle_meters(measures: list[ScoreMeasure]) -> None:
                 measure.notes, reason = fixed
                 measure.issues.append(f"时值 {total} 超出拍号 {current}，按拍号修正：{reason}")
                 total = current
-        if measure.notes and total < current:
+        last = measure.notes[-1] if measure.notes else None
+        longer = next((piece for piece in _REST_PIECES[:3] if last is not None and piece[0] == last.duration + current - total), None)
+        if (
+            total < current
+            and longer is not None
+            and not last.rest
+            and last.frets
+            and all(fret.dead for fret in last.frets)
+            and last.duration == Fraction(1, 4)
+            and not last.dots
+            and last.tuplet is None
+        ):
+            # X 形符头分不出四分和二分（GP 画得一样）：小节最后一个四分闷音，补上缺的时值正好成二分（附点二分、全音符），就是它长，不补休止。
+            last.duration, last.kind, last.dots = longer
+            measure.issues.append(f"时值不足 {total}，最后的闷音按 {longer[0]} 算")
+        elif measure.notes and total < current:
             measure.notes.extend(_rest_notes(current - total))
             measure.issues.append(f"时值不足 {total}，补了休止")
         elif total > current:
@@ -1474,6 +1511,18 @@ def _expand_multirests(
             measures[index].rests_after = count - 1
         else:
             measures[index].issues.append("合并休止没有展开：下一格的号没有旁证，印的小节数也没读出来")
+
+
+def _copy_similes(measures: list[ScoreMeasure], similes: list[int]) -> None:
+    """小节反复记号（% 重复前一小节，// 重复前两小节，见 tidy.simile_mark）：照抄前面那一（两）格的音和拍号。
+    格上读出来的音是记号笔画误读的，不要。"""
+    # shortcut: 按格数往前数，前面隔着合并休止（一格代表几小节）时会抄错；真遇到再按展开后的小节数数。
+    for index, lag in enumerate(similes):
+        if lag and index >= lag:
+            source = measures[index - lag]
+            measures[index].notes = deepcopy(source.notes)
+            measures[index].meter = source.meter
+            measures[index].issues = []
 
 
 def _number_near(measures: list[ScoreMeasure], silent: list[bool], settled: set[int], index: int) -> int | None:
@@ -1784,7 +1833,7 @@ def _stems(
         if value == "end" and group:
             directions = [stems[i] for i in group if stems[i]]
             if directions:
-                common = max(set(directions), key=directions.count)
+                common = max(directions, key=directions.count)  # 平票取组里靠前的音，不看集合的哈希顺序
                 for i in group:
                     stems[i] = common
             group = []

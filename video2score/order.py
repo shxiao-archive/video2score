@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import itertools
 from collections import Counter
 from dataclasses import dataclass
 
@@ -46,7 +47,7 @@ def arrange(slots: list[Slot]) -> tuple[list[Slot], Summary]:
         readings = _read_all(slots, adapted_bank(samples))
         _vote_all(slots, readings)
     slots, split = _split(slots, readings)
-    misread_first = _clear_late_first(slots)
+    misread_first = _clear_late_first(slots) + _clear_twin_numbers(slots)
     # 先按号排好，追踪收重的两份才会挨在一起，再合并。
     slots, moved, misread = _reorder(slots)
     slots, merged, cleared = _merge(slots)
@@ -81,6 +82,44 @@ def _clear_late_first(slots: list[Slot]) -> int:
             slot.number, slot.number_score = None, 0.0
             cleared += 1
     return cleared
+
+
+def _clear_twin_numbers(slots: list[Slot]) -> int:
+    """同一帧同一行里一起露面、左右隔开的两格是两个小节，号不会一样：把握小的那个是误读（3 读成 1），清掉。
+
+    不清的话最长递增子序列可能挑中误读的那份当骨架，真的那份反被当误读清掉，前面的小节跟着被当成多余的删掉。
+    """
+    by_number: dict[int, list[Slot]] = {}
+    for slot in slots:
+        if slot.number is not None:
+            by_number.setdefault(slot.number, []).append(slot)
+    cleared = 0
+    for group in by_number.values():
+        for a, b in itertools.combinations(group, 2):
+            if a.number is None or b.number is None or not _apart(a, b):
+                continue
+            loser = b if a.number_score >= b.number_score else a
+            loser.number, loser.number_score = None, 0.0
+            cleared += 1
+    return cleared
+
+
+def _apart(a: Slot, b: Slot) -> bool:
+    """a、b 至少在两帧里一起看到过，每帧都在同一行、左右不重叠，号是各自读出来的。
+    只有一帧的不算：翻页、滚动那一帧追踪可能把同一小节接到了旁边的位置上。
+    不同行的不算：翻页时行尾截断的小节会在下一行开头再印一遍，是同一小节。
+    这一帧两格读数（号和把握）一模一样的不算：行首谱号、调号被当成小节线切下来的一截，和后面那截是同一小节，号是同一处读的。"""
+    seen = {item.frame: item for item in a.observations}
+    apart = 0
+    for item in b.observations:
+        other = seen.get(item.frame)
+        if other is None or other.row != item.row:
+            continue
+        if item.number is not None and (other.number, other.number_score) == (item.number, item.number_score):
+            continue
+        if other.right <= item.left or item.right <= other.left:
+            apart += 1
+    return apart >= 2
 
 
 def _clear_outliers(slots: list[Slot]) -> int:
@@ -307,8 +346,13 @@ def _drop_redundant(slots: list[Slot]) -> tuple[list[Slot], int]:
     （占几个号要等读出它印的小节数才知道："2" 只占两个号，后面那一小节还是空着的）。
     去掉时先去长相和两边对得上的，再去出现帧数少的。
     """
-    numbered = [index for index, slot in enumerate(slots) if slot.number is not None]
-    drop: set[int] = set()
+    # 最后几格有号、却比前一格早出现很久：谱按顺序露出来，结尾的小节不会先露面。是前面某一小节收重的一份、
+    # 号读大了才排到最后（68 读成 118，还会空出一串号被补成空小节），去掉。
+    tail = len(slots)
+    while tail >= 2 and slots[tail - 1].number is not None and slots[tail - 1].first_seconds + _LATE < slots[tail - 2].first_seconds:
+        tail -= 1
+    drop: set[int] = set(range(tail, len(slots)))
+    numbered = [index for index, slot in enumerate(slots[:tail]) if slot.number is not None]
     if numbered:
         drop.update(_leading_surplus(slots, numbered[0]))
         # 最后一个有号槽位后面的无号槽位：比它早出现很久的不会是结尾的小节（谱是按顺序露出来的），
@@ -538,6 +582,16 @@ def _together(a: Slot, b: Slot) -> bool:
     return not {item.frame for item in a.observations}.isdisjoint(item.frame for item in b.observations)
 
 
+def _shown_before(a: Slot, b: Slot) -> bool | None:
+    """同一帧里 a 排在 b 前面（上一行，或同一行的左边）。没在同一帧里一起看到过返回 None。"""
+    seen = {item.frame: item for item in a.observations}
+    for item in b.observations:
+        other = seen.get(item.frame)
+        if other is not None:
+            return (other.row, other.left) < (item.row, item.left)
+    return None
+
+
 def _same_or_extra(read: int, number: int) -> bool:
     """读数就是这个号，或者只是在前后多读出一位（旁边的笔画被当成了数字）。"""
     text, want = str(read), str(number)
@@ -592,6 +646,13 @@ def _reorder(slots: list[Slot]) -> tuple[list[Slot], int, int]:
         # 比骨架上最大的号还大出一截：没有后一小节可比时间，多半是误读（181 读成 811），不能挪到最后。
         beyond = following is None and bool(spine_times) and number > spine_times[-1][0] + _BEYOND
         too_late = too_late or beyond
+        # 同一帧里排在骨架上某格后面（右边、下一行）的，号比它大；排在前面的比它小。对不上是误读（148 读成 142）。
+        disordered = any(
+            (shown := _shown_before(slots[other], slot)) is not None and (slots[other].number >= number if shown else slots[other].number <= number)
+            for other in spine
+            if abs(other - index) <= _MERGE_REACH * 2
+        )
+        too_late = too_late or disordered
         if number not in taken and slot.number_score >= CONFIDENT and not inside_rest and not too_late:
             blocks.append((float(number), [slot]))
             taken.add(number)

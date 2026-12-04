@@ -253,6 +253,40 @@ def has_multirest(ink: np.ndarray, geo: Geometry) -> bool:
     return long_rows >= max(4, int(round(0.35 * geo.spacing)))
 
 
+def simile_mark(ink: np.ndarray, geo: Geometry) -> int:
+    """小节反复记号：一格里是 %（重复前一小节）返回 1，是骑在小节线上的 //（重复前两小节）的一半返回 2，都不是返回 0。
+
+    记号是一道从左下到右上的粗斜杠（加两个点），每组谱线（五线谱、TAB）中间都画一个，横向位置相同。
+    腐蚀掉 0.2 个线距后（谱线、小节线、符干、细滑音线都没了），找高 1.5 个线距以上、斜 35°～65° 的块；
+    贴着左右小节线的是 //（另一半在相邻那格），否则是 %。
+    """
+    size = max(2, int(round(0.2 * geo.spacing)))
+    solid = cv2.erode((ink >= 0.5).astype(np.uint8), np.ones((size, size), np.uint8))
+    width = geo.right - geo.left
+    centers: list[float] = []
+    for ys, _is_tab in geo.groups:
+        band = solid[max(0, int(ys[0])) : int(ys[-1]) + 1, geo.left : geo.right + 1]
+        count, labels, stats, _centroids = cv2.connectedComponentsWithStats(band)
+        found = None
+        for label in range(1, count):
+            x, _y, w, h, _area = stats[label]
+            if h < 1.5 * geo.spacing or w < geo.spacing:
+                continue
+            rows, cols = np.nonzero(labels == label)
+            dx, dy = cols - cols.mean(), rows - rows.mean()
+            angle = np.degrees(0.5 * np.arctan2(2 * (dx * dy).mean(), (dx * dx).mean() - (dy * dy).mean()))
+            if -65 <= angle <= -35:
+                found = x + w / 2
+                break
+        if found is None:
+            return 0
+        centers.append(found)
+    if not centers or max(centers) - min(centers) > geo.spacing:
+        return 0
+    edge = 1.5 * geo.spacing
+    return 2 if min(centers) < edge or max(centers) > width - edge else 1
+
+
 def _is_bold(mask: np.ndarray, spacing: float) -> bool:
     """粗体的块：够高，腐蚀掉 0.15 个线距以后还剩三成以上的墨（细的文字、插画线条剩不了多少）。"""
     if mask.shape[0] < 0.8 * spacing:

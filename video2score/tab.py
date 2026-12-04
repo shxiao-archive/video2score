@@ -1376,13 +1376,13 @@ def vote_frets(readings: list[list[FretNote]], spacing: float) -> list[FretNote]
         best = max(members, key=lambda note: note.score)
         paren = sum(note.paren for _f, note in cluster) * 2 > len(cluster)
         slides = [note.slide for _f, note in cluster if note.slide]
-        slide = max(set(slides), key=slides.count) if len(slides) * 2 >= len(cluster) else None
+        slide = max(slides, key=slides.count) if len(slides) * 2 >= len(cluster) else None
         slide_next = slide is not None and sum(note.slide_next for _f, note in cluster) * 2 >= len(cluster)
         ins = [note.slide_in for _f, note in cluster if note.slide_in]
-        slide_in = max(set(ins), key=ins.count) if len(ins) * 2 >= len(cluster) else None
+        slide_in = max(ins, key=ins.count) if len(ins) * 2 >= len(cluster) else None
         small = sum(note.small for _f, note in cluster) * 2 > len(cluster)
         arcs = [note.arc for _f, note in cluster if note.arc]
-        arc = max(set(arcs), key=arcs.count) if len(arcs) * 2 >= len(cluster) else None
+        arc = max(arcs, key=arcs.count) if len(arcs) * 2 >= len(cluster) else None
         dead = sum(note.dead for _f, note in cluster) * 2 > len(cluster)
         voted.append(
             FretNote(
@@ -1448,7 +1448,11 @@ def mark_arcs(image: np.ndarray, staff: TabStaff, notes: list[FretNote], bars: t
                 continue
             window = cleaned[y0:y1, left:right].astype(bool)
             for x0, x1 in _arcs(window, side, spacing):
-                covered = [note for note in row if left + x0 - 0.6 * spacing <= note.x <= left + x1 + 0.6 * spacing]
+                # 弧线两头常落在数字旁边、不压着数字中心：按数字的左右边算罩没罩住。
+                covered = [note for note in row if note.right >= left + x0 - 0.6 * spacing and note.left <= left + x1 + 0.6 * spacing]
+                # 一直伸到右边小节线的：连到下一小节同一根弦上的音（_link_arcs 跨小节往后找）。
+                if covered and x1 >= window.shape[1] - 0.5 * spacing:
+                    covered.append(covered[-1])
                 for first, _second in zip(covered, covered[1:]):
                     if first.slide_next:
                         first.slur_next = True

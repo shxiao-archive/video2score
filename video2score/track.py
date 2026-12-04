@@ -320,6 +320,8 @@ def _match_motion(
         expected = 0
         # 两边都读出了号（读得不太准也算）的配对里，号一样的和不一样的各几对。
         agree = disagree = 0
+        # 位置、长相都对上，号却读得很准又不一样（numbers_conflict）的配对：不算进 support，单独数。
+        refuted = 0
         used: set[int] = set()
         for b in new:
             left = b.left - dx
@@ -330,11 +332,13 @@ def _match_motion(
             for position, a in enumerate(old):
                 if position in used:
                     continue
+                if abs(a.left - left) <= tol_x and abs(a.top - top) <= tol_y and same_measure(a, b) and numbers_conflict(a, b):
+                    refuted += 1
+                    continue
                 if (
                     abs(a.left - left) <= tol_x
                     and abs(a.top - top) <= tol_y
                     and same_measure(a, b)
-                    and not numbers_conflict(a, b)
                     # 画面没动时不拿槽位的号去否：静止时光标压着号，180 也会读成 130、把握 0.74。
                     and (still or not slot_conflict(previous_slots[position], b))
                 ):
@@ -365,6 +369,10 @@ def _match_motion(
         # 画面没动时要更硬的证据：三对以上读出的号全不一样（整页翻过去，小节线恰好落在原处、节奏型又一样）。
         # 光标压着号只会读错一两个，其余还对得上。
         if disagree >= 2 and disagree > agree and (not still or (disagree >= 3 and agree == 0)):
+            continue
+        # 号很小、大多读不出来时（一行四小节、整行换成一模一样的反复，小节线落在原处），常常只有一格读准了号。
+        # 有一格读得很准又不一样、没有一格读出一样的号：也是换了一行。
+        if still and refuted and agree == 0:
             continue
         # 谱是往左、往上走的。往回走的位移只在没有别的解释时才用。
         # 然后对上的越多越好，小节号冲突的越少越好（音符一样的相邻小节靠它分开）；

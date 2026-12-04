@@ -868,8 +868,10 @@ def _rest(
     centre_x: float,
     duration: Fraction,
 ) -> Event:
-    """休止符，右边一个线距内、上半截高度上有个小圆点就是附点休止。"""
-    x0, x1 = x + width, x + width + int(round(1.0 * spacing))
+    """休止符，右边一个线距内、上半截高度上有个小圆点就是附点休止。
+    全休止、二分休止看一个半线距：GP 的二分休止附点离得远，右缘到 1.2 个线距；别的休止符看这么远会碰上后面音符的笔画。"""
+    reach = 1.5 if duration >= Fraction(1, 2) else 1.0
+    x0, x1 = x + width, x + width + int(round(reach * spacing))
     y0, y1 = max(0, y - int(round(0.4 * spacing))), y + max(int(round(0.8 * spacing)), height // 2)
     patch = ink[y0:y1, x0:x1].astype(np.uint8)
     dots = 0
@@ -981,6 +983,17 @@ def _apply_tuplets(
         # 小节号印在谱表上方、小节线旁边（左边是本小节的号，可能往右排到 5.5 个线距；右边露出下一小节的号）。
         above = y + height / 2.0 < lines[0]
         if above and (cx < bars[0] + 5.5 * spacing or cx > bars[1] - 2.5 * spacing):
+            continue
+        # 行首小节的号排在谱号、调号后面，离小节线可能十来个线距。连音数字只有一位：左右紧挨着一样高、不比数字宽的块，是小节号的一位（连音括号也一样高，但宽得多）。
+        # shortcut: 一位数的小节号（2～9）排在行首调号后面时还会当成连音，真遇到再按"和本行别的小节号同高"判断。
+        if above and any(
+            other != index
+            and 0.6 * spacing <= stats[other, 3] <= 1.6 * spacing
+            and stats[other, 2] <= 1.2 * spacing
+            and abs(stats[other, 1] + stats[other, 3] / 2.0 - (y + height / 2.0)) < 0.3 * spacing
+            and min(abs(int(stats[other, 0]) - (x + width)), abs(x - int(stats[other, 0] + stats[other, 2]))) < 0.6 * spacing
+            for other in range(1, count)
+        ):
             continue
         # 左右 3 个线距内有一个音的符头离它 1.5~5.5 个线距就行；但正底下（1 个线距内）有符头贴着它的不算
         # （那是别的记号）。旁边一组符干朝下的音，符头可能就在数字斜下方，不能拿最近的那个一票否决。
