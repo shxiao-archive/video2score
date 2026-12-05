@@ -136,13 +136,10 @@ def read_staff_rhythm(
     heads = [head for head in heads if _ledgered(ink, head, lines, spacing)]
     for head in heads:
         event = _head_event(no_lines, ink, head, stems, spacing, used, solid, middle=lines[2])
-        if event is None:
-            continue
         if event is not None:
             events.append(event)
     events = _merge_chords(events, spacing)
     _link_beams(solid, events, spacing)
-    events.extend(_whole_notes(no_lines, lines, spacing, used, left_bar, right_bar, events))
     events.extend(_rests(no_lines, lines, spacing, used, left_bar, right_bar, events))
     events.sort(key=lambda event: event.x)
     # 重音记号的细笔画很淡：用浅一些的门槛找。
@@ -783,11 +780,6 @@ def _touching_dot(patch: np.ndarray, head_x: float, spacing: float) -> int:
 def _longest_true_run(values: np.ndarray) -> int:
     runs = _runs(values)
     return max(runs) if runs else 0
-
-
-def _whole_notes(ink, lines, spacing, used, left_bar, right_bar, events) -> list[Event]:
-    """没有符干的空心椭圆：全音符。"""
-    return []
 
 
 def _rests(

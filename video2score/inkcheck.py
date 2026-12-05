@@ -14,6 +14,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from video2score.clean import _strokes as strokes
 from video2score.images import read_gray
 from video2score.tidy import geometry
 
@@ -79,13 +80,6 @@ def check_measure(clean: np.ndarray, frames: list[np.ndarray], record: dict) -> 
     total = int(raw.sum() + mine.sum())
     dice = float((raw & grown_mine).sum() + (mine & grown_raw).sum()) / total if total else 1.0
     return lost, dice
-
-
-def strokes(darkness: np.ndarray) -> np.ndarray:
-    """细的深色笔画（和 clean._strokes 一样）：黑顶帽去掉大片的深色背景。"""
-    image = np.clip(darkness, 0, 255).astype(np.uint8)
-    background = cv2.morphologyEx(image, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
-    return cv2.subtract(image, background) >= 90
 
 
 def _region(shape: tuple[int, ...], geo) -> np.ndarray:

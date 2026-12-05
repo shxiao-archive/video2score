@@ -102,7 +102,6 @@ class App:
             raise ValueError("请选择要导出的格式。")
 
         def work(task: Task) -> str:
-            task.say("导出 " + "、".join(wanted) + "……")
             self._export(task, job, wanted, strict=True)
             return job.name
 
@@ -119,9 +118,9 @@ class App:
         from video2score.jobs import save_manifest
         from video2score.run import export_score
 
-        manifest = _manifest(job)
         if not wanted:
             return
+        manifest = _manifest(job)
         if not (job / "score.musicxml").is_file():
             task.error = manifest.get("error") or "这首只认出了五线谱（没有 TAB），还不能导出 MusicXML 和 Guitar Pro 文件。"
             return

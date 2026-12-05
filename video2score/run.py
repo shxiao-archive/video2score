@@ -506,6 +506,9 @@ def rewrite_pdf(job_dir: Path, link: str | None = None) -> Path:
         )
         for record in library
     ]
+    missing = [record["image"] for record, item in zip(library, cleaned) if item.image is None]
+    if missing:
+        raise RuntimeError(f"小节图缺失或损坏：{'、'.join(missing[:5])}")
     path = job_dir / "score.pdf"
     prefix = read_gray(job_dir / _PREFIX) if (job_dir / _PREFIX).is_file() else None
     pages = write_score_pdf(path, cleaned, [record.get("number") for record in library], title, prefix, artist, credit)

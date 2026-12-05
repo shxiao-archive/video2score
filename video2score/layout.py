@@ -134,7 +134,7 @@ def _with_number(row: np.ndarray, number: int | None, x: int) -> np.ndarray:
     canvas = np.full((row.shape[0] + band, row.shape[1]), 255, np.uint8)
     canvas[band:] = row
     if number is not None:
-        from PIL import Image, ImageDraw, ImageFont
+        from PIL import Image, ImageDraw
 
         picture = Image.fromarray(canvas)
         font = _number_font()

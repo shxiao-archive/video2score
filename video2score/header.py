@@ -164,10 +164,11 @@ def _header_end(measure: CleanMeasure) -> int | None:
         size = max(2, int(round(0.2 * spacing)))
         bold_columns = cv2.erode(symbols, np.ones((size, size), np.uint8))[:, start + first[0] : start + first[1]].any(axis=0)
         columns_hit = np.flatnonzero(bold_columns)
-        if columns_hit.size:
+        lo = int(round(0.3 * spacing))
+        # 第一段比 lo 还窄时 counts[lo:hi] 是空的，argmin 会报错：不切。
+        if columns_hit.size and first[1] - first[0] > lo:
             # 在字母和拍号之间墨最少的那一列切开（拍号数字左边的细笔画不算粗体，不能只按粗体切）。
             counts = symbols[:, start + first[0] : start + first[1]].sum(axis=0)
-            lo = int(round(0.3 * spacing))
             hi = max(lo + 1, int(columns_hit[0]))
             end = first[0] + lo + int(np.argmin(counts[lo:hi]))
         return start + end + max(2, int(round(0.2 * spacing)))

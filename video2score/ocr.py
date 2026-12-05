@@ -14,7 +14,7 @@ import cv2
 import numpy as np
 
 from video2score.measures import HEAD_LABEL_LEFT, LABEL_LEFT, Measure
-from video2score.numbers import _DIGIT_BANKS, _fit_glyph, _glyph_corr, corr_all
+from video2score.numbers import _DIGIT_BANKS, _fit_glyph, corr_all
 
 # 本机字体里常见的谱面字体。找不到的跳过。
 _FONT_DIRS = (

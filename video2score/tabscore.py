@@ -229,7 +229,7 @@ def read_job(job_dir: Path, progress: Callable[[str], None] | None = None) -> li
         # 没选乐器：6 条线以上的 TAB 当吉他（高音谱号），否则贝斯（低音谱号）。
         bass = next((len(tab.lines) < 6 for _record, _images, tab, _staff, _clean in loaded if tab), True)
     opening = _opening_key(loaded, bass)
-    bank = adapted_tab_bank([(images[0], tab, tuple(record["bars"])) for record, images, tab, _staff, _clean in loaded if tab])
+    bank = adapted_tab_bank([(images[0], tab, tuple(record["bars"])) for record, images, tab, _staff, _clean in loaded if tab and images])
     candidates = []
     for index, ((record, images, tab, staff, clean), start) in enumerate(zip(loaded, starts)):
         if index % 10 == 0:
@@ -420,9 +420,9 @@ def _read_measure(
     """
     bars = tuple(record["bars"])
     number = record.get("number")
+    if tab is None or not images:
+        return [(1, ScoreMeasure(number, [], Fraction(1), 4, issues=["没有 TAB" if images else "小节图读不出"]))]
     image = images[0]
-    if tab is None:
-        return [(1, ScoreMeasure(number, [], Fraction(1), 4, issues=["没有 TAB"]))]
     readings = [read_frets(frame, tab, bank, bars=bars) for frame in images]
     frets = vote_frets(readings, tab.spacing)
     if clean is not None and clean.shape == image.shape:
@@ -903,14 +903,13 @@ def _notes_from_heads(measures: list[ScoreMeasure], marks: Marks) -> None:
             previous_sounding[id(note)] = last
             if not note.rest and not note.grace and note.frets:
                 last = note
-    for measure, fifths in zip(measures, keys):
+    for position, (measure, fifths) in enumerate(zip(measures, keys)):
         total = sum((note.duration for note in measure.notes if not note.grace), Fraction(0))
         if total != measure.meter or not measure.notes:
             continue
         strings = measure.strings
         tuning = marks.tuning if marks.tuning and len(marks.tuning) == strings else standard_tuning(strings, marks.bass) or TUNINGS[4]
         bass = marks.bass if marks.bass is not None else min(tuning) < 36
-        position = measures.index(measure)
         neighbours = [
             fret
             for other in measures[max(0, position - 1) : position + 2]

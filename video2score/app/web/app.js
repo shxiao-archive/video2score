@@ -212,7 +212,9 @@ function upload(file) {
       if (event.lengthComputable) $("#upload-status").textContent = `正在载入视频 ${Math.round((event.loaded / event.total) * 100)}%`;
     };
     request.onload = () => {
-      const data = JSON.parse(request.responseText || "{}");
+      // 回来的不是 JSON 时 JSON.parse 会在这里抛出，Promise 永远不结束，"开始转谱"按钮一直灰着。
+      let data = {};
+      try { data = JSON.parse(request.responseText || "{}"); } catch {}
       if (request.status === 200) resolve(data);
       else reject(new Error(data.error || "上传失败"));
     };

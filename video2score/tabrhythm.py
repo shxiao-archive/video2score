@@ -22,7 +22,7 @@ import numpy as np
 
 from video2score.numbers import _fit_glyph, _glyph_corr
 from video2score.ocr import _FONT_DIRS
-from video2score.rhythm import BASE, Event
+from video2score.rhythm import BASE, Event, _runs
 from video2score.tab import Bank, Onset, TabStaff, _render, classify, tab_bank
 
 # 常见的拍号：分子一位数，分母 2、4、8。别的读数多半是背景干扰。
@@ -196,13 +196,6 @@ def _count_flags(ink: np.ndarray, horizontal: np.ndarray, stem: _Stem, spacing: 
         return 0
     runs = [length for length in _runs(attached[:, column]) if length >= 2]
     return min(len(runs), 3)
-
-
-def _runs(profile: np.ndarray) -> list[int]:
-    padded = np.concatenate(([0], profile.astype(np.int8), [0]))
-    diff = np.diff(padded)
-    starts, ends = np.flatnonzero(diff == 1), np.flatnonzero(diff == -1)
-    return list(ends - starts)
 
 
 def _dots(ink: np.ndarray, horizontal: np.ndarray, stem: _Stem, spacing: float) -> int:
