@@ -1589,6 +1589,8 @@ def write_musicxml(
       闷音的 x 符头、延音、连音、滑音、连线、击勾弦、滑入滑出、跳音、装饰音。
     - 第 2 行 TAB（带调弦）：同样的音再写一遍，`dynamics="0"` 不发声，带弦和品。
     """
+    # 下面推闷音的品会改小节里的音：在副本上改，调用方手里的 measures 保持读出来的样子。
+    measures = deepcopy(measures)
     marks = marks or Marks()
     strings = max((measure.strings for measure in measures), default=4)
     tuning = tuning or marks.tuning or standard_tuning(strings, marks.bass) or TUNINGS[4]

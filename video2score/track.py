@@ -301,9 +301,11 @@ def _match_motion(
     tol_x = max(6.0, 0.4 * spacing)
     tol_y = max(4.0, 0.5 * spacing)
     candidates: list[tuple[float, float]] = []
-    for a in old:
-        for b in new:
-            if same_measure(a, b):
+    # 每一对长得像不像只算一次，下面挨个试位移时还要查。
+    alike = [[same_measure(a, b) for b in new] for a in old]
+    for i, a in enumerate(old):
+        for j, b in enumerate(new):
+            if alike[i][j]:
                 candidates.append((float(b.left - a.left), b.top - a.top))
     if not candidates:
         return None
@@ -323,7 +325,7 @@ def _match_motion(
         # 位置、长相都对上，号却读得很准又不一样（numbers_conflict）的配对：不算进 support，单独数。
         refuted = 0
         used: set[int] = set()
-        for b in new:
+        for j, b in enumerate(new):
             left = b.left - dx
             top = b.top - dy
             if not _was_visible(previous, left, left + b.width, top, tol_y):
@@ -332,13 +334,13 @@ def _match_motion(
             for position, a in enumerate(old):
                 if position in used:
                     continue
-                if abs(a.left - left) <= tol_x and abs(a.top - top) <= tol_y and same_measure(a, b) and numbers_conflict(a, b):
+                if abs(a.left - left) <= tol_x and abs(a.top - top) <= tol_y and alike[position][j] and numbers_conflict(a, b):
                     refuted += 1
                     continue
                 if (
                     abs(a.left - left) <= tol_x
                     and abs(a.top - top) <= tol_y
-                    and same_measure(a, b)
+                    and alike[position][j]
                     # 画面没动时不拿槽位的号去否：静止时光标压着号，180 也会读成 130、把握 0.74。
                     and (still or not slot_conflict(previous_slots[position], b))
                 ):

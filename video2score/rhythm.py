@@ -364,7 +364,7 @@ def _check_whole_heads(
         # 靠在符干上的也要量：两道符尾和符干也会围出一个"洞"。
         if hollow:
             scores = [
-                _ring_score(ink, grown, line_rows, hx + dx * spacing, hy + dy * spacing, spacing)
+                _ring_score(ink, grown, line_rows, hx + dx * spacing, hy + dy * spacing, spacing, floor=0.8)
                 for dx in (-0.2, 0.0, 0.2)
                 for dy in (-0.2, 0.0, 0.2)
             ]
@@ -405,12 +405,19 @@ def _hollow_heads_on_stems(
             for dx in np.arange(0.4, 0.8, step):
                 for dy in shifts:
                     cx, cy = x + side * dx * spacing, end + dy * spacing
-                    score = _ring_score(ink, grown, line_rows, cx, cy, spacing)
+                    score = _ring_score(ink, grown, line_rows, cx, cy, spacing, floor=0.85)
                     if score is not None and (best is None or score > best[0]):
                         best = (score, cx, cy)
         if best is not None and best[0] >= 0.85:
             found.append((best[1], best[2], True))
     return found
+
+
+# 椭圆环上 36 个采样点的角度和倾斜（-20°）的正余弦，每次量环都一样，算一次。
+_RING_ANGLES = np.linspace(0, 2 * np.pi, 36, endpoint=False)
+_RING_COS, _RING_SIN = np.cos(_RING_ANGLES), np.sin(_RING_ANGLES)
+_TILT = np.radians(-20.0)
+_TILT_COS, _TILT_SIN = np.cos(_TILT), np.sin(_TILT)
 
 
 def _ring_score(
@@ -421,26 +428,30 @@ def _ring_score(
     cy: float,
     spacing: float,
     inner_ink: np.ndarray | None = None,
+    floor: float | None = None,
 ) -> float | None:
-    """(cx, cy) 处一个稍斜的空心符头有多像：环上有墨的比例减去环里有墨的比例。inner_ink 给了就用它量环里。"""
-    a, b, tilt = 0.58 * spacing, 0.4 * spacing, np.radians(-20.0)
-    angles = np.linspace(0, 2 * np.pi, 36, endpoint=False)
-    xs = cx + a * np.cos(angles) * np.cos(tilt) - b * np.sin(angles) * np.sin(tilt)
-    ys = cy + a * np.cos(angles) * np.sin(tilt) + b * np.sin(angles) * np.cos(tilt)
+    """(cx, cy) 处一个稍斜的空心符头有多像：环上有墨的比例减去环里有墨的比例。inner_ink 给了就用它量环里。
+    floor：调用方只要不低于它的分数。环上的比例已经低于它时分数只会更低，不再量环里，直接返回 None。"""
+    a, b = 0.58 * spacing, 0.4 * spacing
+    xs = cx + a * _RING_COS * _TILT_COS - b * _RING_SIN * _TILT_SIN
+    ys = cy + a * _RING_COS * _TILT_SIN + b * _RING_SIN * _TILT_COS
     xi, yi = np.round(xs).astype(int), np.round(ys).astype(int)
     if xi.min() < 0 or yi.min() < 0 or xi.max() >= ink.shape[1] or yi.max() >= ink.shape[0]:
         return None
     ring = float(grown[yi, xi].mean())
+    if floor is not None and ring < floor:
+        return None
     # 中心那一小块也算进环里：闷音的 X 形符头环上也有墨，但交叉点正好在中心。
     radius = max(1, int(round(0.12 * spacing)))
     inside = ink if inner_ink is None else inner_ink
     centre = inside[int(round(cy)) - radius : int(round(cy)) + radius + 1, int(round(cx)) - radius : int(round(cx)) + radius + 1]
-    inner = centre[~line_rows[int(round(cy)) - radius : int(round(cy)) + radius + 1]].ravel().tolist() if centre.size else []
+    inner = [centre[~line_rows[int(round(cy)) - radius : int(round(cy)) + radius + 1]].ravel()] if centre.size else []
     for scale in (0.2, 0.4):
         px, py = np.round(cx + scale * (xs - cx)).astype(int), np.round(cy + scale * (ys - cy)).astype(int)
         keep = ~line_rows[py]
-        inner.extend(inside[py[keep], px[keep]].tolist())
-    fill = float(np.mean(inner)) if inner else 0.0
+        inner.append(inside[py[keep], px[keep]])
+    samples = np.concatenate(inner)
+    fill = float(samples.mean()) if samples.size else 0.0
     return ring - fill
 
 
@@ -1181,7 +1192,7 @@ def whole_event(
     for step in range(-6, 15):
         cy = staff.top + 0.5 * step * spacing - top
         for dx in np.arange(-0.9, 0.91, 0.1):
-            score = _ring_score(ink, grown, line_rows, x + dx * spacing, cy, spacing, black)
+            score = _ring_score(ink, grown, line_rows, x + dx * spacing, cy, spacing, black, floor=0.85)
             if score is not None and (best is None or score > best[0]):
                 best = (score, x + dx * spacing, cy)
     if best is None or best[0] < 0.85:

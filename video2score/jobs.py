@@ -33,12 +33,15 @@ def check_formats(formats: tuple[str, ...] | list[str]) -> None:
 
 def new_job_dir() -> Path:
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
-    for _ in range(5):
+    # 几个进程同时建作业时，同一秒里可能撞上同一个号：mkdir 本身是原子的，撞了就换个号再试。
+    for _ in range(20):
         job_id = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
         path = JOBS_DIR / job_id
-        if not path.exists():
+        try:
             path.mkdir()
-            return path
+        except FileExistsError:
+            continue
+        return path
     raise RuntimeError("无法创建作业目录。")
 
 

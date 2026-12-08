@@ -110,7 +110,10 @@ def frame_measures(
         x1, y1 = x0 + crop.shape[1], y0 + crop.shape[0]
         box = (x0, y0, x1, y1)
     # 整页视图的谱面框是整张纸：最后一行常常没排满（只剩几个小节），谱线只占纸宽的三四成。
-    systems = find_systems(crop, _PAGE_COVER if page else 0.40)
+    # 灰度、色差下面找谱行、算深浅、找谱带边都要用，这块裁图只算一次。
+    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+    color = chroma(crop)
+    systems = find_systems(crop, _PAGE_COVER if page else 0.40, gray, color)
     if page and len(systems) > 1:
         # 整页视图每一行谱的结构都一样（比如五线谱 + TAB）。最上、最下那行线数比别的行少，是被画面边沿切掉了一截
         # （只露出五线谱或只露出 TAB，符干还会被当成小节线），这一帧不收，等它整行出现。
@@ -119,8 +122,7 @@ def frame_measures(
         systems = [system for index, system in enumerate(systems) if index not in ends or lines[index] == max(lines)]
     if not systems:
         return None
-    darkness, tinted = darkness_map(crop, with_tinted=True)
-    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+    darkness, tinted = darkness_map(crop, with_tinted=True, gray=gray, color=color)
     measures: list[Measure] = []
     for row, system in enumerate(systems):
         upper = (systems[row - 1].bottom + system.top) / 2.0 if row > 0 else 0.0
@@ -396,7 +398,12 @@ def _prefix_patch(
     return patch
 
 
-def darkness_map(rgb: np.ndarray, with_tinted: bool = False):
+def darkness_map(
+    rgb: np.ndarray,
+    with_tinted: bool = False,
+    gray: np.ndarray | None = None,
+    color: np.ndarray | None = None,
+):
     """每个像素有多"像墨"：0 是纸，255 是谱线那么黑。彩色像素（光标、彩色高亮）记 0。
 
     深浅按局部的纸色和谱线色拉伸。谱带后面的插画比纸暗，但比墨浅得多，落到中间值，
@@ -404,8 +411,9 @@ def darkness_map(rgb: np.ndarray, with_tinted: bool = False):
 
     with_tinted 时另外返回彩色像素本来的深浅（其余是 0）：正在播放的小节里音符会变色，
     记成纸就等于这一帧里音符没了。
+    gray、color：调用方算好的这张图的灰度和 chroma（不给就自己算）。
     """
-    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    gray = (cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY) if gray is None else gray).astype(np.float32)
     # 纸色：大窗口里的亮部。墨色：固定按接近黑来算，视频压缩后黑线在 20~70 之间。
     paper = cv2.dilate(gray, np.ones((31, 31), np.uint8))
     paper = cv2.blur(paper, (61, 61))
@@ -413,7 +421,7 @@ def darkness_map(rgb: np.ndarray, with_tinted: bool = False):
     span = cv2.max(paper - ink_level, 40.0)
     value = cv2.divide(paper - gray, span)
     value = np.clip(value * 255.0, 0.0, 255.0).astype(np.uint8)
-    colored = chroma(rgb) > 70
+    colored = (chroma(rgb) if color is None else color) > 70
     # 彩色像素至少记 1，好和不是彩色的像素（0）分开：彩色的纸（高亮框底色）这一帧也不算看到。
     tinted = np.where(colored, np.maximum(value, 1), 0).astype(np.uint8)
     value[colored] = 0
@@ -597,6 +605,18 @@ def _heads_differ(left: Measure, right: Measure) -> bool:
     return found is not None and found[2] >= 8 and found[0] > 0.08
 
 
+def _shifted(mask: np.ndarray, shift: int) -> np.ndarray:
+    """布尔图整体右移 shift 列（负数左移），移出去的丢掉，空出来的补 False。"""
+    moved = np.zeros_like(mask)
+    if shift > 0:
+        moved[:, shift:] = mask[:, :-shift]
+    elif shift < 0:
+        moved[:, :shift] = mask[:, -shift:]
+    else:
+        moved[:] = mask
+    return moved
+
+
 def _heads_distance(
     left: Measure,
     right: Measure,
@@ -627,16 +647,13 @@ def _heads_distance(
     kernel = np.ones((3, 3), np.uint8)
     best: tuple[float, int, int] | None = None
     for shift in range(-reach, reach + 1):
-        moved_b = np.roll(b, shift, axis=1)
-        common = valid_a & np.roll(valid_b, shift, axis=1)
-        if shift > 0:
-            common[:, :shift] = False
-        elif shift < 0:
-            common[:, shift:] = False
+        moved_b = _shifted(b, shift)
+        common = valid_a & _shifted(valid_b, shift)
         one = a & common
         two = moved_b & common
-        total = int(one.sum()) + int(two.sum())
-        if int(one.sum()) < 15 or int(two.sum()) < 15:
+        one_count, two_count = int(one.sum()), int(two.sum())
+        total = one_count + two_count
+        if one_count < 15 or two_count < 15:
             return None
         # 数字只有十来个像素高，只容一像素抖动，否则 5 和 6 互相都盖得住。
         grown_one = cv2.dilate(one.astype(np.uint8), kernel) > 0

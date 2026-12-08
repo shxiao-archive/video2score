@@ -50,6 +50,8 @@ class Options:
     link: str | None = None
     # 乐器："bass" 或 "guitar"（用户选的）。None 是没选：按 TAB 线数猜，6 弦贝斯会被当成吉他。
     instrument: str | None = None
+    # False：截图谱做完就停，不读 TAB、不导出（调用方随后自己调 write_tab_score，比如基准测试要换曲名）。
+    tab: bool = True
 
 
 def run(
@@ -327,7 +329,7 @@ def _finish(job_dir: Path, manifest: dict[str, Any], slots: list[Slot], options:
 
 def _tab_and_export(job_dir: Path, manifest: dict[str, Any], options: Options, say: Callable[[str], None]) -> None:
     # 截图谱已经有了：后面哪一步出错都不算整个作业失败，记一句，界面和命令行都会提示。
-    if "tab" not in manifest["notation"]:
+    if "tab" not in manifest["notation"] or not options.tab:
         return
     try:
         say("读 TAB 和节奏……")
@@ -361,8 +363,9 @@ def skipped_measures(measures: list[ScoreMeasure]) -> list[tuple[int, int]]:
     return skipped
 
 
-def write_tab_score(job_dir: Path, manifest: dict[str, Any], title: str | None = None, progress: Callable[[str], None] | None = None) -> None:
+def write_tab_score(job_dir: Path, manifest: dict[str, Any], title: str | None = None, progress: Callable[[str], None] | None = None) -> list[ScoreMeasure]:
     """读小节库里的 TAB 和节奏，写 score.musicxml；有问题的小节列进 tab_issues.txt（界面用的 tab_issues.json 带小节图）。
+    返回读出的小节（和再调一次 read_job 得到的一样）。
 
     曲名、原唱、出处（视频作者和链接）按作业的视频信息写；给了 title 就用它当曲名。
     """
@@ -402,6 +405,7 @@ def write_tab_score(job_dir: Path, manifest: dict[str, Any], title: str | None =
     manifest["artifacts"]["tab_issues"] = "tab_issues.txt"
     manifest["status"] = "omr_done"
     manifest.pop("error", None)
+    return measures
 
 
 def export_score(job_dir: Path, manifest: dict[str, Any], formats: tuple[str, ...] | list[str], title: str | None = None) -> list[Path]:

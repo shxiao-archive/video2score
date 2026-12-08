@@ -41,6 +41,13 @@ class Meter(Fraction):
     def __reduce__(self):
         return (Meter, (self.beats, self.beat_type))
 
+    # Fraction 的 copy/deepcopy 会拿约分后的分子分母重建（4/4 变成 1/1）：拍号和分数一样不可变，直接给自己。
+    def __copy__(self) -> "Meter":
+        return self
+
+    def __deepcopy__(self, memo) -> "Meter":
+        return self
+
     def __repr__(self) -> str:
         return f"Meter({self.beats}, {self.beat_type})"
 

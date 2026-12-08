@@ -43,7 +43,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "bench-pdf":
         from video2score.benchpdf import main as bench_pdf
 
-        return bench_pdf((["--rerun"] if args.rerun else []) + list(args.names))
+        flags = (["--rerun"] if args.rerun else []) + (["--pdf"] if args.pdf else []) + [f"--jobs={args.jobs}"]
+        return bench_pdf(flags + list(args.names))
     options = Options(
         notation=args.notation,
         start_sec=args.start or 0.0,
@@ -123,6 +124,8 @@ def _parser() -> argparse.ArgumentParser:
     bench_parser = commands.add_parser("bench-pdf", help="在 jobs/_user_test 里的视频 + 原谱 PDF 配对上跑基准")
     bench_parser.add_argument("names", nargs="*", help="只跑这几首（目录名）")
     bench_parser.add_argument("--rerun", action="store_true", help="重新跑视频，不复用已有作业")
+    bench_parser.add_argument("--pdf", action="store_true", help="改成从原谱 PDF（GP 导出的矢量谱）转")
+    bench_parser.add_argument("--jobs", type=int, default=1, help="几首同时跑（每首一个进程），默认 1")
     return parser
 
 

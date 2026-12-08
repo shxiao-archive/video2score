@@ -111,5 +111,5 @@ python -m video2score export --job <job_id> --to gp,gpx,gp5,pdf [--out <输出�
 # 6. 回归与基准测试（测试和素材仅在开发者本地）
 python -m unittest discover -s tests
 python -m video2score.bench
-python -m video2score bench-pdf [--rerun]
+python -m video2score bench-pdf [--rerun] [--jobs=N] [--pdf]
 ```

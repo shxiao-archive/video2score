@@ -82,13 +82,14 @@ class System:
 
 def find_staves(gray: np.ndarray, cover: float = 0.40) -> list[Staff]:
     """先收六条，再收五条、四条等距长线。cover 见 line_centers。"""
-    centers = line_centers(gray, cover)
+    height, width = gray.shape
+    # line_centers 也要这张图：算一次传进去。太小的图 line_centers 直接返回空，不用算。
+    thin = _thin_dark(gray) if width >= 16 and height >= 16 else None
+    centers = line_centers(gray, cover, thin)
     if len(centers) < 4:
         return []
-    height = gray.shape[0]
     used = [False] * len(centers)
     found: list[tuple[float, ...]] = []
-    thin = _thin_dark(gray)
     # 每条线这一行（上下各多看一行）里细横线占多少、最长的一段有多长。
     extents = [_row_extent(thin, y) for y in centers]
 
@@ -149,23 +150,36 @@ def _ledger_end(cover: list[tuple[float, int]], spacing: float) -> bool:
     return any(fraction < 0.75 * middle and longest < 2.5 * spacing for fraction, longest in (cover[0], cover[-1]))
 
 
-def find_systems(rgb: np.ndarray, cover: float = 0.40) -> list[System]:
-    """把谱线组配成谱行，并找每行的小节线。cover 见 line_centers。"""
-    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+def find_systems(
+    rgb: np.ndarray,
+    cover: float = 0.40,
+    gray: np.ndarray | None = None,
+    color: np.ndarray | None = None,
+) -> list[System]:
+    """把谱线组配成谱行，并找每行的小节线。cover 见 line_centers。
+    gray、color：调用方已经算好的这张图的灰度和 chroma（不给就自己算）。"""
+    if gray is None:
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     staves = _mark_five_string_tab(find_staves(gray, cover))
     if not staves:
         return []
-    ink = bar_ink(rgb, gray, staves)
+    # 细竖线图：小节线墨迹、虚线小节线、光标判断都用它，整张只算一次。
+    columns3 = _thin_dark(gray, axis=1)
+    ink = bar_ink(rgb, gray, staves, columns3, color)
 
-    def staff_bars(staff: Staff, cover: float) -> list[int]:
-        return _line_coloured(rgb, gray, staff, _dark_bars(gray, staff, strong_bars(ink, staff.top, staff.bottom, cover)))
+    def staff_bars(staff: Staff) -> tuple[list[int], list[int]]:
+        """贯穿八成半和贯穿六成的两份候选。深浅、色调是一根一根线单独判断的，两份的并集判断一次再分开。"""
+        full = strong_bars(ink, staff.top, staff.bottom, 0.85)
+        part = strong_bars(ink, staff.top, staff.bottom, 0.6)
+        kept = set(_line_coloured(rgb, gray, staff, _dark_bars(gray, staff, sorted(set(full) | set(part)))))
+        return [x for x in full if x in kept], [x for x in part if x in kept]
 
-    bars = [staff_bars(staff, 0.85) for staff in staves]
+    found_bars = [staff_bars(staff) for staff in staves]
+    bars = [full for full, _part in found_bars]
     # 配对那一组上已经有整根的线时，别的组上贯穿六成就够：画面角上固定的半透明水印会盖掉五线谱最上面一截小节线。
-    partial = [staff_bars(staff, 0.6) for staff in staves]
+    partial = [part for _full, part in found_bars]
     width = gray.shape[1]
     systems: list[System] = []
-    thin_columns: np.ndarray | None = None
     for members in _system_groups(staves, bars):
         chosen = [staves[index] for index in members]
         tab = [index for index in members if staves[index].kind == "tab"]
@@ -194,12 +208,12 @@ def find_systems(rgb: np.ndarray, cover: float = 0.40) -> list[System]:
         if len(members) >= 2:
             # 虚线小节线（GP 的自由节拍段落）：五线谱和 TAB 上都在同一列才算，符干不会伸进 TAB。
             # 播放光标是一道彩色细竖线，压在背景上看着也是断断续续的：和实线小节线一样按色调筛掉。
-            dashed = [_line_coloured(rgb, gray, staves[index], _dashed_bars(gray, staves[index])) for index in members]
+            dashed = [_line_coloured(rgb, gray, staves[index], _dashed_bars(gray, staves[index], columns3)) for index in members]
             # 五线谱和 TAB 中间那段空当里也有这道细线的，是从上到下贯穿谱带的播放光标，不是虚线小节线。
             ordered = sorted((staves[index] for index in members), key=lambda staff: staff.top)
             gap_top = int(ordered[0].bottom + ordered[0].spacing)
             gap_bottom = int(ordered[-1].top - ordered[0].spacing)
-            thin = _thin_dark(gray.T).T if gap_bottom > gap_top else None
+            thin = columns3 if gap_bottom > gap_top else None
             for x in dashed[0]:
                 if not all(any(abs(x - other) <= 3 for other in column) for column in dashed[1:]) or not all(abs(x - bar) > 8 for bar in found):
                     continue
@@ -209,8 +223,7 @@ def find_systems(rgb: np.ndarray, cover: float = 0.40) -> list[System]:
             found.sort()
         if found:
             # 播放光标从上到下贯穿整条谱带，小节线只画在谱线之间：最上面一条线往上、最下面一条线往下都还连着的是光标。
-            thin_columns = _thin_dark(gray.T).T if thin_columns is None else thin_columns
-            found = [x for x in found if not _through_band(thin_columns, chosen, x)]
+            found = [x for x in found if not _through_band(columns3, chosen, x)]
         system = System(staves=tuple(chosen), bars=tuple(found))
         systems.append(_with_line_ends(system, width))
     return systems
@@ -233,21 +246,21 @@ def _through_band(thin: np.ndarray, staves: list[Staff], x: int) -> bool:
     return True
 
 
-def _dashed_bars(gray: np.ndarray, staff: Staff) -> list[int]:
+def _dashed_bars(gray: np.ndarray, staff: Staff, columns3: np.ndarray | None = None) -> list[int]:
     """贯穿这组谱线的细虚线：只看谱线之间的那些行（谱线行左右都是黑的，量不出竖线），
-    墨占两成半到八成、断成三段以上（实线的小节线、符干都是一整段）。"""
+    墨占两成半到八成、断成三段以上（实线的小节线、符干都是一整段）。columns3：整张的 _thin_dark(gray, axis=1)，给了就不重算。"""
     top, bottom = int(round(staff.top)), int(round(staff.bottom))
     if bottom - top < 8:
         return []
     rows = [row for row in range(top, bottom + 1) if all(abs(row - line) > 2 for line in staff.lines)]
     if not rows:
         return []
-    thin = _thin_dark(gray.T).T & (gray < 160)
-    band = thin[rows, staff.left : staff.right]
+    thin = _thin_dark(gray, axis=1) if columns3 is None else columns3
+    band = thin[rows, staff.left : staff.right] & (gray[rows, staff.left : staff.right] < 160)
     fraction = band.mean(axis=0)
     starts = np.diff(np.vstack([np.zeros((1, band.shape[1]), bool), band]).astype(np.int8), axis=0) == 1
     runs = starts.sum(axis=0)
-    columns = [index for index in range(band.shape[1]) if 0.25 <= fraction[index] <= 0.8 and runs[index] >= 3]
+    columns = np.flatnonzero((fraction >= 0.25) & (fraction <= 0.8) & (runs >= 3)).tolist()
     groups: list[list[int]] = []
     for column in columns:
         if groups and column - groups[-1][-1] <= 2:
@@ -357,13 +370,16 @@ def _tint(colour: np.ndarray) -> np.ndarray:
 
 def _line_colour(colour: np.ndarray, gray: np.ndarray, line_rows: list[int], columns: list[int]) -> np.ndarray | None:
     """这几列上谱线的中位色。谱线只有一两像素粗：每条线在上下一像素里取最深的那个点。"""
+    if not line_rows or not columns:
+        return None
+    cols = np.asarray(columns)
     samples = []
     for row in line_rows:
-        rows = [r for r in (row - 1, row, row + 1) if 0 <= r < gray.shape[0]]
-        for c in columns:
-            darkest = rows[int(np.argmin(gray[rows, c]))]
-            samples.append(colour[darkest, c])
-    return np.median(np.array(samples, dtype=np.float32), axis=0) if samples else None
+        rows = np.asarray([r for r in (row - 1, row, row + 1) if 0 <= r < gray.shape[0]])
+        # 每列在这几行里最深的那一行（一样深取靠上的，和 argmin 一样）。
+        darkest = rows[np.argmin(gray[rows[:, None], cols], axis=0)]
+        samples.append(colour[darkest, cols])
+    return np.median(np.concatenate(samples).astype(np.float32), axis=0)
 
 
 def _with_line_ends(system: System, width: int) -> System:
@@ -381,17 +397,24 @@ def _with_line_ends(system: System, width: int) -> System:
     return System(staves=system.staves, bars=tuple(sorted(bars)))
 
 
-def bar_ink(rgb: np.ndarray, gray: np.ndarray, staves: list[Staff]) -> np.ndarray:
+def bar_ink(
+    rgb: np.ndarray,
+    gray: np.ndarray,
+    staves: list[Staff],
+    columns3: np.ndarray | None = None,
+    color: np.ndarray | None = None,
+) -> np.ndarray:
     """可能是小节线的像素：深、不带颜色、左右两侧都更亮。
 
     谱带后面灰色插画的竖边只有一侧亮；播放光标和高亮框是彩色的；这些都不算。
     谱线所在的几行左右也是黑的，量不出竖线，直接当作有墨。
+    columns3、color：调用方算好的 _thin_dark(gray, axis=1) 和 chroma(rgb)，不给就自己算。
     """
-    vertical = _thin_dark(gray.T).T | _thin_dark(gray.T, 7).T
+    vertical = (_thin_dark(gray, axis=1) if columns3 is None else columns3) | _thin_dark(gray, 7, axis=1)
     # 用色差而不是 HSV 饱和度：绿高亮下面的黑线饱和度很高，色差却很小。
     # 只看比左右多出来的色差：半透明的高亮框把整片（连同里面的小节线）都染了色，线和周围一样；
     # 光标是一道细的彩色竖线，比左右两侧色重得多。
-    color = chroma(rgb)
+    color = chroma(rgb) if color is None else color
     around = cv2.morphologyEx(color, cv2.MORPH_OPEN, np.ones((1, 9), np.uint8))
     ink = vertical & (gray < 140) & (cv2.subtract(color, around) < 60)
     for staff in staves:
@@ -409,7 +432,7 @@ def chroma(rgb: np.ndarray) -> np.ndarray:
     return cv2.subtract(cv2.max(cv2.max(red, green), blue), cv2.min(cv2.min(red, green), blue))
 
 
-def line_centers(gray: np.ndarray, cover: float = 0.40) -> list[float]:
+def line_centers(gray: np.ndarray, cover: float = 0.40, thin: np.ndarray | None = None) -> list[float]:
     """两侧都更亮的细横线。色块边缘只有一侧更亮，不收。
 
     谱线常被音符截成短段，不能要求一整行连续。这一行里细线像素够多（占宽度的 cover）即可。
@@ -417,7 +440,7 @@ def line_centers(gray: np.ndarray, cover: float = 0.40) -> list[float]:
     height, width = gray.shape
     if width < 16 or height < 16:
         return []
-    fraction = _thin_dark(gray).mean(axis=1)
+    fraction = (_thin_dark(gray) if thin is None else thin).mean(axis=1)
     rows = [index for index, value in enumerate(fraction) if value >= cover]
     if not rows:
         return []
@@ -434,11 +457,16 @@ def line_centers(gray: np.ndarray, cover: float = 0.40) -> list[float]:
     return centers
 
 
-def _thin_dark(gray: np.ndarray, radius: int = 3) -> np.ndarray:
-    """上下 radius 行都比它亮 12 以上的像素。"""
+def _thin_dark(gray: np.ndarray, radius: int = 3, axis: int = 0) -> np.ndarray:
+    """上下 radius 行都比它亮 12 以上的像素（细横线）。axis=1：左右 radius 列都比它亮（细竖线），
+    和 _thin_dark(gray.T).T 一样，只是不用转置复制。"""
     gray = np.ascontiguousarray(gray)
-    padded = cv2.copyMakeBorder(gray, radius, radius, 0, 0, cv2.BORDER_REPLICATE)
-    surround = cv2.min(padded[: -2 * radius], padded[2 * radius :])
+    if axis == 1:
+        padded = cv2.copyMakeBorder(gray, 0, 0, radius, radius, cv2.BORDER_REPLICATE)
+        surround = cv2.min(padded[:, : -2 * radius], padded[:, 2 * radius :])
+    else:
+        padded = cv2.copyMakeBorder(gray, radius, radius, 0, 0, cv2.BORDER_REPLICATE)
+        surround = cv2.min(padded[: -2 * radius], padded[2 * radius :])
     return cv2.subtract(surround, gray) >= 12
 
 
@@ -508,7 +536,7 @@ def strong_bars(ink: np.ndarray, top: float, bottom: float, cover: float = 0.85)
     if y1 - y0 < 8 or ink.shape[1] < 8:
         return []
     fraction = ink[y0 : y1 + 1].mean(axis=0) / 255.0
-    columns = [index for index, value in enumerate(fraction) if value >= cover]
+    columns = np.flatnonzero(fraction >= cover).tolist()
     if not columns:
         return []
     groups: list[list[int]] = [[columns[0]]]
