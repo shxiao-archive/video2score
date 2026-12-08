@@ -118,8 +118,10 @@ def render_prefix(slots: list[Slot]) -> np.ndarray | None:
 def _same_width(slot: Slot) -> list[Measure]:
     """同一个小节不管什么时候再出现，宽度都一样（小节线只差一两像素）。宽度明显不同的观测是按截断的号
     并进来的别的小节（157 读成 57）：按宽度分组，留读到本格号最多、观测最多的那一组。"""
+    # 被谱面框截断的观测：这一格有过完整的观测就不用。
+    observations = [item for item in slot.observations if not item.cut] or slot.observations
     groups: list[list[Measure]] = []
-    for item in slot.observations:
+    for item in observations:
         tol = max(4.0, 0.015 * item.width)
         group = next((members for members in groups if abs(members[0].width - item.width) <= tol), None)
         if group is None:
@@ -127,7 +129,7 @@ def _same_width(slot: Slot) -> list[Measure]:
         else:
             group.append(item)
     if len(groups) == 1:
-        return slot.observations
+        return observations
 
     def weight(members: list[Measure]) -> tuple[int, int]:
         return sum(1 for item in members if slot.number is not None and item.number == slot.number), len(members)

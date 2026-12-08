@@ -53,8 +53,13 @@ class Slot:
         if self.glimpsed and not other.glimpsed:
             self.observations.clear()
             self.glimpsed = False
+        # 被谱面框截断的观测（Measure.cut）让位给完整的观测。
+        incoming = other.observations
+        if any(not item.cut for item in self.observations + incoming):
+            self.observations[:] = [item for item in self.observations if not item.cut]
+            incoming = [item for item in incoming if not item.cut]
         room = MAX_OBSERVATIONS - len(self.observations)
-        self.observations.extend(other.observations[: max(0, room)])
+        self.observations.extend(incoming[: max(0, room)])
 
     @property
     def latest(self) -> Measure:

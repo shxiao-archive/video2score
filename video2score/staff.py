@@ -43,6 +43,8 @@ class System:
 
     staves: tuple[Staff, ...]
     bars: tuple[int, ...]
+    # 当边界用的谱面框右沿（谱行在框外接着）。贴着它的那一格是截断的，见 _with_line_ends。
+    edge: int | None = None
 
     @property
     def top(self) -> float:
@@ -168,17 +170,16 @@ def find_systems(
     ink = bar_ink(rgb, gray, staves, columns3, color)
 
     def staff_bars(staff: Staff) -> tuple[list[int], list[int]]:
-        """贯穿八成半和贯穿六成的两份候选。深浅、色调是一根一根线单独判断的，两份的并集判断一次再分开。"""
+        """贯穿八成半和贯穿一半的两份候选。深浅、色调是一根一根线单独判断的，两份的并集判断一次再分开。"""
         full = strong_bars(ink, staff.top, staff.bottom, 0.85)
-        part = strong_bars(ink, staff.top, staff.bottom, 0.6)
+        part = strong_bars(ink, staff.top, staff.bottom, 0.5)
         kept = set(_line_coloured(rgb, gray, staff, _dark_bars(gray, staff, sorted(set(full) | set(part)))))
         return [x for x in full if x in kept], [x for x in part if x in kept]
 
     found_bars = [staff_bars(staff) for staff in staves]
     bars = [full for full, _part in found_bars]
-    # 配对那一组上已经有整根的线时，别的组上贯穿六成就够：画面角上固定的半透明水印会盖掉五线谱最上面一截小节线。
+    # 配对那一组上已经有整根的线时，别的组上贯穿一半就够：画面角上固定的半透明水印会盖掉五线谱上的一截小节线。
     partial = [part for _full, part in found_bars]
-    width = gray.shape[1]
     systems: list[System] = []
     for members in _system_groups(staves, bars):
         chosen = [staves[index] for index in members]
@@ -186,7 +187,7 @@ def find_systems(
         bar_index = tab[0] if tab else members[0]
         # 五线谱和 TAB 之间的空当里，小节线可以断开。每组谱线上都有线才算。
         # 只穿过五线谱的符干、只穿过 TAB 的符干都不算。
-        # 候选不只看 TAB：水印盖掉 TAB 顶上一两格时 TAB 上没有整根的线，这时靠别的组上整根的线，TAB 上贯穿六成就够。
+        # 候选不只看 TAB：水印盖掉 TAB 顶上一两格时 TAB 上没有整根的线，这时靠别的组上整根的线，TAB 上贯穿一半就够。
         def crosses_all(x: int, lines: list[list[int]]) -> bool:
             return all(any(abs(x - other) <= 5 for other in lines[index]) for index in members)
 
@@ -225,7 +226,7 @@ def find_systems(
             # 播放光标从上到下贯穿整条谱带，小节线只画在谱线之间：最上面一条线往上、最下面一条线往下都还连着的是光标。
             found = [x for x in found if not _through_band(columns3, chosen, x)]
         system = System(staves=tuple(chosen), bars=tuple(found))
-        systems.append(_with_line_ends(system, width))
+        systems.append(_with_line_ends(system, gray))
     return systems
 
 
@@ -382,19 +383,44 @@ def _line_colour(colour: np.ndarray, gray: np.ndarray, line_rows: list[int], col
     return np.median(np.concatenate(samples).astype(np.float32), axis=0)
 
 
-def _with_line_ends(system: System, width: int) -> System:
-    """谱线在画面里就结束时，两端就是这一行的边界，和小节线一样用。"""
+def _with_line_ends(system: System, gray: np.ndarray) -> System:
+    """谱线在画面里就结束时，两端就是这一行的边界，和小节线一样用。
+    右端外面的底色和谱面不一样时，那是谱面框的右沿，谱行在框外接着：照样当边界（截出的那一格给追踪当参照），
+    但记在 edge 里，合成小节图时有完整的观测就不用它。"""
     bars = list(system.bars)
     reach = max(6.0, system.spacing)
     ends = []
     if system.left > 3:
         ends.append(system.left)
-    if system.right < width - 3:
+    edge = None
+    if system.right < gray.shape[1] - 3:
         ends.append(system.right - 1)
+        if _frame_edge(gray, system, system.right - 1):
+            edge = system.right - 1
     for x in ends:
         if all(abs(x - bar) > reach for bar in bars):
             bars.append(x)
-    return System(staves=system.staves, bars=tuple(sorted(bars)))
+        elif x == edge:
+            edge = None
+    return System(staves=system.staves, bars=tuple(sorted(bars)), edge=edge)
+
+
+# 谱线右端两侧一个线距内、谱线之间的底色，逐行中位数差这么多（灰度）就是谱面框的边，不是谱行的结尾。
+_EDGE_STEP = 10.0
+
+
+def _frame_edge(gray: np.ndarray, system: System, x: int) -> bool:
+    reach = int(round(system.spacing))
+    if x - reach < 0 or x + reach > gray.shape[1]:
+        return False
+    rows = np.arange(int(system.top), int(system.bottom) + 1)
+    lines = np.concatenate([np.asarray(staff.lines, float) for staff in system.staves])
+    rows = rows[np.abs(rows[:, None] - lines[None, :]).min(axis=1) > 2]
+    if rows.size == 0:
+        return False
+    inside = np.median(gray[rows, x - reach : x - 1], axis=1)
+    outside = np.median(gray[rows, x + 2 : x + reach], axis=1)
+    return float(np.median(np.abs(inside.astype(np.float32) - outside))) > _EDGE_STEP
 
 
 def bar_ink(

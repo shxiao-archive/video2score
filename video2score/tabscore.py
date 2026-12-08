@@ -208,8 +208,12 @@ def _staff_start(image: np.ndarray, lines: list[float], spacing: float) -> int |
     return int(columns[0]) if columns.size else None
 
 
-def read_job(job_dir: Path, progress: Callable[[str], None] | None = None) -> list[ScoreMeasure]:
-    """读一个作业的小节库，返回每小节的音符。progress 定期收到进度（也是取消的机会）。"""
+def read_job(job_dir: Path, progress: Callable[[str], None] | None = None, marks: Marks | None = None) -> list[ScoreMeasure]:
+    """读一个作业的小节库，返回每小节的音符。progress 定期收到进度（也是取消的机会）。
+
+    marks 是 score_marks 读出的谱面记号；调弦字母没读出时，这里按五线谱和 TAB 核对补上（tuning_from_heads），
+    调用方接着拿它写 MusicXML，补占位音、推闷音和写出的调弦就是同一套。
+    """
     say = progress or (lambda _text: None)
     library = json.loads((job_dir / "measures.json").read_text(encoding="utf-8"))
     loaded = []
@@ -257,7 +261,11 @@ def read_job(job_dir: Path, progress: Callable[[str], None] | None = None) -> li
     _merge_slurs(measures)
     _link_bends(measures)
     _settle_meters(measures)
-    _notes_from_heads(measures, score_marks(job_dir))
+    if marks is None:
+        marks = score_marks(job_dir)
+    if marks.tuning is None:
+        marks.tuning = tuning_from_heads(measures, marks)
+    _notes_from_heads(measures, marks)
     digits: list[list[np.ndarray]] = []
     rests: list[bool] = []
     similes: list[int] = []
@@ -489,6 +497,9 @@ def _read_measure(
         found = [key_signature(frame, list(staff.lines), staff.spacing, bars[0], bars[-1], bass) for frame in images]
         if sum(item is not None and item[0] == key[0] for item in found) * 2 <= len(images):
             key = None
+    if start is not None:
+        # 行首谱号那一段 TAB 上的字母（T、A、B）不是品位。调号范围不算：误认的调号会吃掉真的品位。
+        groups = [group for group in groups if group.x > start]
     if key is not None:
         start = max(start or 0, key[1])
     # 清洗图也当一帧读：只有一两帧原图时，原图上被背景盖住的音清洗图上常常是好的。
@@ -1975,10 +1986,18 @@ def _settle_dead_frets(measures: list[ScoreMeasure], tuning: tuple[int, ...], ke
 
 _LETTERS = "CDEFGAB"
 _SHARP_ORDER = "FCGDAEB"
+# 一根弦至少有这么多单音，才拿来核对调弦。
+_TUNE_SAMPLES = 20
 
 
 def _fret_from_head(staff_y: float, string: int, tuning: tuple[int, ...], fifths: int, bass: bool) -> int | None:
     """符头在五线谱上的位置（从第一线往下数几个线距）→ 记谱音高 → 实际音高（低八度）→ 这根弦上的品位。"""
+    fret = _written_from_head(staff_y, fifths, bass) - 12 - tuning[min(string, len(tuning)) - 1]
+    return fret if 0 <= fret <= 24 else None
+
+
+def _written_from_head(staff_y: float, fifths: int, bass: bool) -> int:
+    """符头高度和调号 → 记谱音高（MIDI）。临时升降号还不认。"""
     # 第一线：低音谱号 A3，高音谱号 F5（音名序号, 八度）。
     letter_index, octave = (5, 3) if bass else (3, 5)
     diatonic = octave * 7 + letter_index - int(round(staff_y * 2))
@@ -1988,9 +2007,54 @@ def _fret_from_head(staff_y: float, string: int, tuning: tuple[int, ...], fifths
         alter = 1
     elif fifths < 0 and letter in _SHARP_ORDER[::-1][: -fifths]:
         alter = -1
-    written = 12 * (octave + 1) + _STEPS.index(letter) + alter
-    fret = written - 12 - tuning[min(string, len(tuning)) - 1]
-    return fret if 0 <= fret <= 24 else None
+    return 12 * (octave + 1) + _STEPS.index(letter) + alter
+
+
+def tuning_from_heads(measures: list[ScoreMeasure], marks: Marks) -> tuple[int, ...] | None:
+    """调弦字母读不出时，拿五线谱核对 TAB：单音的记谱音高 − 12 − 品位就是这根弦的空弦音，每根弦各自投票。
+
+    临时升降号还不认，带升降号的音会偏一个半音，所以每根弦要单音够多、第一名领先第二名超过两倍标准差才算看清了。
+    再按调弦的规律合起来：上面几根弦一致（整体平移 0 到 −2 个半音），最低弦和它们一样或再低两个半音（Drop）；
+    只看清最低弦时，降 0、1 个半音是整体平移，降 2 个半音以上当 Drop。对不上规律、调号没读出来、没有五线谱，都返回 None。
+    """
+    if marks.key is None or not measures:
+        return None
+    strings = max(measure.strings for measure in measures)
+    standard = standard_tuning(strings, marks.bass)
+    if standard is None:
+        return None
+    bass = marks.bass if marks.bass is not None else min(standard) < 36
+    votes: list[Counter] = [Counter() for _ in range(strings)]
+    for measure, fifths in zip(measures, _measure_keys(measures, marks.key)):
+        for note in measure.notes:
+            # 只要单音：和弦的符头配不准弦；延音、装饰音、闷音不算。
+            if note.rest or note.grace or note.tie_from_previous or note.staff_y is None or len(note.frets) != 1:
+                continue
+            fret = note.frets[0]
+            if fret.dead or fret.paren or not 1 <= fret.string <= strings:
+                continue
+            written = _written_from_head(note.staff_y, fifths, bass)
+            votes[fret.string - 1][written - 12 - fret.fret - standard[fret.string - 1]] += 1
+    seen: dict[int, int] = {}
+    for string, counter in enumerate(votes, start=1):
+        ranked = counter.most_common(2) + [(0, 0)] * 2
+        (shift, first), (_other, second) = ranked[0], ranked[1]
+        if sum(counter.values()) >= _TUNE_SAMPLES and first - second > 2 * (first + second) ** 0.5:
+            seen[string] = shift
+    lowest = seen.pop(strings, None)
+    if seen:
+        upper = set(seen.values())
+        if len(upper) != 1:
+            return None
+        shift = upper.pop()
+        if not -2 <= shift <= 0 or lowest not in (None, shift, shift - 2):
+            return None
+        low = shift if lowest is None else lowest
+    elif lowest is not None and -4 <= lowest <= 0:
+        shift, low = (lowest, lowest) if lowest >= -1 else (lowest + 2, lowest)
+    else:
+        return None
+    return tuple(pitch + shift for pitch in standard[:-1]) + (standard[-1] + low,)
 
 
 def _mark_xml(marks: set[str], number: int = 1) -> str:

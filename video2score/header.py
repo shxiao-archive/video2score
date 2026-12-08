@@ -85,7 +85,7 @@ def key_fifths(measures: list[CleanMeasure]) -> int | None:
         lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, max(5, int(round(1.5 * spacing)))), np.uint8))
         symbols = cv2.subtract(ink, lines)
         start = measure.left_bar + max(2, int(round(0.25 * spacing)))
-        segments = _segments(symbols[:, start:end].sum(axis=0) > 0, max(1, int(round(0.3 * spacing))))
+        segments = _past_bar(_segments(symbols[:, start:end].sum(axis=0) > 0, max(1, int(round(0.3 * spacing)))), symbols[:, start:end], ys, spacing)
         if not segments:
             return 0
         clef_end = start + segments[0][1]
@@ -150,7 +150,7 @@ def _header_end(measure: CleanMeasure) -> int | None:
     symbols = cv2.subtract(ink, lines)
     start = measure.left_bar + max(2, int(round(0.25 * spacing)))
     columns = symbols[:, start : measure.right_bar].sum(axis=0) > 0
-    segments = _segments(columns, max(1, int(round(0.3 * spacing))))
+    segments = _past_bar(_segments(columns, max(1, int(round(0.3 * spacing)))), symbols[:, start : measure.right_bar], ys, spacing)
     if not segments:
         return None
     first = segments[0]
@@ -189,6 +189,14 @@ def _header_end(measure: CleanMeasure) -> int | None:
         keys = [key_signature(measure.image, list(ys), spacing, measure.left_bar, measure.right_bar, bass) for bass in (True, False)]
         tail = max([tail] + [key[1] + max(2, int(round(0.3 * spacing))) for key in keys if key is not None])
     return tail
+
+
+def _past_bar(segments: list[tuple[int, int]], symbols: np.ndarray, ys, spacing: float) -> list[tuple[int, int]]:
+    """去掉最前面的小节线残段：双小节线的第二根常抹不干净，剩几列竖着贯穿整组谱线的细条，不能当谱号。"""
+    span = float(ys[-1] - ys[0])
+    while segments and segments[0][1] - segments[0][0] < 0.5 * spacing and _height(symbols[:, segments[0][0] : segments[0][1]]) >= 0.9 * span:
+        segments = segments[1:]
+    return segments
 
 
 def _bold(patch: np.ndarray, spacing: float) -> float:

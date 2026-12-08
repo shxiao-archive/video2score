@@ -60,6 +60,8 @@ class Measure:
     # 谱行第一小节才有：它左边那一段（竖排的乐器名、TAB 左边的调弦字母）。
     # 和 darkness 同样的行，宽 PREFIX_WIDTH 个线距，右端贴着 darkness 的左端。别的小节是 None。
     prefix: np.ndarray | None = field(repr=False, default=None)
+    # 右边界是谱面框的右沿、不是小节线：这一格被截断了。
+    cut: bool = False
     # 追踪时读出的小节号和把握（track.Tracker 填写；读不出为 None）。
     number: int | None = None
     number_score: float = 0.0
@@ -288,6 +290,8 @@ def _system_measures(
     # 谱行开头只有谱号、调号、拍号的那一段（后面紧跟反复线）不算小节，并进第一小节左边的前缀图。
     head_left: int | None = None
     bars = _clef_edge(system, darkness) + list(system.bars)
+    label_ink = _label_ink(darkness, tinted, system)
+    labels: list = []
     for left, right in zip(bars, bars[1:]):
         if right - left < min_width:
             continue
@@ -303,6 +307,7 @@ def _system_measures(
             layout=system.layout,
             lines=tuple(line - top for line in lines),
             darkness=np.zeros((1, 1), np.uint8),
+            cut=right == system.edge,
         )
         ox, oy = measure.origin
         width = measure.width + 2 * _MARGIN + 1
@@ -325,9 +330,7 @@ def _system_measures(
             measure.tinted = colored
         measure.valid = (lo - oy, hi - oy)
         measure.signature, measure.sig_rows = _signature(patch, measure)
-        found_label = _label_patch(darkness, measure, box)
-        if found_label is not None:
-            measure.label, measure.label_valid = found_label
+        labels.append((measure, "label", _label_patch(darkness, measure, box), _label_patch(label_ink, measure, box)))
         if not found and head_left is None and _lines_start_at(darkness, measure, box):
             end = _header_end(patch, measure)
             # 只有 TAB 的谱行开头是“TAB”字样加拍号，后面的空小节也像只有谱头：要有五线谱才认。
@@ -338,12 +341,54 @@ def _system_measures(
                 # 右边不能伸到下一小节的号上。
                 right_edge = min(end + HEAD_LABEL_RIGHT * spacing, measure.right - 1.0 * spacing)
                 span = (int(round(end - HEAD_LABEL_LEFT * spacing)), int(round(right_edge)))
-                found_label = _label_patch(darkness, measure, box, span) if span[1] - span[0] >= 2.0 * spacing else None
-                if found_label is not None:
-                    measure.head_label, measure.head_label_valid = found_label
-        measure.head = _head(measure)
+                if span[1] - span[0] >= 2.0 * spacing:
+                    labels.append((measure, "head_label", _label_patch(darkness, measure, box, span), _label_patch(label_ink, measure, box, span)))
         found.append(measure)
+    _pick_labels(labels)
+    for measure in found:
+        measure.head = _head(measure)
     return found
+
+
+def _pick_labels(labels: list) -> None:
+    """每个号区在原图和补了彩色的那份之间挑。彩色的号只剩一圈描边、里面是彩色：补进来的彩色墨比原有的深色墨还多，
+    而且过半紧贴着深色墨（离它不到 0.2 个线距，被描边包着），才用彩色那份；成片离深色墨远的彩色是背景插画。"""
+    for measure, name, plain, coloured in labels:
+        found = plain
+        if plain is not None and coloured is not None:
+            added = coloured[0] != plain[0]
+            ink = plain[0] > _LABEL_TINT
+            if int(added.sum()) > int(ink.sum()):
+                size = 2 * max(1, int(round(_LABEL_HUG * measure.spacing))) + 1
+                hug = cv2.dilate(ink.astype(np.uint8), np.ones((size, size), np.uint8)).astype(bool)
+                if 2 * int((added & hug).sum()) >= int(added.sum()):
+                    found = coloured
+        if found is not None:
+            setattr(measure, name, found[0])
+            setattr(measure, name + "_valid", found[1])
+
+
+# 彩色小节号的像素至少这么深（darkness 的刻度）；更淡的彩色是背景。
+_LABEL_TINT = 80
+# 彩色号的填充离它的深色描边不超过这么多线距。
+_LABEL_HUG = 0.2
+
+
+def _label_ink(darkness: np.ndarray, tinted: np.ndarray | None, system: System) -> np.ndarray:
+    """读小节号用的深浅图：有的谱把小节号印成彩色，darkness 里彩色记成纸、号只剩一圈描边。
+    这里深的彩色像素按本来的深浅算墨（淡的是渗进来的背景插画），但竖着贯穿这行谱线的彩色列（播放光标）照旧记纸。
+    用不用由 _pick_labels 按整行决定。"""
+    if tinted is None or not tinted.any():
+        return darkness
+    rows = (tinted[int(system.top) : int(np.ceil(system.bottom)) + 1] > 0).mean(axis=0)
+    cursor = cv2.dilate((rows >= 0.5).astype(np.uint8)[None, :], np.ones((1, 5), np.uint8))[0].astype(bool)
+    keep = tinted > _LABEL_TINT
+    keep[:, cursor] = False
+    if not keep.any():
+        return darkness
+    ink = darkness.copy()
+    ink[keep] = tinted[keep]
+    return ink
 
 
 def _clef_edge(system: System, darkness: np.ndarray) -> list[int]:

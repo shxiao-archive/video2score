@@ -78,7 +78,8 @@ def check_measure(clean: np.ndarray, frames: list[np.ndarray], record: dict) -> 
     grown_raw = cv2.dilate(raw.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
     grown_mine = cv2.dilate(mine.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
     total = int(raw.sum() + mine.sum())
-    dice = float((raw & grown_mine).sum() + (mine & grown_raw).sum()) / total if total else 1.0
+    # 两边加起来不到一个符头的笔画（空小节只剩几个残点）：都是空的，不算串格。
+    dice = float((raw & grown_mine).sum() + (mine & grown_raw).sum()) / total if total >= 0.5 * spacing**2 else 1.0
     return lost, dice
 
 

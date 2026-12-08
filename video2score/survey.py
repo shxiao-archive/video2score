@@ -35,6 +35,8 @@ _MIN_SCALE = 1.05
 _GAIN = 1.2
 # 读数有这么有把握才算数。
 _SURE = 0.8
+# 两种尺寸有把握的读数都不到这么多：字体和通用模板差得远，比不出来。这时按调好门槛的线距放大。
+_FEW = 20
 
 
 @dataclass(frozen=True)
@@ -115,7 +117,7 @@ def survey(
         plain = _confident(picked, ratios, 1.0, layout == "page")
         enlarged = _confident(picked, ratios, larger, layout == "page")
         trials = ((1.0, plain), (larger, enlarged))
-        if enlarged > _GAIN * plain:
+        if enlarged > _GAIN * plain or max(plain, enlarged) < _FEW:
             scale = larger
     return Mode(layout=layout, spacing=spacing, scale=scale, rows=float(np.median(rows)), trials=trials)
 

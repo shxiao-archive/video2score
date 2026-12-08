@@ -381,8 +381,8 @@ def write_tab_score(job_dir: Path, manifest: dict[str, Any], title: str | None =
         measures, tempo = write_score(job_dir / "score.pdf", path, title or found, artist, credit)
         tempo_text = [] if tempo else ["速度：PDF 里没印"]
     else:
-        measures = read_job(job_dir, progress)
         marks = score_marks(job_dir)
+        measures = read_job(job_dir, progress, marks)
         if marks.tempo is None:
             # 画面里没印速度：按每格出现在画面上的时间估一个。
             marks.tempo = estimate_tempo(measures)

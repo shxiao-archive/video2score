@@ -344,7 +344,7 @@ def _drop_redundant(slots: list[Slot]) -> tuple[list[Slot], int]:
 
     p 若是多小节休止（谱线中间一道粗横杠），它至少占两个号（p、p+1），中间最多只能有 q-p-2 个小节
     （占几个号要等读出它印的小节数才知道："2" 只占两个号，后面那一小节还是空着的）。
-    去掉时先去长相和两边对得上的，再去出现帧数少的。
+    去掉时先去长相和两边对得上的，再去只有截断观测的，再去出现帧数少的。
     """
     # 最后几格有号、却比前一格早出现很久：谱按顺序露出来，结尾的小节不会先露面。是前面某一小节收重的一份、
     # 号读大了才排到最后（68 读成 118，还会空出一串号被补成空小节），去掉。
@@ -378,8 +378,10 @@ def _drop_redundant(slots: list[Slot]) -> tuple[list[Slot], int]:
             slot = slots[index]
             return loosely_same(before.latest, slot.latest) or loosely_same(after.latest, slot.latest)
 
-        def redundancy(index: int) -> tuple[int, int]:
-            return (0 if alike(index) else 1, slots[index].seen)
+        def redundancy(index: int) -> tuple[int, int, int]:
+            # 只有被谱面框截断的观测的，是翻页前露了半截的那一份，先去。
+            whole = any(not item.cut for item in slots[index].observations)
+            return (0 if alike(index) else 1, int(whole), slots[index].seen)
 
         if is_multirest(before.latest):
             # 和两边长得一样的是追踪收重的，都去掉；长得不一样的才按 q-p-2 的空位留。
