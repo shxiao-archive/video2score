@@ -5,8 +5,8 @@ Pillow==12.3.0
 pymupdf==1.28.2
 curl_cffi==0.16.3
 qrcode==8.2
-yt-dlp==2026.11.23
-yt-dlp-ejs==0.8.0
+yt-dlp==2026.12.6
+yt-dlp-ejs==0.9.0
 pyguitarpro==0.11
 # 上面这些带进来的
 attrs==26.1.0
