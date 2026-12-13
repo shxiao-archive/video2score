@@ -108,10 +108,14 @@ def read_staff_rhythm(
     bars: tuple[int, int],
     limit: tuple[float, float] | None = None,
     thick: bool = False,
+    reach: tuple[float, float] | None = None,
 ) -> list[Event]:
     """读五线谱一小节的节奏。limit 是可用的上下范围（不要伸进 TAB）。
 
     thick：谱面原本很小、放大过才识别的（survey 的小谱面模式）。原图一个像素的笔画放大后有两三个像素，相对线距比一般的谱粗。
+    reach：读图窗口（谱表上下 4 个线距，再按 limit 截）切到符干时最多能扩到的上下界。有符干的自由端贴着窗口上沿（下沿），
+    符杠多半被切掉了（高音的斜符杠伸出 4 个线距；整页视图五线谱和 TAB 挨得近，limit 切到朝下的符杠）：
+    那一边外扩 1.5 个线距（不超过 reach）重读一次。
     """
     spacing = staff.spacing
     top = int(max(0, staff.top - 4.0 * spacing))
@@ -119,6 +123,25 @@ def read_staff_rhythm(
     if limit is not None:
         top = max(top, int(limit[0]))
         bottom = min(bottom, int(limit[1]))
+    events, stems = _read_window(image, staff, bars, top, bottom, thick)
+    if reach is None or not stems:
+        return events
+    edge = 0.3 * spacing
+    upper, lower = top, bottom
+    if min(y0 for _x, y0, _y1 in stems) <= edge:
+        upper = int(max(0, reach[0], top - 1.5 * spacing))
+    if max(y1 for _x, _y0, y1 in stems) >= bottom - top - 1 - edge:
+        lower = int(min(image.shape[0], reach[1], bottom + 1.5 * spacing))
+    if upper < top or lower > bottom:
+        events, _stems_again = _read_window(image, staff, bars, min(upper, top), max(lower, bottom), thick)
+    return events
+
+
+def _read_window(
+    image: np.ndarray, staff: Staff5, bars: tuple[int, int], top: int, bottom: int, thick: bool
+) -> tuple[list[Event], list[tuple[int, int, int]]]:
+    """在 top~bottom 这段读图窗口里读节奏。返回事件（head_y 已换成整图坐标）和找到的符干（窗口坐标）。"""
+    spacing = staff.spacing
     ink = _without_shadows((255 - image[top:bottom]).astype(np.int16), spacing)
     # 数符杠只看很黑的墨：符杠是实心的纯黑横条，背后灰色的背景画会把它"加粗"成两三道。
     solid = (255 - image[top:bottom]) >= _SOLID
@@ -142,6 +165,7 @@ def read_staff_rhythm(
     _link_beams(solid, events, spacing)
     events.extend(_rests(no_lines, lines, spacing, used, left_bar, right_bar, events))
     events.sort(key=lambda event: event.x)
+    events = _drop_crowded_wholes(events, spacing)
     # 重音记号的细笔画很淡：用浅一些的门槛找。
     faint = (255 - image[top:bottom]) >= 60
     for event in events:
@@ -151,7 +175,21 @@ def read_staff_rhythm(
         if event.head_y is not None:
             event.head_y += top
     _apply_tuplets(no_lines, events, spacing, top, bars, lines)
-    return events
+    return events, stems
+
+
+def _drop_crowded_wholes(events: list[Event], spacing: float) -> list[Event]:
+    """没符干的全音符和别的音横向挨得不到一个线距（又没并成和弦）：是临时记号、装饰音旁边的空心笔画，不是全音符。
+    离得远的不动：全音符连八分音符、前面是调号的全音符都是真的。"""
+    sounding = [event for event in events if not event.rest]
+    return [
+        event
+        for event in events
+        if event.rest
+        or event.duration != 1
+        or event.stem is not None
+        or not any(other is not event and abs(other.x - event.x) < spacing for other in sounding)
+    ]
 
 
 def _without_shadows(darkness: np.ndarray, spacing: float) -> np.ndarray:
@@ -277,15 +315,29 @@ def _noteheads(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int) -
 
 def _ledgered(ink: np.ndarray, head: tuple[float, float, bool], lines: list[float], spacing: float) -> bool:
     """离开五线谱一个线距左右以上的符头，和谱之间一定有加线（第一条加线在最外那条谱线外一个线距）。
-    没有加线的是谱外的别的东西：速度记号 "♩ = 156" 里的音符、文字。"""
+    没有加线的是谱外的别的东西：速度记号 "♩ = 156" 里的音符、文字、谱上方的小圈。"""
     hx, hy, _hollow = head
     if lines[0] - 0.75 * spacing <= hy <= lines[-1] + 0.75 * spacing:
         return True
-    row = lines[0] - spacing if hy < lines[0] else lines[-1] + spacing
+    above = hy < lines[0]
+    away = (lines[0] - hy) if above else (hy - lines[-1])
     reach = max(1, int(round(0.15 * spacing)))
-    band = ink[max(0, int(round(row)) - reach) : int(round(row)) + reach + 1, max(0, int(hx - 1.2 * spacing)) : int(hx + 1.2 * spacing) + 1]
-    # 加线比符头还宽一点：一行里连着的墨有一个线距以上。
-    return any(_longest_true_run(line) >= spacing for line in band.astype(bool))
+    left = max(0, int(hx - 1.2 * spacing))
+    # 加线比符头还宽一点：一行里连着的墨有一个线距以上，而且穿过符头中间（旁边真符头的加线、横笔不算）。
+    middle = (hx - 0.3 * spacing - left, hx + 0.3 * spacing - left)
+    # 谱和符头之间的每一条加线都要有：离得远的符头只借到旁边音的第一条加线不算。
+    for step in range(1, max(1, int(away / spacing + 0.25)) + 1):
+        row = int(round(lines[0] - step * spacing if above else lines[-1] + step * spacing))
+        band = ink[max(0, row - reach) : row + reach + 1, left : int(hx + 1.2 * spacing) + 1]
+        if not any(_crosses(line, middle, spacing) for line in band.astype(bool)):
+            return False
+    return True
+
+
+def _crosses(line: np.ndarray, middle: tuple[float, float], spacing: float) -> bool:
+    """一行墨里有一段一个线距以上的连续墨盖住 middle 这一段列。"""
+    edges = np.flatnonzero(np.diff(np.concatenate(([False], line, [False])).astype(np.int8)))
+    return any(end - start >= spacing and start <= middle[1] and end - 1 >= middle[0] for start, end in zip(edges[::2], edges[1::2]))
 
 
 def _drop_beam_heads(
@@ -979,6 +1031,9 @@ def _apply_tuplets(
         x, y, width, height, _area = (int(value) for value in stats[index])
         if not 0.6 * spacing <= height <= 1.6 * spacing or not 0.35 * spacing <= width <= 1.2 * spacing:
             continue
+        # 连音数字是瘦高的（宽不到高的八成）；和高一样宽的多是滑音斜线、别的记号。
+        if width > 0.9 * height:
+            continue
         cx, cy = x + width / 2.0, y + height / 2.0 + top
         # 连音数字写在谱表外；谱表里面的粗体数字是拍号。
         if lines[0] - 0.3 * spacing < y + height / 2.0 < lines[-1] + 0.3 * spacing:
@@ -988,7 +1043,6 @@ def _apply_tuplets(
         if above and (cx < bars[0] + 5.5 * spacing or cx > bars[1] - 2.5 * spacing):
             continue
         # 行首小节的号排在谱号、调号后面，离小节线可能十来个线距。连音数字只有一位：左右紧挨着一样高、不比数字宽的块，是小节号的一位（连音括号也一样高，但宽得多）。
-        # shortcut: 一位数的小节号（2～9）排在行首调号后面时还会当成连音，真遇到再按"和本行别的小节号同高"判断。
         if above and any(
             other != index
             and 0.6 * spacing <= stats[other, 3] <= 1.6 * spacing
@@ -1018,6 +1072,8 @@ def _apply_tuplets(
         clear = label in "356" and score >= 0.6 and score - ranked[1][1] >= 0.05
         if not clear and span is None:
             continue
+        if span is None and above and _number_like(mask, notes, x, y, width, height, spacing):
+            continue
         # 两边有括号时，数字认不清也当 3（斜体的 3 和模板差得远）。
         number = int(label) if clear else 3
         if span is not None:
@@ -1036,6 +1092,22 @@ def _apply_tuplets(
             event.duration *= ratio
         group[0].tuplet_mark = "start"
         group[-1].tuplet_mark = "stop"
+
+
+def _number_like(
+    mask: np.ndarray, notes: list[Event], x: int, y: int, width: int, height: int, spacing: float
+) -> bool:
+    """谱表上方、没括号的数字像不像行首的小节号（排在谱号、调号后面，小节线旁的排除管不到）：
+    左右 0.6 个线距内有半个字高以上的墨（多位号的另一位，抹线、去阴影常把它拆成几块，按连通块认不出来）；
+    或者离最近的有符干的音超过 1.2 个线距（没括号的连音数字正对着一组音的中间那根符干）。"""
+    band = mask[max(0, y - int(round(0.3 * spacing))) : y + height + int(round(0.3 * spacing))]
+    reach = int(round(0.6 * spacing))
+    for x0, x1 in ((max(0, x - reach), max(0, x - 1)), (x + width + 1, x + width + 1 + reach)):
+        rows = np.flatnonzero(band[:, x0:x1].any(axis=1))
+        if rows.size and rows[-1] - rows[0] + 1 >= 0.5 * height:
+            return True
+    cx = x + width / 2.0
+    return min((abs(note.x - cx) for note in notes if note.stem is not None), default=np.inf) > 1.2 * spacing
 
 
 def _stem_end(note: Event, top: int) -> tuple[float, bool]:
@@ -1111,7 +1183,8 @@ def stem_event(
         bottom = min(bottom, int(limit[1]))
     ink = (255 - image[top:bottom]) >= 110
     no_lines = _without_staff_lines(ink, [line - top for line in staff.lines], spacing)
-    stems = [stem for stem in _stems(no_lines, spacing, *bars) if abs(stem[0] - x) <= 0.8 * spacing]
+    all_stems = _stems(no_lines, spacing, *bars)
+    stems = [stem for stem in all_stems if abs(stem[0] - x) <= 0.8 * spacing]
     if not stems:
         return None
     stem_x, y0, y1 = min(stems, key=lambda stem: abs(stem[0] - x))
@@ -1119,6 +1192,13 @@ def stem_event(
     beams = max(up, down)
     # 符杠在哪一头，符头就在另一头（X 形闷音符头的高度要用来推品位）。X 的符干接在它的尖上，离中心还有半个线距。
     reach = 0.5 * spacing
+    # 上头一道符尾都没有、下头只数到一道，而下头符干左边量得出 X 大小的符头、上头量不出：这一道是 X 的斜臂，
+    # 是四分音符、符头在下头。别的情况不归这条管（上头右边可能是符尾，下头左边可能是小节号）。
+    # 下头那一道连到旁边另一根符干的下头，是斜符杠（符头在上头、可能被截在图外），也不归这条管。
+    if up == 0 and down == 1 and not _beam_to_neighbor(no_lines, all_stems, (stem_x, y0, y1), spacing):
+        low_head = _x_head_center(no_lines, stem_x, y1, True, spacing)
+        if low_head is not None and _x_head_center(no_lines, stem_x, y0, False, spacing) is None:
+            return Event(x=float(stem_x), duration=Fraction(1, 4), beams=0, head_y=low_head + top, stem_up=True)
     if up > down:
         head_y, stem_up = float(y1 + top + reach), True
     elif down > up:
@@ -1144,11 +1224,34 @@ def stem_event(
     return Event(x=float(stem_x), duration=BASE.get(min(beams, 3), Fraction(1, 4)), beams=beams, head_y=head_y, stem_up=stem_up)
 
 
+def _beam_to_neighbor(no_lines: np.ndarray, stems: list[tuple[int, int, int]], stem: tuple[int, int, int], spacing: float) -> bool:
+    """符干下头和旁边（8 个线距内）另一根符干的下头之间，几乎每一列都有墨贴着两端连线：一道符杠把它们连着。"""
+    x, _, end = stem
+    pad = max(1, int(round(0.4 * spacing)))
+    for other_x, _, other_end in stems:
+        if other_x == x or abs(other_x - x) > 8 * spacing:
+            continue
+        columns = range(min(x, other_x) + 1, max(x, other_x))
+        if not columns:
+            continue
+        hits = 0
+        for column in columns:
+            y = end + (other_end - end) * (column - x) / (other_x - x)
+            hits += bool(no_lines[max(0, int(y) - pad) : int(y) + pad + 1, column].any())
+        if hits >= 0.85 * len(columns):
+            return True
+    return False
+
+
 def _x_head_center(no_lines: np.ndarray, stem_x: int, end: int, stem_up: bool, spacing: float) -> float | None:
     """符干那头的 X 形符头（谱线已抹掉）：符干朝上时符头在符干左边，朝下时在右边。在末端上下一个多线距里
     找挨着符干的那块墨，高度像一个符头（0.6~1.4 线距）就返回它上下两端的中点。"""
     width = int(round(1.3 * spacing))
-    left, right = (max(0, stem_x - width), max(0, stem_x - 1)) if stem_up else (stem_x + 2, stem_x + width + 1)
+    # 符干自己那几列不算（stem_x 是符干中线，符干有两三个像素粗），不然量到的是一长段符干。
+    trim = max(2, int(round(0.2 * spacing)))
+    left, right = (max(0, stem_x - width), max(0, stem_x - trim)) if stem_up else (stem_x + trim, stem_x + width + 1)
+    if left >= right:
+        return None
     y0, y1 = max(0, int(end - 1.5 * spacing)), min(no_lines.shape[0], int(end + 1.5 * spacing) + 1)
     rows = np.flatnonzero(no_lines[y0:y1, left:right].any(axis=1))
     if not len(rows):

@@ -236,7 +236,8 @@ def key_signature(image: np.ndarray, lines: list[float], spacing: float, x0: int
     只认按调号次序、落在规定高度上的一串升号或降号：
     - 升号是两道挨着（不到 0.6 个线距）、上端差不多齐的竖笔，上下两端的中点是它的位置；还原号的两道竖笔一高一低，不算；
     - 降号是一道竖笔，下端往上 0.8 个线距是它的位置（圆肚的中间），右下方要有圆肚；
-    - 最后一个后面空出半个线距以上（小节里临时升降号后面紧挨着音符）。
+    - 最后一个后面空出半个线距以上（小节里临时升降号后面紧挨着音符）；谱线残留的一两行墨不算。
+    同一道竖笔被谱线断成上下两截的，先接回一根。
     """
     top = int(max(0, lines[0] - 2.0 * spacing))
     bottom = int(min(image.shape[0], lines[-1] + 2.0 * spacing))
@@ -256,6 +257,16 @@ def key_signature(image: np.ndarray, lines: list[float], spacing: float, x0: int
                 start = max(start, float(x + w))
             continue
         found.append((x, (y + top - lines[0]) / spacing, (y + h + top - lines[0]) / spacing))
+    # 同一道竖笔在谱线处断成上下两截（谱线抹掉留下的缺口）：接回一根，不然升号的两道竖笔配对会错位。
+    # 只按横坐标排序，下半截偏左一像素时会排在前面：上下两截哪个在前都要接。
+    merged: list[tuple[int, float, float]] = []
+    for item in found:
+        prev = merged[-1] if merged else None
+        if prev and abs(item[0] - prev[0]) <= 1 and -0.1 <= max(prev[1], item[1]) - min(prev[2], item[2]) <= 0.2:
+            merged[-1] = (min(prev[0], item[0]), min(prev[1], item[1]), max(prev[2], item[2]))
+        else:
+            merged.append(item)
+    found = merged
     clef = _clef_end(image, lines, spacing, x0, x1)
     if clef is not None:
         start = max(start, float(clef - x0))
@@ -272,8 +283,9 @@ def key_signature(image: np.ndarray, lines: list[float], spacing: float, x0: int
     ink = cv2.subtract(ink, cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, max(5, int(round(1.5 * spacing)))), np.uint8)))
 
     def clear_after(right: int) -> bool:
+        # 谱线抹不干净会留一两行残墨；后面紧挨着的音符是竖着好几行的墨。
         window = ink[:, right + 2 : right + 2 + int(round(0.5 * spacing))]
-        return window.size > 0 and not window.any()
+        return window.size > 0 and window.any(axis=1).sum() <= 2
 
     sharps = _sharps(chain, spacing, bass)
     if sharps:

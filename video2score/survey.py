@@ -4,6 +4,8 @@
 - 谱带（band）：横贯画面的一行谱，横着滚动或一格一格跳。大多数动态谱视频是这种。
 - 整页（page）：打谱软件的页面视图录屏，一屏是一张白纸上好几行谱，上下滚动或翻页。
   按白纸认：包住谱线、左右两边是软件界面（不贯通画面）的白纸。不按每帧几行谱认，谱带的框有时也框进两三行。
+  纸铺满画面宽度的（打谱软件窗口里只有页面）认不出白纸，再看谱行：一半以上的抽样帧里有两行以上结构相同的完整谱行，
+  而且谱行在帧之间上下挪动（竖着滚动），也按整页处理。
 
 另看要不要放大：谱面小时数字、滑音线、连线挤在两三个像素里，各处按线距定的门槛都不准，放大到线距约 _TARGET 像素
 再找小节常常读得准得多；但同样大小的谱面，有的放大后反而读得差（原图本来清楚，放大只是糊开）。光看线距定不了，
@@ -12,6 +14,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import asdict, dataclass
 
 import cv2
@@ -37,6 +40,11 @@ _GAIN = 1.2
 _SURE = 0.8
 # 两种尺寸有把握的读数都不到这么多：字体和通用模板差得远，比不出来。这时按调好门槛的线距放大。
 _FEW = 20
+# 竖着滚动的整页：一帧里结构相同的完整谱行至少这么多行。
+_PAGE_ROWS = 2
+# 谱行在前后两个抽样帧之间挪动超过这么多个线距才算滚动（画面抖一两个像素不算），至少挪动 _SCROLLS 次。
+_SCROLL = 1.5
+_SCROLLS = 2
 
 
 @dataclass(frozen=True)
@@ -109,6 +117,8 @@ def survey(
         return Mode()
     spacing = float(np.median(spacings))
     layout = "page" if pages * 2 > len(rows) else "band"
+    if layout == "band" and not any(value is not None for value in ratios) and _scrolling_page(seen):
+        layout = "page"
     scale = 1.0
     trials: tuple[tuple[float, int], ...] = ()
     larger = _TARGET / spacing
@@ -135,6 +145,35 @@ def _systems(frame: Frame, ratios) -> tuple[list, bool]:
         if found:
             return found, page is not None
     return [], False
+
+
+def _page_rows(frame: Frame) -> list:
+    """整帧里结构相同（每行几组谱线、各几条）、线距相近的谱行，按从上到下。线距小得多的是界面上的杂线。"""
+    for candidate in (frame, inverted(frame)):
+        systems = find_systems(np.ascontiguousarray(candidate.rgb))
+        if systems:
+            break
+    if not systems:
+        return []
+    biggest = max(system.spacing for system in systems)
+    systems = [system for system in systems if system.spacing >= 0.8 * biggest]
+    shape = Counter(tuple(staff.count for staff in system.staves) for system in systems).most_common(1)[0][0]
+    return [system for system in systems if tuple(staff.count for staff in system.staves) == shape]
+
+
+def _scrolling_page(frames: list[Frame]) -> bool:
+    """纸铺满画面宽度、竖着滚动的整页视图：一半以上的帧有 _PAGE_ROWS 行以上结构相同的谱行，谱行位置至少挪动 _SCROLLS 次。
+    横向滚动的谱带一帧只有一行（五弦贝斯的五线谱和 TAB 都是五条线，也配成一行）；多行的谱带位置不动。"""
+    layouts = [_page_rows(frame) for frame in frames]
+    multi = [rows for rows in layouts if len(rows) >= _PAGE_ROWS]
+    if not frames or len(multi) * 2 <= len(frames):
+        return False
+    moves = sum(
+        1
+        for before, after in zip(multi, multi[1:])
+        if len(before) != len(after) or any(abs(a.top - b.top) >= _SCROLL * min(a.spacing, b.spacing) for a, b in zip(before, after))
+    )
+    return moves >= _SCROLLS
 
 
 def _confident(frames: list[Frame], ratios, scale: float, page: bool) -> int:

@@ -12,6 +12,10 @@ from video2score.staff import System, chroma, find_systems
 
 # 小节上下各留几个线距：上面是小节号、高音和演奏记号，下面是 TAB 下方的节奏符干。
 PAD_ABOVE = 6.0
+# 行首格另截的速度条：从小节图上沿再往上 ABOVE_EXTRA 个线距，截到上沿往下 ABOVE_OVERLAP 个线距
+# （速度记号有时印到谱表上方 7 个线距，横跨小节图上沿，这一条里是完整的）。
+ABOVE_EXTRA = 2.0
+ABOVE_OVERLAP = 2.0
 PAD_BELOW = 4.5
 # 小节号所在的一块：小节线左边、右边、上面各几个线距。
 LABEL_LEFT = 2.5
@@ -60,6 +64,8 @@ class Measure:
     # 谱行第一小节才有：它左边那一段（竖排的乐器名、TAB 左边的调弦字母）。
     # 和 darkness 同样的行，宽 PREFIX_WIDTH 个线距，右端贴着 darkness 的左端。别的小节是 None。
     prefix: np.ndarray | None = field(repr=False, default=None)
+    # 谱行第一小节才有：横跨小节图上沿的一条（见 ABOVE_EXTRA），印得高的速度记号在这里是完整的。宽和 darkness 一样。
+    above: np.ndarray | None = field(repr=False, default=None)
     # 右边界是谱面框的右沿、不是小节线：这一格被截断了。
     cut: bool = False
     # 追踪时读出的小节号和把握（track.Tracker 填写；读不出为 None）。
@@ -324,6 +330,7 @@ def _system_measures(
         if not found:
             # 谱行第一小节（开头那段谱线太短、不算小节时，是第二段）左边：乐器名、调弦字母（和只有谱头的那一段）。
             measure.prefix = _prefix_patch(darkness, box, (ox, oy), (lo, hi), height, spacing, head_left)
+            measure.above = _above_patch(darkness, box, (ox, oy), upper, (cx0, cx1), width, spacing)
         if tinted is not None:
             colored = np.zeros((height, width), np.uint8)
             colored[lo - oy : hi - oy, cx0 - ox : cx1 - ox] = tinted[lo - dy : hi - dy, cx0 - dx : cx1 - dx]
@@ -419,6 +426,30 @@ def _clef_edge(system: System, darkness: np.ndarray) -> list[int]:
         if a > 1.5 * sp or b - a > 1.3 * sp or _height(ink[:, a:b]) < 2.0 * sp:
             return []
     return [left]
+
+
+def _above_patch(
+    darkness: np.ndarray,
+    box: tuple[int, int, int, int],
+    origin: tuple[int, int],
+    upper: float,
+    columns: tuple[int, int],
+    width: int,
+    spacing: float,
+) -> np.ndarray | None:
+    """小节图上沿（整帧坐标 origin 的 y）往上 ABOVE_EXTRA、往下 ABOVE_OVERLAP 个线距的一条，不伸进上一行、不出谱面框。
+    上沿以上一行也截不到返回 None。"""
+    dx, dy = box[0], box[1]
+    ox, oy = origin
+    extra = int(round(ABOVE_EXTRA * spacing))
+    bottom = min(oy + int(round(ABOVE_OVERLAP * spacing)), box[3])
+    lo = max(oy - extra, int(np.ceil(upper)), dy)
+    if lo >= oy:
+        return None
+    patch = np.zeros((bottom - (oy - extra), width), np.uint8)
+    cx0, cx1 = columns
+    patch[lo - (oy - extra) :, cx0 - ox : cx1 - ox] = darkness[lo - dy : bottom - dy, cx0 - dx : cx1 - dx]
+    return patch
 
 
 def _prefix_patch(

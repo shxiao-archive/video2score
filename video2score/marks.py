@@ -133,7 +133,8 @@ def _accidental(piece: np.ndarray, letter_width: int) -> int:
 
 def read_tempo(image: np.ndarray, staff_top: float, spacing: float, bars: tuple[int, int]) -> int | None:
     """第一小节上方的"♩ = 数字"。找等号：两道一样长的短横上下叠着；读它右边、同一高度的几位数字。"""
-    y0 = max(0, int(staff_top - 4.5 * spacing))
+    # 有的谱面速度印得高，在谱表上方 6 个线距左右。
+    y0 = max(0, int(staff_top - 6.5 * spacing))
     y1 = max(y0, int(staff_top - 0.3 * spacing))
     region = (image[y0:y1, bars[0] : bars[1]] < 128).astype(np.uint8)
     if region.size == 0:

@@ -112,6 +112,10 @@ def find_staves(gray: np.ndarray, cover: float = 0.40) -> list[Staff]:
             ledger = _ledger_end(extents[start : start + count], median)
             if ledger and count == 6:
                 continue
+            # 门槛放低时（整页视图），五线谱下面一排高度一样的符杠也能凑成一"条线"，刚好离第五线一个线距。
+            # 它比别的线稀得多（不到中间几条的四成）：六条的不要，让五线谱自己成组。
+            if count == 6 and min(extents[start][0], extents[start + count - 1][0]) < 0.4 * float(np.median([extent[0] for extent in extents[start + 1 : start + count - 1]])):
+                continue
             tightness = sum((gap - median) ** 2 for gap in gaps)
             candidates.append((ledger, tightness, start))
         candidates.sort()

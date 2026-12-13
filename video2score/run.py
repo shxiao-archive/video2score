@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 
 from video2score.images import read_gray, write_image
-from video2score.clean import CleanMeasure, render_prefix, render_slot
+from video2score.clean import CleanMeasure, render_above, render_prefix, render_slot
 from video2score.frames import frames_between, iter_frames, video_info
 from video2score.header import Header, content_start, erase_label_after_header, extract_header
 from video2score.tidy import geometry, has_multirest
@@ -309,6 +309,10 @@ def _finish(job_dir: Path, manifest: dict[str, Any], slots: list[Slot], options:
     prefix = render_prefix(slots)
     if prefix is not None:
         write_image(job_dir / _PREFIX, prefix)
+    # 第一小节图上面再高一点的一条：速度记号印得高、小节图截不全时读速度用。
+    above = render_above(slots)
+    if above is not None:
+        write_image(job_dir / _TEMPO, above)
     say("排版……")
     pdf_path = job_dir / "score.pdf"
     pages = write_score_pdf(pdf_path, cleaned, [slot.number for slot in slots], title, prefix, artist, credit)
@@ -436,6 +440,7 @@ def _notation(measures: list[CleanMeasure]) -> str:
 
 # 乐谱开头那一段（乐器名、调弦字母）存在小节库里。
 _PREFIX = "measures/prefix.png"
+_TEMPO = "measures/tempo.png"
 
 
 def write_score_pdf(

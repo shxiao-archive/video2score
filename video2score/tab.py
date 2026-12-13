@@ -724,6 +724,14 @@ def _read_group(
                 if cut_label is not None and cut_label.isdigit():
                     arcs[id(cut)] = _arc_side(glyph, cut)
                     glyph, label, score, canvas = cut, cut_label, cut_score, cut_canvas
+        if label in ("(", ")", "1") and typical and glyph.height > 1.5 * typical:
+            # 括号只比数字高三成左右。高出一半以上的是 "1" 和挂在下面的弧线（延音、sl.）、弦线残段连成的一块，
+            # 模板认成括号或 1（后面又会被当成淡的括号）：只留上面一个字高再认，认成有把握的数字才换。
+            cut = _below_arc(glyph, typical, upper=True)
+            if cut is not None:
+                cut_label, cut_score, cut_canvas = _read_glyph(cut, region, bank)
+                if cut_label is not None and cut_label.isdigit() and cut_score >= 0.7:
+                    glyph, label, score, canvas = cut, cut_label, cut_score, cut_canvas
         if label is None and typical and glyph.width > 0.9 * typical:
             # 斜线和数字粘成了一块（"\2"、"5/"）：竖着切开，一半是斜线、一半认得出数字就拆成两块。
             pair = _split_slash(glyph, region, bank)
@@ -755,16 +763,31 @@ def _read_group(
             label = "rest"
         read.append((glyph, label, score, canvas))
     # 淡的括号常被认成 1：比一般数字高出一截、又紧挨着数字的 "1"，在数字左边是 "("，右边是 ")"。
+    # 模板也常把左右括号认反：笔画看得出弯向的，按弯向定左右。
     if typical:
         for index, (glyph, label, score, canvas) in enumerate(read):
-            if label != "1" or glyph.height < 1.15 * typical:
+            tall_one = label == "1" and glyph.height >= 1.15 * typical
+            if label not in ("(", ")") and not tall_one:
                 continue
             after = read[index + 1][1] if index + 1 < len(read) else None
             before = read[index - 1][1] if index else None
-            if after is not None and after.isdigit():
+            # 高 "1" 要挨着数字、括号或认不出的块（括号里的数字常常淡得认不出）才可能是括号。
+            neighbours = [read[other][1] for other in (index - 1, index + 1) if 0 <= other < len(read)]
+            beside = any(item is None or item.isdigit() or item in ("(", ")") for item in neighbours)
+            side = _paren_side(glyph, typical) if label != "1" or beside else None
+            if side is not None:
+                read[index] = (glyph, side, score, canvas)
+            elif tall_one and after is not None and after.isdigit():
                 read[index] = (glyph, "(", score, canvas)
-            elif before is not None and before.isdigit():
+            elif tall_one and before is not None and before.isdigit():
                 read[index] = (glyph, ")", score, canvas)
+        # 一对括号正好夹着一个认不出的块：括号里只会是品位，放宽门槛按数字重认。
+        for index in range(1, len(read) - 1):
+            glyph, label, score, canvas = read[index]
+            if label is None and read[index - 1][1] == "(" and read[index + 1][1] == ")":
+                digit, digit_score, _margin = classify(canvas, bank, narrow=_narrow(glyph))
+                if digit is not None and digit.isdigit() and digit_score >= 0.5:
+                    read[index] = (glyph, digit, digit_score, canvas)
     segments: list[list[tuple[_Glyph, str | None, float, np.ndarray]]] = [[]]
     slides: list[tuple[str, float] | None] = [None]
     leading: str | None = None
@@ -832,12 +855,30 @@ def _read_group(
     return notes
 
 
-def _below_arc(glyph: _Glyph, typical: float) -> _Glyph | None:
-    """高块里下面一个字高的那一截（去掉搭在上面的弧线），左右收到有墨的列。"""
+def _paren_side(glyph: _Glyph, typical: float) -> str | None:
+    """括号的弯向：中间一段墨比顶、底两段的平均偏左是 "("，偏右是 ")"。
+    看曲率而不是和顶比，斜着的直竖笔（斜体的 1）不算弯；偏得不到 0.1 个字高、或哪一段没有墨，返回 None。"""
+    height = glyph.mask.shape[0]
+    band = max(1, height // 5)
+    centers = []
+    for start in (0, (height - band) // 2, height - band):
+        columns = np.nonzero(glyph.mask[start : start + band])[1]
+        if columns.size == 0:
+            return None
+        centers.append(float(columns.mean()))
+    bend = centers[1] - 0.5 * (centers[0] + centers[2])
+    if abs(bend) < 0.1 * typical:
+        return None
+    return "(" if bend < 0 else ")"
+
+
+def _below_arc(glyph: _Glyph, typical: float, upper: bool = False) -> _Glyph | None:
+    """高块里下面一个字高的那一截（去掉搭在上面的弧线），左右收到有墨的列。upper：反过来留上面那一截（弧线挂在下面）。"""
     keep = int(round(1.05 * typical))
     if glyph.height <= keep:
         return None
-    part = glyph.mask[glyph.height - keep :]
+    start = 0 if upper else glyph.height - keep
+    part = glyph.mask[start : start + keep]
     # 只留最大的一块（数字本身）：旁边断开的弦线残段、弧线的尾巴不要。
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(part.astype(np.uint8), connectivity=8)
     if count < 2:
@@ -848,7 +889,7 @@ def _below_arc(glyph: _Glyph, typical: float) -> _Glyph | None:
     if columns.size == 0 or rows.size == 0:
         return None
     part = part[rows[0] : rows[-1] + 1, columns[0] : columns[-1] + 1]
-    y0 = glyph.y1 - keep + int(rows[0])
+    y0 = glyph.y0 + start + int(rows[0])
     x0 = glyph.x0 + int(columns[0])
     return _Glyph(x0, y0, x0 + part.shape[1], y0 + part.shape[0], part, glyph.string)
 
@@ -937,7 +978,7 @@ def _split_run(
     拆到每段不超过两位为止（两位数里两个字挨得最近）。空隙按字的中心量："1" 很窄，按边量 "12" 里面的空反而显得大。"""
     if len(segment) <= 2 or not all(label is not None and label.isdigit() for _g, label, _s, _c in segment):
         return [segment]
-    if 4 <= len(segment) <= 12:
+    if len(segment) >= 4 and _split_count([label for _g, label, _s, _c in segment]) <= _MAX_SPLITS:
         even = _even_split(segment)
         if even is not None:
             return even
@@ -953,6 +994,20 @@ def _split_run(
         if all(len(piece) <= 2 for piece in pieces):
             return pieces
     return [segment]
+
+
+# _even_split 逐个试所有拆法：12 个字的串最多 233 种（全是能配成两位数的字时）。超过这个数的长串退回按空隙拆，免得一串 "1" 拖慢。
+_MAX_SPLITS = 233
+
+
+def _split_count(labels: list[str]) -> int:
+    """一串数字有几种合法拆法（每段一位，或不以 0 开头、不超过 24 的两位）。"""
+    counts = [1] + [0] * len(labels)
+    for end in range(1, len(labels) + 1):
+        counts[end] = counts[end - 1]
+        if end >= 2 and labels[end - 2] != "0" and int(labels[end - 2] + labels[end - 1]) <= 24:
+            counts[end] += counts[end - 2]
+    return counts[-1]
 
 
 def _even_split(segment: list) -> list[list] | None:
@@ -1675,9 +1730,12 @@ def _attack_letter(mask: np.ndarray) -> str | None:
         right = mask[:, stem + 1 :]
         if right.size == 0:
             return None
-        # 最下面两行是衬线，不算。
-        upper, lower = right[: height // 2].sum(), right[int(0.65 * height) : max(int(0.65 * height) + 1, height - 2)].sum()
-        return "pop" if upper > 0 and lower <= 0.15 * upper else None
+        # 下截从 3/4 高处算起（有的字体圈的底边落到六成高）；最下面是衬线（至少两行、约 15% 高），不算。字小时至少留一行。
+        low = int(0.75 * height)
+        upper, lower = right[: height // 2].sum(), right[low : max(low + 1, height - max(2, round(0.15 * height)))].sum()
+        # 圈要往下伸到三分之一高以下："full" 里的 f 只在顶上勾一下。离竖笔一列以外才算（竖笔上半截常粗一列）。
+        rows = np.flatnonzero(right[:low, 1:].any(axis=1))
+        return "pop" if upper > 0 and lower <= 0.15 * upper and rows.size and rows[-1] >= 0.35 * height else None
     # S：上、中、下三段都有墨，左上和右下各有一笔（反过来的 Z 字形走向）。
     thirds = [mask[int(i * height / 3) : int((i + 1) * height / 3)].any() for i in range(3)]
     if not all(thirds):

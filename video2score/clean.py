@@ -115,6 +115,23 @@ def render_prefix(slots: list[Slot]) -> np.ndarray | None:
     return None
 
 
+def render_above(slots: list[Slot]) -> np.ndarray | None:
+    """第一格小节图上面另截的那一条（Measure.above，印得高的速度记号）：各次观测投票，白底黑字的灰度图；没有墨返回 None。"""
+    if not slots:
+        return None
+    patches = [item.above for item in slots[0].observations if item.above is not None]
+    patches = [patch for patch in patches if patch.shape == patches[0].shape] if patches else []
+    if not patches:
+        return None
+    spacing = slots[0].latest.spacing
+    darkness = np.median(np.stack(patches).astype(np.float32), axis=0)
+    ink = np.clip((darkness - _PAPER) / (_FULL - _PAPER), 0.0, 1.0)
+    ink = _drop_gray_blobs(_drop_specks(ink, spacing), spacing)
+    if not (ink >= 0.5).any():
+        return None
+    return (255.0 - ink * 255.0).round().astype(np.uint8)
+
+
 def _same_width(slot: Slot) -> list[Measure]:
     """同一个小节不管什么时候再出现，宽度都一样（小节线只差一两像素）。宽度明显不同的观测是按截断的号
     并进来的别的小节（157 读成 57）：按宽度分组，留读到本格号最多、观测最多的那一组。"""

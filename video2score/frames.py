@@ -109,7 +109,7 @@ def score_box(
     systems = legacy_systems(gray)
     if not systems:
         return None
-    page_box = _white_page_box(gray, systems, chrome=not page)
+    page_box = _white_page_box(gray, systems, chrome=not page, full_width=page)
     box = page_box if page_box is not None else _band_box(gray, _best_cluster(systems))
     if box[2] - box[0] < 20 or box[3] - box[1] < 20:
         return None
@@ -178,12 +178,14 @@ def _white_page_box(
     gray: np.ndarray,
     systems: list[tuple[float, float, float, int]],
     chrome: bool = True,
+    full_width: bool = False,
 ) -> tuple[int, int, int, int] | None:
     """深色界面里、包住谱线的白纸。满幅亮底或小亮斑不算。
 
     chrome=False（整页视图）：不查四周是不是深色界面；白纸可以碰到画面上下沿（翻页、滚动时一张纸只露出一截）、
     一侧粘上界面上浅色的滚动条（框的左右两边不够白的列由 _trim_white_page 去掉），
     上下叠着露出两张纸时框住两张（中间的灰缝由 measures._band_edges 挡在小节外面）。
+    full_width（survey 已经按谱行认定是整页）：纸可以左右都贴着画面边（软件窗口里只有页面），上下照样修掉界面栏。
     """
     if chrome and not _dark_chrome(gray):
         return None
@@ -204,7 +206,7 @@ def _white_page_box(
         if chrome and (x <= 8 or y <= 8 or x + box_w >= width - 8 or y + box_h >= height - 8):
             continue
         # 整页视图：纸的一侧可能和界面上浅色的滚动条连成一片（修边以后再查左右边沿），但不会左右都贯通（那是横贯画面的谱带）。
-        if not chrome and x <= 8 and x + box_w >= width - 8:
+        if not chrome and not full_width and x <= 8 and x + box_w >= width - 8:
             continue
         count = sum(
             1
@@ -224,7 +226,7 @@ def _white_page_box(
         stacked = [box for box in pages if min(box[2], best[2]) - max(box[0], best[0]) >= 0.8 * (best[2] - best[0])]
         best = (min(box[0] for box in stacked), min(box[1] for box in stacked), max(box[2] for box in stacked), max(box[3] for box in stacked))
     trimmed = _trim_white_page(gray, best, systems)
-    if not chrome and (trimmed[0] <= 8 or trimmed[2] >= width - 8):
+    if not chrome and not full_width and (trimmed[0] <= 8 or trimmed[2] >= width - 8):
         # 修掉两边不够白的列以后还碰着画面左右沿：是贴着画面边上的白底（谱带旁边的白色竖栏），不是软件界面里的一张纸。
         return None
     return trimmed

@@ -19,6 +19,7 @@ import numpy as np
 
 from video2score.images import read_gray
 from video2score.header import key_signature
+from video2score.measures import ABOVE_EXTRA
 from video2score.rhythm import BASE, Event, fermatas, read_staff_rhythm, staff5, stem_event, whole_event
 from video2score.tab import (
     Bank,
@@ -123,6 +124,8 @@ class Marks:
     tempo_estimated: bool = False
     # 用户选的乐器：True 贝斯、False 吉他、None 没选（按调弦猜）。
     bass: bool | None = None
+    # 调号是数竖笔估的（前缀图里没有谱号）：第一小节按调号位置规则认出来的更可信，read_job 会换掉它。
+    key_guessed: bool = False
 
 
 def standard_tuning(strings: int, bass: bool | None = None) -> tuple[int, ...] | None:
@@ -191,11 +194,18 @@ def score_marks(job_dir: Path) -> Marks:
         marks.key = found[0]
     elif heads:
         marks.key = key_fifths(heads)
+        marks.key_guessed = marks.key is not None
     # 清洗图上 "=" 的细横常被多帧投票投掉：几张原图也各读一遍，取最多的。
     top = float(first["staff_top"]) + float(first["lines"][0])
     paths = [first["image"], first.get("raw"), *(first.get("raws") or [])]
     images = [read_gray(job_dir / path) for path in paths if path]
     tempos = [found for image in images if image is not None and (found := read_tempo(image, top, float(first["spacing"]), tuple(first["bars"][:2]))) is not None]
+    above_path = job_dir / "measures" / "tempo.png"
+    if not tempos and above_path.is_file():
+        # 速度印得高、小节图上沿把它截断了：读横跨上沿另截的那一条（旧作业没有这张图）。
+        above = read_gray(above_path)
+        found = read_tempo(above, top + round(ABOVE_EXTRA * float(first["spacing"])), float(first["spacing"]), tuple(first["bars"][:2])) if above is not None else None
+        tempos = [found] if found is not None else []
     marks.tempo = Counter(tempos).most_common(1)[0][0] if tempos else None
     return marks
 
@@ -263,6 +273,9 @@ def read_job(job_dir: Path, progress: Callable[[str], None] | None = None, marks
     _settle_meters(measures)
     if marks is None:
         marks = score_marks(job_dir)
+    if marks.key_guessed and opening is not None:
+        marks.key, marks.key_guessed = opening, False
+    _check_key_changes(measures, marks.key or 0, bass, marks.tuning)
     if marks.tuning is None:
         marks.tuning = tuning_from_heads(measures, marks)
     _notes_from_heads(measures, marks)
@@ -482,6 +495,8 @@ def _read_measure(
     if meter is not None and span is not None:
         groups = [group for group in groups if not span[0] - margin <= group.x <= span[1] + margin]
     limit = (0, tab.top - 1.2 * tab.spacing)
+    # 符干被窗口切到时读图窗口最多扩到这里：TAB 上沿之上 0.3 个线距（整页视图五线谱和 TAB 只隔三个多线距）。
+    reach = (0, tab.top - 0.3 * tab.spacing)
     # 小节开头印的调号（行首、行中转调）：记下来，升降号那一段不读音。
     key = key_signature(clean if clean is not None and clean.shape == image.shape else image, list(staff.lines), staff.spacing, bars[0], bars[-1], bass)
     if key is None and clean is not None and opening is not None:
@@ -500,11 +515,14 @@ def _read_measure(
     if start is not None:
         # 行首谱号那一段 TAB 上的字母（T、A、B）不是品位。调号范围不算：误认的调号会吃掉真的品位。
         groups = [group for group in groups if group.x > start]
+    if key is not None and any(group.x < key[1] + _KEY_TAB_GAP * staff.spacing for group in groups):
+        # TAB 上调号底下和紧挨着的地方不会有品位：有就是小节开头的音符（符干加符尾像降号），不是调号。
+        key = None
     if key is not None:
         start = max(start or 0, key[1])
     # 清洗图也当一帧读：只有一两帧原图时，原图上被背景盖住的音清洗图上常常是好的。
     frames = images + ([clean] if clean is not None and clean.shape == image.shape else [])
-    results = [read_staff_rhythm(frame, staff, bars, limit=limit, thick=thick) for frame in frames]
+    results = [read_staff_rhythm(frame, staff, bars, limit=limit, thick=thick, reach=reach) for frame in frames]
     # 跳音的小点、重音记号按帧投票：背景里的碎块、连线的尖头只在一两帧里像个孤立的小点。重音取多数帧认出的那种。
     for attribute, absent in (("staccato", False), ("accent", None)):
         marked = [[(event.x, getattr(event, attribute)) for event in found if getattr(event, attribute)] for found in results]
@@ -938,6 +956,26 @@ def _notes_from_heads(measures: list[ScoreMeasure], marks: Marks) -> None:
                 note.frets = [replace(fret, paren=True, slide=None, slide_next=False) for fret in before.frets]
                 note.tie_from_previous, before.tie_to_next = True, True
                 note.kind = note.kind if note.kind else _kind(note.duration)
+                continue
+            prior = measure.notes[index - 1] if index else None
+            if (
+                note.tie_arc is True
+                and prior is not None
+                and not prior.rest
+                and not prior.grace
+                and prior.frets
+                and prior.staff_y is not None
+                and abs(prior.staff_y - note.staff_y) < 0.3
+            ):
+                # 五线谱上看到了延音弧线、和前一个音一样高：是前一个音的延音（前一个音自己可能也是刚按符头补的）。
+                note.rest, note.placeholder = False, False
+                note.frets = [
+                    replace(fret, paren=True, slide=None, slide_next=False, slide_x=None, arc=None, arc_next=False, slur_next=False, legato=False)
+                    for fret in prior.frets
+                ]
+                note.tie_from_previous, prior.tie_to_next = True, True
+                note.kind = note.kind if note.kind else _kind(note.duration)
+                measure.issues.append("TAB 上没读到的音，五线谱上有延音弧线：接成前一个音的延音")
                 continue
             order = sorted(range(len(measure.notes)), key=lambda other: (abs(other - index), other > index))
             near = [measure.notes[other].frets[0].string for other in order if other != index and measure.notes[other].frets and not measure.notes[other].rest]
@@ -1947,6 +1985,51 @@ def _measure_keys(measures: list[ScoreMeasure], start: int) -> list[int]:
             current = measure.fifths
         keys.append(current)
     return keys
+
+
+# 调号右端到 TAB 上第一个品位至少隔这么多个线距（第一个音的符头在调号后面）。
+_KEY_TAB_GAP = 1.0
+# 核对曲中改调：一根弦上不受这次改调影响的单音至少这么多，才拿它们定这根弦的基准。
+_KEY_REFERENCE = 3
+
+
+def _check_key_changes(measures: list[ScoreMeasure], start: int, bass: bool, tuning: tuple[int, ...] | None = None) -> None:
+    """曲中印的新调号要和 TAB 对得上，对不上就当没印（measure.fifths 置 None）。
+
+    小节开头符干朝下的音符（符干加符尾）会被认成一个降号；横向滚动的谱没有行首重印，认错一次后面就全错。
+    从左往右扫，当前调号随撤销或接受更新：从改调处到下一次印了别的调号为止，取单音（筛法和 tuning_from_heads 一样），
+    每个单音按旧、新调号各算一次“记谱音高 − 品位”（就是这根弦的空弦音）。
+    两个调号算得一样的音（音名不受这次改调影响）给出这根弦的基准；不够时用调弦字母读出的调弦，没有就不看这根弦。
+    受影响的音看哪个调号和基准对得上，旧调号明显占优（领先超过两倍标准差）才撤销，证据不够就保留。
+    """
+    current = start
+    for index, measure in enumerate(measures):
+        new = measure.fifths
+        if new is None or new == current:
+            continue
+        end = next((later for later in range(index + 1, len(measures)) if measures[later].fifths not in (None, new)), len(measures))
+        samples: list[tuple[int, int, int]] = []  # (弦, 旧调号算的空弦音, 新调号算的空弦音)
+        for item in measures[index:end]:
+            for note in item.notes:
+                if note.rest or note.grace or note.tie_from_previous or note.staff_y is None or len(note.frets) != 1:
+                    continue
+                fret = note.frets[0]
+                if fret.dead or fret.paren:
+                    continue
+                samples.append((fret.string, _written_from_head(note.staff_y, current, bass) - fret.fret, _written_from_head(note.staff_y, new, bass) - fret.fret))
+        reference: dict[int, int] = {}
+        for string in {string for string, _old, _new in samples}:
+            same = Counter(old for item_string, old, new_open in samples if item_string == string and old == new_open)
+            if sum(same.values()) >= _KEY_REFERENCE:
+                reference[string] = same.most_common(1)[0][0]
+            elif tuning is not None and 1 <= string <= len(tuning):
+                reference[string] = tuning[string - 1] + 12
+        old_votes = sum(1 for string, old, new_open in samples if old != new_open and reference.get(string) == old)
+        new_votes = sum(1 for string, old, new_open in samples if old != new_open and reference.get(string) == new_open)
+        if old_votes - new_votes > 2 * (old_votes + new_votes) ** 0.5:
+            measure.fifths = None
+        else:
+            current = new
 
 
 def _settle_dead_frets(measures: list[ScoreMeasure], tuning: tuple[int, ...], keys: list[int] | int, bass: bool) -> None:

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import bisect
 import itertools
 from collections import Counter
 from dataclasses import dataclass
@@ -292,16 +293,21 @@ def _split(slots: list[Slot], readings: dict[int, list[Reading | None]]) -> tupl
     """一个槽位里清楚地读到两个不同的号（各至少两票），是追踪时把几个小节的观测混在了一起。
 
     按号分组：号已经有别的槽位的，这组观测并给那个槽位；号没有主人的，另立一个槽位。
+    追踪只会把挨着的小节混在一起：号的主人在前后 4 格以外的（134 读成 31）是误读，这组观测留在原槽位，
+    不分给远处的主人（分过去会顶掉那个小节的 latest）。
     """
     owners = {slot.number: slot for slot in slots if slot.number is not None}
+    numbered = set(owners)
     extra: dict[int, list[tuple[object, Reading]]] = {}
     result: list[Slot] = []
     split = 0
     next_id = max(slot.id for slot in slots) + 1
-    for slot in slots:
+    for here, slot in enumerate(slots):
         found = readings[id(slot)]
         counts = Counter(item.number for item in found if item is not None)
         strong = [number for number, votes in counts.most_common() if votes >= 2]
+        nearby = {other.number for other in slots[max(0, here - _MERGE_REACH) : here + _MERGE_REACH + 1]}
+        far = {number for number in strong if number in numbered and number not in nearby}
         if len(strong) < 2:
             result.append(slot)
             continue
@@ -309,7 +315,7 @@ def _split(slots: list[Slot], readings: dict[int, list[Reading | None]]) -> tupl
         keep = slot.number if slot.number in strong else None
         kept_measures = []
         for measure, item in zip(slot.observations, found):
-            if item is None or item.number not in strong or item.number == keep:
+            if item is None or item.number not in strong or item.number == keep or item.number in far:
                 kept_measures.append(measure)
                 continue
             owner = owners.get(item.number)
@@ -624,6 +630,7 @@ def _reorder(slots: list[Slot]) -> tuple[list[Slot], int, int]:
         if is_multirest(slots[index].latest):
             covered.append((slots[index].number, slots[following].number))
     spine_times = sorted((slots[index].number, slots[index].first_seconds) for index in spine)
+    multirests = {start for start, _end in covered}
     blocks: list[tuple[float, list[Slot]]] = []
     # 骨架上每个号所在的块，和原来排在它前面的收重的几份（各连着跟在后面的无号槽位）。
     holder_block: dict[int, list[Slot]] = {}
@@ -655,6 +662,23 @@ def _reorder(slots: list[Slot]) -> tuple[list[Slot], int, int]:
             if abs(other - index) <= _MERGE_REACH * 2
         )
         too_late = too_late or disordered
+        # 骨架正好缺一个号，缺口前后各两格的号都连着，缺口里没有别的有号槽位，读数和缺的号位数相同、只差一位数字，
+        # 又不在缺口前后各 2 格（这 4 个号）的范围内：是缺的那个小节读错了一位（44 读成 41），不挪。
+        at = bisect.bisect_left(ordered_spine, index)
+        around = [slots[other].number for other in ordered_spine[max(0, at - 2) : at + 2]]
+        in_gap = (
+            at >= 2
+            and len(around) == 4
+            and around[0] + 1 == around[1]
+            and around[2] + 1 == around[3]
+            and around[2] - around[1] == 2
+            and around[1] not in multirests
+            and not around[0] <= number <= around[3]
+            and all(slots[other].number is None for other in range(ordered_spine[at - 1] + 1, ordered_spine[at]) if other != index)
+            and len(str(number)) == len(str(around[1] + 1))
+            and sum(a != b for a, b in zip(str(number), str(around[1] + 1))) == 1
+        )
+        too_late = too_late or in_gap
         if number not in taken and slot.number_score >= CONFIDENT and not inside_rest and not too_late:
             blocks.append((float(number), [slot]))
             taken.add(number)
@@ -687,8 +711,6 @@ def _reorder(slots: list[Slot]) -> tuple[list[Slot], int, int]:
 
 def _longest_increasing(values: list[int | None]) -> list[int]:
     """严格递增的最长子序列，返回下标。"""
-    import bisect
-
     tails: list[int] = []
     tail_index: list[int] = []
     parent = [-1] * len(values)
