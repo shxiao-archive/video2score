@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 from video2score import __version__, paths
 from video2score.app import library
 from video2score.app.worker import Task, Worker
+from video2score.jobs import Cancelled
 from video2score.jobs import EXPORT_FORMATS, check_formats
 
 log = logging.getLogger("video2score")
@@ -46,6 +47,10 @@ class App:
         self.server.daemon_threads = True
         self.server.app = self  # type: ignore[attr-defined]
         self.port = self.server.server_address[1]
+        self.update: dict[str, Any] | None = None  # GitHub 上有更新的版本时：update.latest() 的结果
+        self.updating = False
+        if paths.FROZEN and not paths.translocated():
+            threading.Thread(target=self._check_update, name="update-check", daemon=True).start()
 
     @property
     def url(self) -> str:
@@ -56,6 +61,15 @@ class App:
 
     def stop(self) -> None:
         threading.Thread(target=self.server.shutdown, daemon=True).start()
+
+    def _check_update(self) -> None:
+        from video2score.app import update
+
+        shutil.rmtree(update.STAGE, ignore_errors=True)  # 上次更新留下的
+        try:
+            self.update = update.latest()
+        except Exception as exc:  # 没网、被墙都不影响使用
+            log.info("查新版本没成功：%s", exc)
 
     # ------------------------------------------------------------ 状态
 
@@ -72,6 +86,7 @@ class App:
             "app_root": str(paths.APP_ROOT),
             "data_dir": str(paths.DATA_DIR),
             "tasks": self.worker.tasks(),
+            "update": self.update,
         }
 
     # ------------------------------------------------------------ 任务
@@ -80,6 +95,8 @@ class App:
         """转谱：先跑识别（截图谱、MusicXML），再按勾选导出；导出失败只记一句，作业照样算完成。"""
         from video2score.run import Options, run
 
+        if self.updating:
+            raise ValueError("正在更新，新版本打开后再转。")
         source = source.strip()
         if not source:
             raise ValueError("请粘贴视频链接，或拖入一个视频文件。")
@@ -108,6 +125,37 @@ class App:
         task = Task("export", library.summary(job, _manifest(job))["title"], work)
         task.job = job.name
         return self.worker.submit(task)
+
+    def install_update(self) -> Task:
+        """下载新版本，交给新版本的程序换文件，然后退出（新版本会自己打开）。"""
+        from video2score.app import update
+
+        if self.update is None:
+            raise ValueError("没有可用的新版本。")
+        if self.updating:
+            raise ValueError("已经在更新了。")
+        if self.worker.busy():
+            raise ValueError("还有任务在做，等做完再更新。")
+        info = self.update
+
+        def work(task: Task) -> None:
+            def progress(fraction: float) -> None:
+                if task.cancel.is_set():
+                    raise Cancelled("已取消")
+                task.stage, task.progress = f"下载新版本 {round(fraction * 100)}%", fraction * 0.9
+
+            try:
+                root = update.download(info, progress)
+                task.stage, task.progress = "安装新版本，程序会自动重新打开", 0.95
+                update.hand_over(root)
+            except BaseException:
+                self.updating = False
+                raise
+            log.info("交给 %s 更新，退出", info["version"])
+            self.stop()
+
+        self.updating = True
+        return self.worker.submit(Task("update", f"更新到 v{info['version']}", work))
 
     def _exports(self, exports: list[str]) -> list[str]:
         check_formats(exports)
@@ -316,6 +364,9 @@ class Handler(BaseHTTPRequestHandler):
         logout()
         self._json({"ok": True})
 
+    def _post_update(self, _parts: list[str]) -> None:
+        self._json(self.app.install_update().to_dict())
+
     def _post_quit(self, _parts: list[str]) -> None:
         self._json({"ok": True})
         log.info("界面上点了退出")
@@ -378,8 +429,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=None, help=f"端口，默认 {PREFERRED_PORT}（被占用时随便找一个空的）")
     parser.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
     parser.add_argument("--selftest", action="store_true", help="自检：起服务、调接口、转一段合成视频、导出一份小谱，然后退出")
+    parser.add_argument("--apply-update", nargs=2, metavar=("DIR", "PID"), help=argparse.SUPPRESS)  # 自动更新时新版本程序内部用
     # macOS 从访达打开 .app 时可能带上系统自己的参数（-psn_…），不认识的忽略。
     args, _unknown = parser.parse_known_args(argv)
+    if args.apply_update:
+        from video2score.app import update
+
+        target = Path(args.apply_update[0])
+        (target / "data" / "logs").mkdir(parents=True, exist_ok=True)
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", filename=target / "data" / "logs" / "update.log", encoding="utf-8", force=True)
+        update.apply(target, int(args.apply_update[1]))
+        return 0
     setup_logging()
     if args.selftest:
         from video2score.app.selftest import selftest

@@ -104,6 +104,7 @@ python -m video2score run --source "<视频链接/BV号/本地文件>" [--instru
 
 # 2. 启动本地 Web 界面
 python -m video2score app [--port 17865] [--no-browser]
+# 打包版启动时查 GitHub 最新发布（app/update.py），页面上点“更新并重启”：下载本平台包、核对 sha256、由新包程序换掉程序文件（data/ 不动）后重开
 
 # 3. 对已有作业重新排版 PDF（无需重新下载视频）
 python -m video2score pdf --job <job_id> [--link "<原视频链接>"]

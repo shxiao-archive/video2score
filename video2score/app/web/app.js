@@ -68,6 +68,8 @@ async function refreshState() {
   try {
     state = await api("state");
   } catch {
+    // 更新时旧程序会退出，新版本装好后自己打开新页面。
+    if (updating) document.body.replaceChildren(h("main", {}, h("section", { class: "card" }, h("h2", {}, "正在安装新版本"), h("p", { class: "muted" }, "装好后会自动打开新的页面，可以关闭这个页面了。"))));
     return;
   }
   renderNotices();
@@ -92,6 +94,12 @@ function renderNotices() {
   }
   if (!state.node) {
     box.append(h("div", { class: "notice" }, "没找到 Node.js：排版 PDF 暂时不能导出。"));
+  }
+  if (state.update && !updating) {
+    box.append(h("div", { class: "notice" },
+      `有新版本 v${state.update.version}（现在是 v${state.version}）。`,
+      state.update.page ? h("a", { href: state.update.page, target: "_blank", rel: "noopener" }, "看更新说明") : null, " ",
+      h("button", { class: "small", onclick: installUpdate }, "更新并重启")));
   }
   const pdf = document.querySelector('input[name="export"][value="pdf"]');
   pdf.disabled = !state.browser || !state.node;
@@ -286,6 +294,16 @@ async function pollLogin() {
   }
   $("#login-status").textContent = text[data.status] || "";
   if (data.status === "expired") clearInterval(loginTimer);
+}
+
+let updating = false;
+async function installUpdate() {
+  if (!confirm(`下载 v${state.update.version} 并重启视频转谱？转出的谱和登录信息都会保留。`)) return;
+  await guarded(async () => {
+    await api("update", { json: {} });
+    updating = true;
+    refreshState();
+  });
 }
 
 async function quit() {
