@@ -788,27 +788,33 @@ def _runs(profile: np.ndarray) -> list[int]:
 
 def _dots(ink: np.ndarray, head_x: float, head_y: float, spacing: float) -> int:
     """符头右边、同一高度附近的小圆点：又小又圆又实，不碰别的笔画。"""
-    # 符头压在线上时，附点写在上面的间里（高出约 0.6 个线距），所以上下各看 0.95 个线距；
+    # 符头在间里时附点和它同高；压在线上时附点写在上面的间里（高出约 0.6 个线距），从不写在下面。所以圆点中心
+    # 只收符头上方 0.95、下方 0.4 个线距以内的；窗口上下各看 1.3 个线距，附点上沿够到 0.95 时不会碰框边被当成伸进来的笔画。
     # 双附点的第二个点在 2 个线距开外。
     x0 = int(round(head_x + 0.6 * spacing))
     x1 = int(round(head_x + 2.5 * spacing))
-    y0 = int(round(head_y - 0.95 * spacing))
-    y1 = int(round(head_y + 0.95 * spacing))
+    y0 = int(round(head_y - 1.3 * spacing))
+    y1 = int(round(head_y + 1.3 * spacing))
     patch = ink[max(0, y0) : max(0, y1), max(0, x0) : max(0, x1)].astype(np.uint8)
     if patch.size == 0:
         return 0
-    count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(patch, connectivity=8)
+    centre_y = head_y - max(0, y0)
+    count, _labels, stats, centroids = cv2.connectedComponentsWithStats(patch, connectivity=8)
     dots = 0
     for index in range(1, count):
         x, y, width, height, area = (int(value) for value in stats[index])
         # 碰到框边的是伸进来的别的笔画（下一个音的升号、符杠），不是附点。
         if x == 0 or y == 0 or x + width >= patch.shape[1] or y + height >= patch.shape[0]:
             continue
+        if not -0.95 * spacing <= centroids[index][1] - centre_y <= 0.4 * spacing:
+            continue
         round_enough = 0.6 <= width / max(1, height) <= 1.6
         if 0.2 * spacing <= max(width, height) <= 0.55 * spacing and round_enough and area >= 0.55 * width * height:
             dots += 1
     if not dots:
-        dots = _touching_dot(patch, head_x - max(0, x0), spacing)
+        # 贴着竖笔的附点只在符头上下 0.95 个线距里找：窗口再高，还原号、升号的粗横笔开运算后也像个圆块。
+        near = ink[max(0, int(round(head_y - 0.95 * spacing))) : max(0, int(round(head_y + 0.95 * spacing))), max(0, x0) : max(0, x1)]
+        dots = _touching_dot(near.astype(np.uint8), head_x - max(0, x0), spacing) if near.size else 0
     return min(dots, 2)
 
 

@@ -374,8 +374,43 @@ def time_signature(
     if region.size == 0:
         return None, None
     size = max(3, int(round(0.2 * spacing)))
-    bold = cv2.erode(region, cv2.getStructuringElement(cv2.MORPH_RECT, (size, size)))
+    eroded = cv2.erode(region, cv2.getStructuringElement(cv2.MORPH_RECT, (size, size)))
     middle = (staff.lines[0] + staff.lines[-1]) / 2.0 - y0
+    found = _signature_span(eroded, staff, y0, middle, size, tall)
+    # 腐蚀只留下最粗的竖笔，细的斜笔（4 的左半边）没了：读数字时左右放宽，下面每半边只取最大的一块。
+    widen = (int(round(1.0 * spacing)), int(round(0.8 * spacing)))
+    if found is None:
+        # 前一小节的连线又粗又平地穿过拍号（括号里的提示拍号常这样），腐蚀后还在，把括号、数字和小节线粘成一整块：
+        # 竖着开运算去掉这种扁的横笔画再找一次。只在第一遍没找到时用，数字自己的横笔画不受影响。
+        # 这时两边紧挨着括号，读数字只放宽腐蚀掉的那一圈，不把括号读进来。
+        found = _signature_span(cv2.morphologyEx(eroded, cv2.MORPH_OPEN, np.ones((size, 1), np.uint8)), staff, y0, middle, size, tall, parens=True)
+        widen = (size, size)
+    if found is None:
+        return None, None
+    left, right = found
+    span = (x0 + max(0, left - size), x0 + min(region.shape[1], right + size))
+    left = max(0, left - widen[0])
+    right = min(region.shape[1], right + widen[1])
+    columns = region[:, left:right].astype(bool)
+    # 弦线：只去掉上下都不连着笔画的那几个像素，数字的笔画穿过弦线的地方留着。
+    cleaned = columns.copy()
+    reach = max(2, int(round(0.12 * spacing)))
+    for line in staff.lines:
+        row = int(round(line - y0))
+        for r in range(max(0, row - 1), min(columns.shape[0], row + 2)):
+            above = columns[max(0, row - reach - 1)]
+            below = columns[min(columns.shape[0] - 1, row + reach + 1)]
+            cleaned[r] &= above | below
+    numbers = [_read_number(cleaned[: int(middle)], _NUMERATORS), _read_number(cleaned[int(middle) :], _DENOMINATORS)]
+    if numbers[0] is None or numbers[1] is None:
+        return None, span
+    return Meter(numbers[0], numbers[1]), span
+
+
+def _signature_span(bold: np.ndarray, staff, y0: int, middle: float, size: int, tall: float, parens: bool = False) -> tuple[int, int] | None:
+    """腐蚀后的图里找拍号那一簇，返回它在图里的横向范围。parens：拍号两边可能有括号（第二遍），括号那一簇不要。"""
+    spacing = staff.spacing
+    bold = bold.copy()
     # 分子、分母在中线处切开：紧挨着粗的双小节线时，两个数字会和它粘成一整块。
     row = int(round(middle))
     bold[max(0, row - 1) : row + 2] = 0
@@ -392,7 +427,6 @@ def time_signature(
             clusters[-1].append(piece)
         else:
             clusters.append([piece])
-    found = None
     for cluster in clusters:
         left = min(item[0] for item in cluster)
         right = max(item[2] for item in cluster)
@@ -409,30 +443,11 @@ def time_signature(
         # 分子、分母上下对齐；八分音符的符尾在符头右上方，偏出半个线距以上。
         centre = [(min(item[0] for item in half) + max(item[2] for item in half)) / 2.0 for half in (upper, lower)]
         aligned = abs(centre[0] - centre[1]) <= 0.35 * spacing
-        if height >= tall * spacing and reaches and aligned:
-            found = (left, right)
-            break
-    if found is None:
-        return None, None
-    left, right = found
-    # 腐蚀只留下最粗的竖笔，细的斜笔（4 的左半边）没了：左右放宽，下面每半边只取最大的一块。
-    span = (x0 + max(0, left - size), x0 + min(region.shape[1], right + size))
-    left = max(0, left - int(round(1.0 * spacing)))
-    right = min(region.shape[1], right + int(round(0.8 * spacing)))
-    columns = region[:, left:right].astype(bool)
-    # 弦线：只去掉上下都不连着笔画的那几个像素，数字的笔画穿过弦线的地方留着。
-    cleaned = columns.copy()
-    reach = max(2, int(round(0.12 * spacing)))
-    for line in staff.lines:
-        row = int(round(line - y0))
-        for r in range(max(0, row - 1), min(columns.shape[0], row + 2)):
-            above = columns[max(0, row - reach - 1)]
-            below = columns[min(columns.shape[0] - 1, row + reach + 1)]
-            cleaned[r] &= above | below
-    numbers = [_read_number(cleaned[: int(middle)], _NUMERATORS), _read_number(cleaned[int(middle) :], _DENOMINATORS)]
-    if numbers[0] is None or numbers[1] is None:
-        return None, span
-    return Meter(numbers[0], numbers[1]), span
+        # 括号很细：分母那半边窄过 0.6 个线距的是括号，不是数字。TAB 上的拍号腐蚀后也只剩竖笔，所以只在第二遍用。
+        narrow = parens and max(item[2] for item in lower) - min(item[0] for item in lower) < 0.6 * spacing
+        if height >= tall * spacing and reaches and aligned and not narrow:
+            return left, right
+    return None
 
 
 def multirest_digits(image: np.ndarray, top: float, spacing: float, bars: tuple[int, int]) -> list[np.ndarray]:

@@ -129,6 +129,34 @@ def find_staves(gray: np.ndarray, cover: float = 0.40) -> list[Staff]:
     accept(6)
     accept(5)
     accept(4)
+    # 五线谱中间一条线被一排密集的符头、符杠压住，细线不够 cover，只剩四条、中间空出两个线距：
+    # 放低门槛在空当正中找到这条线，就补成五条。只补夹在中间的，不补两头（那是加线的位置）。
+    faint: list[float] | None = None
+    for start in range(len(centers) - 3):
+        if any(used[start : start + 4]):
+            continue
+        group = list(centers[start : start + 4])
+        gaps = [group[index + 1] - group[index] for index in range(3)]
+        big = max(range(3), key=gaps.__getitem__)
+        small = [gap for index, gap in enumerate(gaps) if index != big]
+        spacing = sum(small) / 2.0
+        if not 4 <= spacing <= max(80.0, height * 0.08):
+            continue
+        tolerance = max(2.0, spacing * 0.20)
+        if abs(small[0] - small[1]) > tolerance or abs(gaps[big] - 2.0 * spacing) > tolerance:
+            continue
+        if faint is None:
+            faint = line_centers(gray, cover * 0.75, thin)
+        middle = (group[big] + group[big + 1]) / 2.0
+        restored = [y for y in faint if abs(y - middle) <= tolerance]
+        if not restored:
+            continue
+        lines = sorted(group + [min(restored, key=lambda y: abs(y - middle))])
+        if _ledger_end([_row_extent(thin, y) for y in lines], spacing):
+            continue
+        for index in range(start, start + 4):
+            used[index] = True
+        found.append(tuple(lines))
     found.sort(key=lambda lines: lines[0])
     staves: list[Staff] = []
     for lines in found:

@@ -192,11 +192,68 @@ def _header_end(measure: CleanMeasure) -> int | None:
 
 
 def _past_bar(segments: list[tuple[int, int]], symbols: np.ndarray, ys, spacing: float) -> list[tuple[int, int]]:
-    """去掉最前面的小节线残段：双小节线的第二根常抹不干净，剩几列竖着贯穿整组谱线的细条，不能当谱号。"""
+    """去掉最前面的小节线残段：双小节线的第二根常抹不干净，剩几列竖着贯穿整组谱线的细条，不能当谱号。
+    整根留下的双小节线、终止线（细线加粗线，比半个线距宽）也去掉；它右边粘着的谱线残段、连线尾巴这类碎墨一起去掉，
+    粘着的是够高的符号（升降号）就只切掉小节线那几列。"""
     span = float(ys[-1] - ys[0])
-    while segments and segments[0][1] - segments[0][0] < 0.5 * spacing and _height(symbols[:, segments[0][0] : segments[0][1]]) >= 0.9 * span:
-        segments = segments[1:]
+    segments = list(segments)
+    while segments:
+        a, b = segments[0]
+        patch = symbols[:, a:b]
+        if b - a < 0.5 * spacing and _height(patch) >= 0.9 * span:
+            segments = segments[1:]
+            continue
+        cut = _bar_columns(patch, span, spacing)
+        if not cut:
+            break
+        rest = patch[:, cut:]
+        inked = np.flatnonzero(rest.any(axis=0))
+        if not inked.size or _debris(rest, spacing):
+            segments = segments[1:]
+            continue
+        segments[0] = (a + cut + int(inked[0]), b)
+        break
     return segments
+
+
+def _bar_columns(patch: np.ndarray, span: float, spacing: float) -> int:
+    """段开头有几列是小节线（一根或细粗两根）：每列补上抹谱线留下的两三像素缺口后，最长一段贯穿 0.9 倍谱线跨度。
+    紧挨着竖线的一列抗锯齿毛边算进去，两根线之间的空白不超过 0.6 个线距；一根线比 0.6 个线距宽的是谱号的粗块，不算。
+    开头不是小节线返回 0。"""
+    if patch.shape[1] == 0:
+        return 0
+    closed = cv2.morphologyEx((patch > 0).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 1), np.uint8))
+    solid = [_longest_run(column) >= 0.9 * span for column in closed.T]
+    inked = patch.any(axis=0)
+    widest = 0.6 * spacing + 2
+    index = 1 if not solid[0] and len(solid) > 1 and solid[1] else 0
+    cut = 0
+    while index < len(solid) and solid[index]:
+        run = index
+        while index < len(solid) and solid[index]:
+            index += 1
+        if index - run > widest:
+            return 0
+        cut = index
+        if index < len(solid) and inked[index] and not solid[index]:
+            cut = index + 1  # 右边的毛边
+            index += 1
+        gap = index
+        while index < len(solid) and not inked[index] and index - gap <= 0.6 * spacing:
+            index += 1
+    return cut
+
+
+def _debris(patch: np.ndarray, spacing: float) -> bool:
+    """只剩碎墨：每块都不到一个线距高（谱线残段、连线的尾巴；升降号、谱号都比这高）。"""
+    count, _labels, stats, _centroids = cv2.connectedComponentsWithStats((patch > 0).astype(np.uint8), connectivity=8)
+    return all(stats[index][cv2.CC_STAT_HEIGHT] < 1.0 * spacing for index in range(1, count))
+
+
+def _longest_run(column: np.ndarray) -> int:
+    edges = np.diff(np.concatenate(([0], (column > 0).astype(np.int8), [0])))
+    lengths = np.flatnonzero(edges == -1) - np.flatnonzero(edges == 1)
+    return int(lengths.max()) if lengths.size else 0
 
 
 def _bold(patch: np.ndarray, spacing: float) -> float:

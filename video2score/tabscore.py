@@ -368,7 +368,8 @@ def _fit_tempo(measures: list[ScoreMeasure], limit: int, weight) -> tuple[float,
 
 def _drop_held_tail(measures: list[ScoreMeasure], least: int = 3) -> list[ScoreMeasure]:
     """视频结尾常把最后一个音延着多放好几个小节（TAB 上一格格都是同一个带括号的音），原谱到它前面就结束了。
-    结尾连着 least 个以上这样的小节就都去掉，最后一个真小节的音也不再延出去。一两个延音小节可能是真的长音，留着。"""
+    结尾连着 least 个以上这样的小节、被延着的那个音上又印着延长记号（原谱在这里收尾）就都去掉，最后一个真小节的音也不再延出去。
+    一两个延音小节可能是真的长音，留着；没有延长记号的是原谱自己写的长音（一直连到终止线），也留着。"""
 
     def held(measure: ScoreMeasure, before: ScoreMeasure) -> bool:
         notes = [note for note in measure.notes if not note.grace]
@@ -387,6 +388,9 @@ def _drop_held_tail(measures: list[ScoreMeasure], least: int = 3) -> list[ScoreM
     while end > 1 and held(measures[end - 1], measures[end - 2]):
         end -= 1
     if len(measures) - end < least:
+        return measures
+    last = next((note for note in reversed(measures[end - 1].notes) if not note.rest and not note.grace), None)
+    if last is None or "fermata" not in last.marks:
         return measures
     for note in reversed(measures[end - 1].notes):
         if not note.rest:
@@ -1314,7 +1318,7 @@ def _tie_arcs(images: list[np.ndarray], staff, notes: list[ScoreNote]) -> None:
                 # 挨得近的两个音之间的弧线只有半个多线距宽：够宽（半个线距、两音间距的三成以上）、居中就算。
                 if any(
                     right - left >= max(0.5 * spacing, 0.3 * gap) and 0.2 * gap <= (left + right) / 2.0 <= 0.8 * gap
-                    for left, right in _arcs(window, side, spacing, min_width=0.5)
+                    for left, right in _arcs(window, side, spacing, min_width=0.5, along=True)
                 ):
                     found = True
                     break
@@ -1346,6 +1350,24 @@ def _from_reserve(reserve: list[FretNote], x: float, spacing: float) -> list[Fre
     return chosen
 
 
+def _meter_outvoted(measures: list[ScoreMeasure], sounding: list[bool], index: int, new: Fraction, old: Fraction, window: int = 10) -> bool:
+    """新拍号之后（到下一个印拍号的小节为止、最多 window 个有音的小节）：至少 3 个，过半时值仍是旧拍号，
+    是新拍号的不到它们一半，就是读错了。窗口有限：混拍曲短暂换拍、换回时的拍号没读到，后面一长串旧拍号不该把它否掉。"""
+    totals = []
+    for later, heard in zip(measures[index + 1 :], sounding[index + 1 :]):
+        if later.signature:
+            break
+        if heard:
+            totals.append(later.meter)
+            if len(totals) >= window:
+                break
+    # 紧跟着的有音小节就是新拍号：真换了拍（换回去的拍号可能没读到），不否。
+    if len(totals) < 3 or totals[0] == new:
+        return False
+    old_count, new_count = totals.count(old), totals.count(new)
+    return old_count * 2 > len(totals) and new_count * 2 < old_count
+
+
 def _settle_meters(measures: list[ScoreMeasure]) -> None:
     """每小节的拍号。不足的补休止。
 
@@ -1370,6 +1392,9 @@ def _settle_meters(measures: list[ScoreMeasure]) -> None:
         ):
             # 读到的拍号和这一小节、下一小节的时值都对不上，而时值正好是原来的拍号：多半是背景里的粗笔画，不换拍。
             measure.issues.append(f"读到拍号 {measure.signature}，和时值 {total} 对不上，没采用")
+        elif index > 0 and measure.signature and measure.signature != current and _meter_outvoted(measures, sounding, index, measure.signature, current):
+            # 误读的拍号常把读错的那个音删掉，这一小节时值反倒对上了：看后面的小节还是不是原来的拍号。
+            measure.issues.append(f"读到拍号 {measure.signature}，后面的小节还是 {current}，没采用")
         elif measure.signature:
             current = measure.signature
         elif measure.new_meter and total in _METERS:

@@ -190,7 +190,6 @@ async function openDetail(id) {
     job.link ? h("p", { class: "small" }, "出处：", h("a", { href: job.link, target: "_blank", rel: "noreferrer" }, job.credit || job.link)) : null,
     job.error ? h("p", { class: "error" }, job.error) : null,
     h("h2", {}, job.issue_list.length ? `要核对的地方（${job.issue_list.length}）` : "没有要核对的地方"),
-    job.issue_list.length ? h("p", { class: "muted small" }, "这些小节识别时没把握，建议在 Guitar Pro 里对照视频看一下。") : null,
     ...job.issue_list.map((item) => h("div", { class: "issue" },
       h("strong", {}, item.number ? `第 ${item.number} 小节` : "全曲"),
       h("ul", {}, item.issues.map((text) => h("li", {}, text))),

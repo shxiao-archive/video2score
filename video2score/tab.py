@@ -668,6 +668,48 @@ def _groups(row: list[_Glyph], typical: float) -> list[list[_Glyph]]:
     return groups
 
 
+def _segments(
+    read: list[tuple[_Glyph, str | None, float, np.ndarray]],
+) -> tuple[list[list[tuple[_Glyph, str | None, float, np.ndarray]]], list[tuple[str, float] | None], str | None]:
+    """把认出的字按斜线、括号分成一个个音（每段一个音），返回各段、挂在各段后面的斜线和开头的滑入。"""
+    segments: list[list[tuple[_Glyph, str | None, float, np.ndarray]]] = [[]]
+    slides: list[tuple[str, float] | None] = [None]
+    leading: str | None = None
+    for item in read:
+        # 滑音斜线、休止符、认不出的块都把一组拆开：两边各自成音，认不出的那块不牵连别人。
+        if item[1] in ("/", "\\", "rest", None):
+            if item[1] in ("/", "\\"):
+                if any(segments):
+                    # 挂到前面最近的一个音上（")" 之后已经开了一个空段）。
+                    last = max(index for index, segment in enumerate(segments) if segment)
+                    slides[last] = (item[1], (item[0].x0 + item[0].x1) / 2.0)
+                else:
+                    # 前面还没有音：滑入到后面那个音。
+                    leading = item[1]
+            segments.append([])
+            slides.append(None)
+            continue
+        # 左括号开始一个新音，右括号结束一个音："(11)11" 是两个音。
+        if item[1] == "(" and segments[-1]:
+            segments.append([])
+            slides.append(None)
+        current = segments[-1]
+        # 品位最多两位："(" 后面的第三个字只能是右括号（它常被认成 1）。
+        if current and current[0][1] == "(" and len(current) == 3 and item[1] != ")":
+            item = (item[0], ")", item[2], item[3])
+        # 品位不以 0 开头："(0" 后面紧跟的 "1" 是右括号。
+        if len(current) == 2 and current[0][1] == "(" and current[1][1] == "0" and item[1] == "1":
+            item = (item[0], ")", item[2], item[3])
+        current.append(item)
+        if item[1] == ")":
+            # 以 ")" 收尾、前面没有 "("、开头却是个 "1"：淡的左括号只剩一截竖笔。
+            if len(current) >= 3 and current[0][1] == "1" and not any(part[1] == "(" for part in current):
+                current[0] = (current[0][0], "(", current[0][2], current[0][3])
+            segments.append([])
+            slides.append(None)
+    return segments, slides, leading
+
+
 def _read_group(
     group: list[_Glyph],
     region: np.ndarray,
@@ -788,38 +830,7 @@ def _read_group(
                 digit, digit_score, _margin = classify(canvas, bank, narrow=_narrow(glyph))
                 if digit is not None and digit.isdigit() and digit_score >= 0.5:
                     read[index] = (glyph, digit, digit_score, canvas)
-    segments: list[list[tuple[_Glyph, str | None, float, np.ndarray]]] = [[]]
-    slides: list[tuple[str, float] | None] = [None]
-    leading: str | None = None
-    for item in read:
-        # 滑音斜线、休止符、认不出的块都把一组拆开：两边各自成音，认不出的那块不牵连别人。
-        if item[1] in ("/", "\\", "rest", None):
-            if item[1] in ("/", "\\"):
-                if any(segments):
-                    # 挂到前面最近的一个音上（")" 之后已经开了一个空段）。
-                    last = max(index for index, segment in enumerate(segments) if segment)
-                    slides[last] = (item[1], (item[0].x0 + item[0].x1) / 2.0)
-                else:
-                    # 前面还没有音：滑入到后面那个音。
-                    leading = item[1]
-            segments.append([])
-            slides.append(None)
-            continue
-        # 左括号开始一个新音，右括号结束一个音："(11)11" 是两个音。
-        if item[1] == "(" and segments[-1]:
-            segments.append([])
-            slides.append(None)
-        current = segments[-1]
-        # 品位最多两位："(" 后面的第三个字只能是右括号（它常被认成 1）。
-        if current and current[0][1] == "(" and len(current) == 3 and item[1] != ")":
-            item = (item[0], ")", item[2], item[3])
-        current.append(item)
-        if item[1] == ")":
-            # 以 ")" 收尾、前面没有 "("、开头却是个 "1"：淡的左括号只剩一截竖笔。
-            if len(current) >= 3 and current[0][1] == "1" and not any(part[1] == "(" for part in current):
-                current[0] = (current[0][0], "(", current[0][2], current[0][3])
-            segments.append([])
-            slides.append(None)
+    segments, slides, leading = _segments(read)
     split_segments: list[list[tuple[_Glyph, str | None, float, np.ndarray]]] = []
     split_slides: list[tuple[str, float] | None] = []
     for segment, slide in zip(segments, slides):
@@ -1597,19 +1608,25 @@ def _joined_sl(mask: np.ndarray, box: tuple[int, int, int, int, int], spacing: f
     return bool(low[:left].all() and (tops[left:] <= 0.15 * height).any())
 
 
-def _arcs(window: np.ndarray, side: int, spacing: float, min_width: float = 1.0) -> list[tuple[int, int]]:
-    """带里弯的细墨块的左右范围。min_width：至少多宽（线距）。"""
+def _arcs(window: np.ndarray, side: int, spacing: float, min_width: float = 1.0, along: bool = False) -> list[tuple[int, int]]:
+    """带里弯的细墨块的左右范围。min_width：至少多宽（线距）。along：粗细按外沿弧长算（五线谱延音线），否则按宽算（TAB 击勾弦）。"""
     out: list[tuple[int, int]] = []
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(window.astype(np.uint8), connectivity=8)
     for index in range(1, count):
         x, y, w, h, area = (int(value) for value in stats[index])
-        if w < min_width * spacing or h > 1.0 * spacing or area > 0.25 * spacing * w:
+        if w < min_width * spacing or h > 1.0 * spacing:
             continue
         mask = labels[:, x : x + w] == index
         # GP 的弧线是中间粗、两头尖的月牙：按外侧边缘量弯度（上方的弧看最上面一行，下方的弧看最下面一行）。
         pick = (lambda rows: rows.min()) if side < 0 else (lambda rows: rows.max())
         centres = np.array([pick(np.flatnonzero(column)) for column in mask.T if column.any()], float)
         if centres.size < 6:
+            continue
+        # 细：平均粗不到 0.25 个线距。五线谱的延音线按外沿的弧长算：又短又陡的连线（两头都在加线外的符头）弧长比宽长一截，
+        # 按宽算会显得太粗。TAB 上按宽算：背景色块、锯齿杂块的外沿逐列折线长会把它们算细（按弧长约 0.18 以上）；
+        # 弧顶粘着 H、P 字母的真弧线按宽算偏粗，按弧长只有 0.13 上下，不到 0.16 也算。
+        length = float(np.hypot(1.0, np.diff(centres)).sum() + 1.0)
+        if area > 0.25 * spacing * (length if along else w) and (along or area > 0.16 * spacing * length):
             continue
         quarter = centres.size // 4
         ends = (centres[:quarter].mean() + centres[-quarter:].mean()) / 2.0
