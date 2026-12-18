@@ -1,1 +1,30 @@
-pipeline/gp_template/** -text
+# 文本文件仓库里和工作区里都用 LF；Windows 脚本用 CRLF
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# GP8 模板原样打进 .gp，不做换行转换
+video2score/gp_template/** -text
+
+# 二进制
+*.npz binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.pdf binary
+*.gp binary
+*.gpx binary
+*.gp5 binary
+*.mscz binary
+*.zip binary
+*.ico binary
+*.icns binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary
+*.mp3 binary
+*.mp4 binary

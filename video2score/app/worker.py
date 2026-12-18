@@ -31,7 +31,7 @@ _PERCENT = re.compile(r"(\d+)%")
 
 @dataclass
 class Task:
-    kind: str  # convert（转谱）或 export（补导出）
+    kind: str  # convert（转谱）、export（补导出）、reread（重新识别）、relayout（改名后重排 PDF）、update（更新）
     label: str  # 界面上显示的名字：链接、文件名或作业名
     work: Callable[["Task"], str | None]  # 真正干活的；返回作业 id
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])

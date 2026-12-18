@@ -11,6 +11,7 @@
 <header class="bar">
   <div class="brand">视频转谱 <span class="muted">v__VERSION__</span></div>
   <div class="bar-actions">
+    <button id="check-update" class="ghost">检查更新</button>
     <button id="login-button" class="ghost">B 站登录</button>
     <button id="quit-button" class="ghost">退出</button>
   </div>
@@ -64,8 +65,13 @@
       <h2>我的谱</h2>
       <span class="row">
         <span id="data-dir" class="muted small"></span>
+        <button class="small" id="clear-cache" title="转完的谱里下载的视频，移到回收站" hidden>清理视频缓存</button>
         <button class="small" id="empty-trash">清空回收站</button>
       </span>
+    </div>
+    <div id="job-filter" class="row filter" hidden>
+      <input id="job-search" type="search" placeholder="按曲名、原唱找" aria-label="按曲名、原唱找" autocomplete="off">
+      <label class="check"><input id="job-pending" type="checkbox"> 只看要核对的</label>
     </div>
     <ul id="jobs" class="jobs"></ul>
     <p id="jobs-empty" class="muted" hidden>还没有转过谱。</p>

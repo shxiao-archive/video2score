@@ -32,6 +32,7 @@
 }
 
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }  /* .row 之类的 display: flex 会盖掉 hidden */
 body {
   margin: 0;
   background: var(--bg);
@@ -52,11 +53,11 @@ main { max-width: 860px; margin: 0 auto; padding: 16px; }
 }
 h2 { font-size: 16px; margin: 0 0 12px; }
 label { display: block; font-size: 13px; color: var(--muted); margin: 0 0 4px; }
-input[type=text] {
+input[type=text], input[type=search] {
   width: 100%; padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px;
   background: var(--bg); color: var(--text); font: inherit;
 }
-input[type=text]:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+input[type=text]:focus, input[type=search]:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 .drop {
   margin: 10px 0; padding: 18px; border: 1.5px dashed var(--line); border-radius: 8px;
   text-align: center; color: var(--muted); cursor: pointer;
@@ -110,6 +111,16 @@ button.danger { color: var(--bad); }
 .actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .actions select { font: inherit; font-size: 13px; padding: 3px 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--text); }
 .error { color: var(--bad); font-size: 13px; }
+.filter { margin-bottom: 8px; flex-wrap: nowrap; }
+.filter input[type=search] { flex: 1; padding: 6px 10px; }
+.filter .check { white-space: nowrap; }
+.info { display: grid; grid-template-columns: max-content 1fr; gap: 2px 16px; margin: 0 0 12px; font-size: 14px; }
+.info dt { color: var(--muted); }
+.info dd { margin: 0; }
+.rename { display: grid; grid-template-columns: 1fr 1fr auto; gap: 8px; align-items: end; margin-bottom: 12px; }
+.rename label { margin: 0; }
+.rename input[type=text] { margin-top: 2px; padding: 6px 10px; }
+@media (max-width: 560px) { .rename { grid-template-columns: 1fr; } }
 
 dialog {
   width: min(720px, calc(100vw - 32px)); max-height: calc(100vh - 48px);

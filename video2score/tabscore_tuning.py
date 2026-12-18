@@ -1,0 +1,160 @@
+"""按五线谱符头核对 TAB：从符头音高推品位（X 音、读不出的品位）、读不出调弦字母时推调弦、核对曲中改调。
+
+由 tabscore 再导出。
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from video2score.tabscore_model import _STEPS, Marks, ScoreMeasure, _measure_keys, standard_tuning
+
+
+# 核对曲中改调：一根弦上不受这次改调影响的单音至少这么多，才拿它们定这根弦的基准。
+_KEY_REFERENCE = 3
+
+
+def _check_key_changes(measures: list[ScoreMeasure], start: int, bass: bool, tuning: tuple[int, ...] | None = None) -> None:
+    """曲中印的新调号要和 TAB 对得上，对不上就当没印（measure.fifths 置 None）。
+
+    小节开头符干朝下的音符（符干加符尾）会被认成一个降号；横向滚动的谱没有行首重印，认错一次后面就全错。
+    从左往右扫，当前调号随撤销或接受更新：从改调处到下一次印了别的调号为止，取单音（筛法和 tuning_from_heads 一样），
+    每个单音按旧、新调号各算一次“记谱音高 − 品位”（就是这根弦的空弦音）。
+    两个调号算得一样的音（音名不受这次改调影响）给出这根弦的基准；不够时用调弦字母读出的调弦，没有就不看这根弦。
+    受影响的音看哪个调号和基准对得上，旧调号明显占优（领先超过两倍标准差）才撤销，证据不够就保留。
+    """
+    current = start
+    for index, measure in enumerate(measures):
+        new = measure.fifths
+        if new is None or new == current:
+            continue
+        end = next((later for later in range(index + 1, len(measures)) if measures[later].fifths not in (None, new)), len(measures))
+        samples: list[tuple[int, int, int]] = []  # (弦, 旧调号算的空弦音, 新调号算的空弦音)
+        for item in measures[index:end]:
+            for note in item.notes:
+                if note.rest or note.grace or note.tie_from_previous or note.staff_y is None or len(note.frets) != 1:
+                    continue
+                fret = note.frets[0]
+                if fret.dead or fret.paren:
+                    continue
+                samples.append((fret.string, _written_from_head(note.staff_y, current, bass) - fret.fret, _written_from_head(note.staff_y, new, bass) - fret.fret))
+        reference: dict[int, int] = {}
+        for string in {string for string, _old, _new in samples}:
+            same = Counter(old for item_string, old, new_open in samples if item_string == string and old == new_open)
+            if sum(same.values()) >= _KEY_REFERENCE:
+                reference[string] = same.most_common(1)[0][0]
+            elif tuning is not None and 1 <= string <= len(tuning):
+                reference[string] = tuning[string - 1] + 12
+        old_votes = sum(1 for string, old, new_open in samples if old != new_open and reference.get(string) == old)
+        new_votes = sum(1 for string, old, new_open in samples if old != new_open and reference.get(string) == new_open)
+        if old_votes - new_votes > 2 * (old_votes + new_votes) ** 0.5:
+            measure.fifths = None
+        else:
+            current = new
+
+
+def _settle_dead_frets(measures: list[ScoreMeasure], tuning: tuple[int, ...], keys: list[int] | int, bass: bool) -> None:
+    """闷音在 TAB 上只写 X，没有品位：按五线谱上符头的高度推（GP 照这个音高画 x 符头；同一小节前面有一样高的音时
+    照抄它的品，临时升降号也就跟着带上了），推不出时用同一小节里同一根弦上离它最近的音。"""
+    if isinstance(keys, int):
+        keys = [keys] * len(measures)
+    for measure, fifths in zip(measures, keys):
+        for index, note in enumerate(measure.notes):
+            for fret in note.frets:
+                if not fret.dead or fret.fret:
+                    continue
+                guess = None
+                if note.staff_y is not None and len(note.frets) == 1:
+                    # 同一小节前面同一根弦上、符头一样高的音：临时升降号管到小节末，照抄它的品。
+                    same = [
+                        item.fret
+                        for other in reversed(measure.notes[:index])
+                        if other.staff_y is not None and abs(other.staff_y - note.staff_y) < 0.3
+                        for item in other.frets
+                        if item.string == fret.string and not item.dead
+                    ]
+                    guess = same[0] if same else _fret_from_head(note.staff_y, fret.string, tuning, fifths, bass)
+                if guess is None:
+                    order = sorted(range(len(measure.notes)), key=lambda other: (abs(other - index), other > index))
+                    nearby = [
+                        item.fret
+                        for other in order
+                        if other != index
+                        for item in measure.notes[other].frets
+                        if item.string == fret.string and not item.dead
+                    ]
+                    guess = nearby[0] if nearby else None
+                if guess is not None:
+                    fret.fret = guess
+
+
+_LETTERS = "CDEFGAB"
+_SHARP_ORDER = "FCGDAEB"
+# 一根弦至少有这么多单音，才拿来核对调弦。
+_TUNE_SAMPLES = 20
+
+
+def _fret_from_head(staff_y: float, string: int, tuning: tuple[int, ...], fifths: int, bass: bool) -> int | None:
+    """符头在五线谱上的位置（从第一线往下数几个线距）→ 记谱音高 → 实际音高（低八度）→ 这根弦上的品位。"""
+    fret = _written_from_head(staff_y, fifths, bass) - 12 - tuning[min(string, len(tuning)) - 1]
+    return fret if 0 <= fret <= 24 else None
+
+
+def _written_from_head(staff_y: float, fifths: int, bass: bool) -> int:
+    """符头高度和调号 → 记谱音高（MIDI）。临时升降号还不认。"""
+    # 第一线：低音谱号 A3，高音谱号 F5（音名序号, 八度）。
+    letter_index, octave = (5, 3) if bass else (3, 5)
+    diatonic = octave * 7 + letter_index - int(round(staff_y * 2))
+    letter, octave = _LETTERS[diatonic % 7], diatonic // 7
+    alter = 0
+    if fifths > 0 and letter in _SHARP_ORDER[:fifths]:
+        alter = 1
+    elif fifths < 0 and letter in _SHARP_ORDER[::-1][: -fifths]:
+        alter = -1
+    return 12 * (octave + 1) + _STEPS.index(letter) + alter
+
+
+def tuning_from_heads(measures: list[ScoreMeasure], marks: Marks) -> tuple[int, ...] | None:
+    """调弦字母读不出时，拿五线谱核对 TAB：单音的记谱音高 − 12 − 品位就是这根弦的空弦音，每根弦各自投票。
+
+    临时升降号还不认，带升降号的音会偏一个半音，所以每根弦要单音够多、第一名领先第二名超过两倍标准差才算看清了。
+    再按调弦的规律合起来：上面几根弦一致（整体平移 0 到 −2 个半音），最低弦和它们一样或再低两个半音（Drop）；
+    只看清最低弦时，降 0、1 个半音是整体平移，降 2 个半音以上当 Drop。对不上规律、调号没读出来、没有五线谱，都返回 None。
+    """
+    if marks.key is None or not measures:
+        return None
+    strings = max(measure.strings for measure in measures)
+    standard = standard_tuning(strings, marks.bass)
+    if standard is None:
+        return None
+    bass = marks.bass if marks.bass is not None else min(standard) < 36
+    votes: list[Counter] = [Counter() for _ in range(strings)]
+    for measure, fifths in zip(measures, _measure_keys(measures, marks.key)):
+        for note in measure.notes:
+            # 只要单音：和弦的符头配不准弦；延音、装饰音、闷音不算。
+            if note.rest or note.grace or note.tie_from_previous or note.staff_y is None or len(note.frets) != 1:
+                continue
+            fret = note.frets[0]
+            if fret.dead or fret.paren or not 1 <= fret.string <= strings:
+                continue
+            written = _written_from_head(note.staff_y, fifths, bass)
+            votes[fret.string - 1][written - 12 - fret.fret - standard[fret.string - 1]] += 1
+    seen: dict[int, int] = {}
+    for string, counter in enumerate(votes, start=1):
+        ranked = counter.most_common(2) + [(0, 0)] * 2
+        (shift, first), (_other, second) = ranked[0], ranked[1]
+        if sum(counter.values()) >= _TUNE_SAMPLES and first - second > 2 * (first + second) ** 0.5:
+            seen[string] = shift
+    lowest = seen.pop(strings, None)
+    if seen:
+        upper = set(seen.values())
+        if len(upper) != 1:
+            return None
+        shift = upper.pop()
+        if not -2 <= shift <= 0 or lowest not in (None, shift, shift - 2):
+            return None
+        low = shift if lowest is None else lowest
+    elif lowest is not None and -4 <= lowest <= 0:
+        shift, low = (lowest, lowest) if lowest >= -1 else (lowest + 2, lowest)
+    else:
+        return None
+    return tuple(pitch + shift for pitch in standard[:-1]) + (standard[-1] + low,)

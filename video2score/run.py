@@ -547,12 +547,15 @@ def video_of(manifest: dict[str, Any], link: str | None = None, say: Callable[[s
 
 
 def score_info(manifest: dict[str, Any]) -> tuple[str, str, str]:
-    """(曲名, 原唱, 出处)。没有视频信息时曲名按来源（文件夹名、链接），原唱和出处空着。"""
+    """(曲名, 原唱, 出处)。界面上改过的曲名、原唱（manifest 的 title、artist）优先；
+    没有视频信息时曲名按来源（文件夹名、链接），原唱和出处空着。"""
     source = manifest["source"]
     info = VideoInfo.from_dict(source["video"]) if source.get("video") else None
     if info is None:
-        return _title(source["type"], source["ref"]), "", ""
-    return info.song or info.title or _title(source["type"], source["ref"]), info.artist, info.credit()
+        title, artist, credit = _title(source["type"], source["ref"]), "", ""
+    else:
+        title, artist, credit = info.song or info.title or _title(source["type"], source["ref"]), info.artist, info.credit()
+    return manifest.get("title") or title, manifest.get("artist", artist), credit
 
 
 def _title(kind: str, ref: str) -> str:

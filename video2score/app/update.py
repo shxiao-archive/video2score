@@ -1,4 +1,5 @@
-"""自动更新（只对打包好的程序）：启动时查 GitHub 上的最新发布，界面上点"更新"后下载本平台的包、核对 sha256、
+"""自动更新（只对打包好的程序）：启动时（或点"检查更新"时）查 GitHub 上的最新发布，界面上点"更新"后下载本平台的包
+（断了下次接着下）、核对 sha256、
 解压到 data/update/，再用新包里的程序（`--apply-update <程序目录> <旧进程 id>`）等旧进程退出、换掉程序文件、重新打开。
 
 - 只换新包里有的那些文件（exe + _internal、.app、说明和许可证），data/ 和别的东西不动。
@@ -12,10 +13,12 @@ import json
 import logging
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -62,24 +65,29 @@ def latest() -> dict[str, Any] | None:
     return {"version": version, "url": asset["browser_download_url"], "size": int(asset.get("size") or 0), "sha256": digest[7:], "page": release.get("html_url") or ""}
 
 
+def tidy(keep: str | None = None) -> None:
+    """清掉 data/update/ 里的东西；keep 是要留下的文件名（glob），如续传用的 "*.part"。"""
+    if STAGE.is_dir():
+        for item in STAGE.iterdir():
+            if not (keep and item.is_file() and item.match(keep)):
+                _remove(item)
+
+
 def download(info: dict[str, Any], progress: Callable[[float], None]) -> Path:
-    """下载、核对 sha256、解压，返回新包里的程序目录 data/update/video2score/。"""
-    shutil.rmtree(STAGE, ignore_errors=True)
-    STAGE.mkdir(parents=True)
-    archive = STAGE / "package.zip"
-    digest = hashlib.sha256()
-    request = urllib.request.Request(info["url"], headers={"User-Agent": f"video2score/{__version__}"})
-    with urllib.request.urlopen(request, timeout=30) as response, archive.open("wb") as handle:
-        total = int(response.headers.get("Content-Length") or info.get("size") or 0)
-        done = 0
-        while chunk := response.read(_CHUNK):
-            handle.write(chunk)
-            digest.update(chunk)
-            done += len(chunk)
-            if total:
-                progress(done / total)
-    if digest.hexdigest() != info["sha256"]:
+    """下载（断了下次从 .part 接着下）、核对 sha256、解压，返回新包里的程序目录 data/update/video2score/。"""
+    # 文件名带 sha256：换了版本或平台的包，不会续到别的包上。
+    part = STAGE / f"{info['sha256'][:16]}.part"
+    tidy(keep=part.name)
+    STAGE.mkdir(parents=True, exist_ok=True)
+    resumed = _fetch(info, part, progress)
+    with part.open("rb") as handle:
+        ok = hashlib.file_digest(handle, "sha256").hexdigest() == info["sha256"]
+    if not ok:
+        part.unlink()
+        if resumed:  # 接上的那截可能是坏的：整包重下一次（这次没有 .part，不会再进这里）
+            return download(info, progress)
         raise ValueError("下载的新版本校验不对（可能没下完整），请重试。")
+    archive = part.replace(STAGE / "package.zip")
     if sys.platform == "darwin":
         # ditto 保留 .app 里的符号链接和可执行权限（zipfile 会丢）。
         subprocess.run(["ditto", "-x", "-k", str(archive), str(STAGE)], check=True)
@@ -91,6 +99,47 @@ def download(info: dict[str, Any], progress: Callable[[float], None]) -> Path:
     if not _executable(root).is_file():
         raise ValueError("新版本的包里没找到程序。")
     return root
+
+
+def _fetch(info: dict[str, Any], part: Path, progress: Callable[[float], None]) -> bool:
+    """把包下到 part；已有一截就带 Range 接着下。返回是不是接着上次下的。"""
+    size = int(info.get("size") or 0)
+    start = part.stat().st_size if part.is_file() else 0
+    if start and (not size or start > size):
+        part.unlink()
+        start = 0
+    if start and start == size:
+        return True
+    headers = {"User-Agent": f"video2score/{__version__}"}
+    if start:
+        headers["Range"] = f"bytes={start}-"
+    try:
+        response = urllib.request.urlopen(urllib.request.Request(info["url"], headers=headers), timeout=30)
+    except urllib.error.HTTPError as exc:
+        if exc.code != 416 or not start:  # 416：服务器不认这一截，从头下
+            raise
+        part.unlink()
+        return _fetch(info, part, progress)
+    with response:
+        resumed = bool(start) and _resumes(response, start, size)
+        total = size or int(response.headers.get("Content-Length") or 0)
+        done = start if resumed else 0
+        with part.open("ab" if resumed else "wb") as handle:
+            while chunk := response.read(_CHUNK):
+                handle.write(chunk)
+                done += len(chunk)
+                if total:
+                    progress(min(done / total, 1.0))
+    return resumed
+
+
+_CONTENT_RANGE = re.compile(r"bytes (\d+)-\d+/(\d+|\*)")
+
+
+def _resumes(response: Any, start: int, size: int) -> bool:
+    """服务器真从 start 接着给、总长也对得上（206 + Content-Range）才续；否则它给的是整包，从头写。"""
+    match = _CONTENT_RANGE.fullmatch(str(response.headers.get("Content-Range") or "").strip())
+    return response.status == 206 and match is not None and int(match[1]) == start and match[2] == str(size)
 
 
 def _executable(root: Path) -> Path:

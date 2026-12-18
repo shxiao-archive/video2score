@@ -1,0 +1,356 @@
+"""读 TAB 时处理一组挨在一起的字形：拆连写的数字串、认括号和 X、辨别斜线和弧线、读出单个字形的品位。
+
+由 tab._read_group 调用，并由 tab 再导出。
+"""
+
+from __future__ import annotations
+
+import cv2
+import numpy as np
+from video2score.ocr import fit_gray
+from video2score.tab_glyph import MIN_MARGIN, MIN_SCORE, _Glyph, Bank, FretNote, _longest_run, classify
+
+
+def _looks_like_rest(glyph: _Glyph) -> bool:
+    """GP 画在 TAB 里的八分、十六分休止符：像 7，但左上角是一个实心圆头。
+    粗体的 7 顶横很厚，左上角也几乎填满；但它最顶上几行墨从左连到右，圆头顶上只有左边一小段（约半个字宽）。"""
+    height, width = glyph.mask.shape
+    corner = glyph.mask[: max(1, height // 3), : max(1, width // 2)]
+    top = glyph.mask[: max(1, round(0.15 * height))]
+    return float(corner.mean()) >= 0.55 and max(_longest_run(row) for row in top) < 0.75 * width
+
+
+def _segments(
+    read: list[tuple[_Glyph, str | None, float, np.ndarray]],
+) -> tuple[list[list[tuple[_Glyph, str | None, float, np.ndarray]]], list[tuple[str, float] | None], str | None]:
+    """把认出的字按斜线、括号分成一个个音（每段一个音），返回各段、挂在各段后面的斜线和开头的滑入。"""
+    segments: list[list[tuple[_Glyph, str | None, float, np.ndarray]]] = [[]]
+    slides: list[tuple[str, float] | None] = [None]
+    leading: str | None = None
+    for item in read:
+        # 滑音斜线、休止符、认不出的块都把一组拆开：两边各自成音，认不出的那块不牵连别人。
+        if item[1] in ("/", "\\", "rest", None):
+            if item[1] in ("/", "\\"):
+                if any(segments):
+                    # 挂到前面最近的一个音上（")" 之后已经开了一个空段）。
+                    last = max(index for index, segment in enumerate(segments) if segment)
+                    slides[last] = (item[1], (item[0].x0 + item[0].x1) / 2.0)
+                else:
+                    # 前面还没有音：滑入到后面那个音。
+                    leading = item[1]
+            segments.append([])
+            slides.append(None)
+            continue
+        # 左括号开始一个新音，右括号结束一个音："(11)11" 是两个音。
+        if item[1] == "(" and segments[-1]:
+            segments.append([])
+            slides.append(None)
+        current = segments[-1]
+        # 品位最多两位："(" 后面的第三个字只能是右括号（它常被认成 1）。
+        if current and current[0][1] == "(" and len(current) == 3 and item[1] != ")":
+            item = (item[0], ")", item[2], item[3])
+        # 品位不以 0 开头："(0" 后面紧跟的 "1" 是右括号。
+        if len(current) == 2 and current[0][1] == "(" and current[1][1] == "0" and item[1] == "1":
+            item = (item[0], ")", item[2], item[3])
+        current.append(item)
+        if item[1] == ")":
+            # 以 ")" 收尾、前面没有 "("、开头却是个 "1"：淡的左括号只剩一截竖笔。
+            if len(current) >= 3 and current[0][1] == "1" and not any(part[1] == "(" for part in current):
+                current[0] = (current[0][0], "(", current[0][2], current[0][3])
+            segments.append([])
+            slides.append(None)
+    return segments, slides, leading
+
+
+def _paren_side(glyph: _Glyph, typical: float) -> str | None:
+    """括号的弯向：中间一段墨比顶、底两段的平均偏左是 "("，偏右是 ")"。
+    看曲率而不是和顶比，斜着的直竖笔（斜体的 1）不算弯；偏得不到 0.1 个字高、或哪一段没有墨，返回 None。"""
+    height = glyph.mask.shape[0]
+    band = max(1, height // 5)
+    centers = []
+    for start in (0, (height - band) // 2, height - band):
+        columns = np.nonzero(glyph.mask[start : start + band])[1]
+        if columns.size == 0:
+            return None
+        centers.append(float(columns.mean()))
+    bend = centers[1] - 0.5 * (centers[0] + centers[2])
+    if abs(bend) < 0.1 * typical:
+        return None
+    return "(" if bend < 0 else ")"
+
+
+def _below_arc(glyph: _Glyph, typical: float, upper: bool = False) -> _Glyph | None:
+    """高块里下面一个字高的那一截（去掉搭在上面的弧线），左右收到有墨的列。upper：反过来留上面那一截（弧线挂在下面）。"""
+    keep = int(round(1.05 * typical))
+    if glyph.height <= keep:
+        return None
+    start = 0 if upper else glyph.height - keep
+    part = glyph.mask[start : start + keep]
+    # 只留最大的一块（数字本身）：旁边断开的弦线残段、弧线的尾巴不要。
+    count, labels, stats, _centroids = cv2.connectedComponentsWithStats(part.astype(np.uint8), connectivity=8)
+    if count < 2:
+        return None
+    part = labels == 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    columns = np.flatnonzero(part.any(axis=0))
+    rows = np.flatnonzero(part.any(axis=1))
+    if columns.size == 0 or rows.size == 0:
+        return None
+    part = part[rows[0] : rows[-1] + 1, columns[0] : columns[-1] + 1]
+    y0 = glyph.y0 + start + int(rows[0])
+    x0 = glyph.x0 + int(columns[0])
+    return _Glyph(x0, y0, x0 + part.shape[1], y0 + part.shape[0], part, glyph.string)
+
+
+def _looks_like_x(glyph: _Glyph) -> bool:
+    """两道斜笔交叉的 X：宽高差不多，缩到 16×16 后两条对角线上几乎都是墨，上下边正中、左右边正中是空的。"""
+    if not 0.6 <= glyph.width / max(1, glyph.height) <= 1.6 or glyph.height < 6:
+        return False
+    small = cv2.resize(glyph.mask.astype(np.uint8), (16, 16), interpolation=cv2.INTER_AREA) > 0
+    grown = cv2.dilate(small.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    steps = range(2, 14)
+    main = np.mean([grown[i, i] for i in steps])
+    anti = np.mean([grown[i, 15 - i] for i in steps])
+    edges = [small[0:3, 6:10], small[13:16, 6:10], small[6:10, 0:3], small[6:10, 13:16]]
+    return bool(main >= 0.85 and anti >= 0.85 and all(edge.mean() < 0.25 for edge in edges))
+
+
+def _crop(glyph: _Glyph, x0: int, x1: int) -> _Glyph | None:
+    """块里 [x0, x1) 这几列，收紧到有墨的范围。"""
+    part = glyph.mask[:, x0:x1]
+    rows = np.flatnonzero(part.any(axis=1))
+    columns = np.flatnonzero(part.any(axis=0))
+    if rows.size == 0 or columns.size == 0:
+        return None
+    part = part[rows[0] : rows[-1] + 1, columns[0] : columns[-1] + 1]
+    left, top = glyph.x0 + x0 + int(columns[0]), glyph.y0 + int(rows[0])
+    return _Glyph(left, top, left + part.shape[1], top + part.shape[0], part, glyph.string)
+
+
+def _split_slash(glyph: _Glyph, region: np.ndarray, bank: Bank) -> list[tuple[_Glyph, str | None, float, np.ndarray]] | None:
+    """一块切成左右两半：一半是一笔斜线、另一半认得出数字（相关值 0.7 以上）。斜线在左右都试。"""
+    best = None
+    for cut in range(int(0.3 * glyph.width), int(0.7 * glyph.width) + 1):
+        left, right = _crop(glyph, 0, cut), _crop(glyph, cut, glyph.width)
+        if left is None or right is None:
+            continue
+        for slash_part, digit_part, slash_first in ((left, right, True), (right, left, False)):
+            direction = _slash_direction(slash_part) if _single_stroke(slash_part) else None
+            if direction is None:
+                continue
+            label, score, canvas = _read_glyph(digit_part, region, bank)
+            if label is None or not label.isdigit() or score < 0.7:
+                continue
+            if best is None or score > best[0]:
+                slash_item = (slash_part, direction, 0.0, np.zeros((20, 12), np.float32))
+                digit_item = (digit_part, label, score, canvas)
+                best = (score, [slash_item, digit_item] if slash_first else [digit_item, slash_item])
+    return best[1] if best else None
+
+
+def _slash_prefix(glyph: _Glyph, typical: float) -> tuple[_Glyph, str, float, np.ndarray] | None:
+    """块的左半截（切在三成到七成宽之间）是不是完整的一道斜线：一笔、够高（六成字高以上）、斜得出方向。"""
+    for cut in range(int(0.7 * glyph.width), int(0.3 * glyph.width) - 1, -1):
+        part = _crop(glyph, 0, cut)
+        if part is None or part.height < 0.6 * typical or not _single_stroke(part):
+            continue
+        direction = _slash_direction(part)
+        if direction is not None:
+            return (part, direction, 0.0, np.zeros((20, 12), np.float32))
+    return None
+
+
+def _largest_part(glyph: _Glyph) -> _Glyph | None:
+    """块里最大的一块连通墨（有不止一块时），收紧到它的范围。"""
+    count, labels, stats, _centroids = cv2.connectedComponentsWithStats(glyph.mask.astype(np.uint8), connectivity=8)
+    if count < 3:
+        return None
+    index = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    x, y, w, h, _area = (int(value) for value in stats[index])
+    part = labels[y : y + h, x : x + w] == index
+    return _Glyph(glyph.x0 + x, glyph.y0 + y, glyph.x0 + x + w, glyph.y0 + y + h, part, glyph.string)
+
+
+def _arc_side(glyph: _Glyph, digit: _Glyph) -> str:
+    """去掉的那截弧线在数字右边多还是左边多。"""
+    top = glyph.mask[: digit.y0 - glyph.y0]
+    ys, xs = np.nonzero(top)
+    centre = (digit.x0 + digit.x1) / 2.0 - glyph.x0
+    return "start" if xs.size and float(xs.mean()) > centre else "stop"
+
+
+def _split_run(
+    segment: list[tuple[_Glyph, str | None, float, np.ndarray]],
+) -> list[list[tuple[_Glyph, str | None, float, np.ndarray]]]:
+    """挨得很近的一串数字（"10-10-10"、"8-10-8"）被并成一段：品位最多两位，三个以上时从最宽的空隙开始拆，
+    拆到每段不超过两位为止（两位数里两个字挨得最近）。空隙按字的中心量："1" 很窄，按边量 "12" 里面的空反而显得大。"""
+    if len(segment) <= 2 or not all(label is not None and label.isdigit() for _g, label, _s, _c in segment):
+        return [segment]
+    if len(segment) >= 4 and _split_count([label for _g, label, _s, _c in segment]) <= _MAX_SPLITS:
+        even = _even_split(segment)
+        if even is not None:
+            return even
+    gaps = [(b[0].x0 + b[0].x1) / 2.0 - (a[0].x0 + a[0].x1) / 2.0 for a, b in zip(segment, segment[1:])]
+    cuts: set[int] = set()
+    for index in sorted(range(len(gaps)), key=lambda i: -gaps[i]):
+        cuts.add(index)
+        pieces = [[segment[0]]]
+        for position, item in enumerate(segment[1:]):
+            if position in cuts:
+                pieces.append([])
+            pieces[-1].append(item)
+        if all(len(piece) <= 2 for piece in pieces):
+            return pieces
+    return [segment]
+
+
+# _even_split 逐个试所有拆法：12 个字的串最多 233 种（全是能配成两位数的字时）。超过这个数的长串退回按空隙拆，免得一串 "1" 拖慢。
+_MAX_SPLITS = 233
+
+
+def _split_count(labels: list[str]) -> int:
+    """一串数字有几种合法拆法（每段一位，或不以 0 开头、不超过 24 的两位）。"""
+    counts = [1] + [0] * len(labels)
+    for end in range(1, len(labels) + 1):
+        counts[end] = counts[end - 1]
+        if end >= 2 and labels[end - 2] != "0" and int(labels[end - 2] + labels[end - 1]) <= 24:
+            counts[end] += counts[end - 2]
+    return counts[-1]
+
+
+def _even_split(segment: list) -> list[list] | None:
+    """四个字以上的一串：在所有合法的拆法里（两位数不超过 24、不以 0 开头）挑各音间距最均匀、两位数里两个字又挨得够近的。
+    排得很密的十六分音符（"12-12-12-12"）两个音之间的空比 "12" 里面还小，按空隙拆不对，但连着的音间距是均匀的。"""
+    centres = [(item[0].x0 + item[0].x1) / 2.0 for item in segment]
+    labels = [item[1] for item in segment]
+    best: tuple[float, int, list[tuple[int, int]]] | None = None
+
+    def walk(start: int, pieces: list[tuple[int, int]]) -> None:
+        nonlocal best
+        if start == len(segment):
+            middles = [(centres[a] + centres[b - 1]) / 2.0 for a, b in pieces]
+            steps = np.diff(middles)
+            cost = float(np.std(steps) / max(1e-6, np.mean(steps)))
+            # 两位数里两个字的距离要明显比音和音的间距小。
+            inner = [centres[b - 1] - centres[a] for a, b in pieces if b - a == 2]
+            if inner:
+                cost += 2.0 * max(0.0, max(inner) / max(1e-6, float(steps.min())) - 0.65)
+            if best is None or (cost, len(pieces)) < (best[0], best[1]):
+                best = (cost, len(pieces), list(pieces))
+            return
+        walk(start + 1, pieces + [(start, start + 1)])
+        if start + 2 <= len(segment) and labels[start] != "0" and int(labels[start] + labels[start + 1]) <= 24:
+            walk(start + 2, pieces + [(start, start + 2)])
+
+    walk(0, [])
+    if best is None:
+        return None
+    return [segment[a:b] for a, b in best[2]]
+
+
+def _single_stroke(glyph: _Glyph) -> bool:
+    """只有一道笔画：几乎每一行只有一段墨，墨也很稀。淡的 9、4 带圈带横，过不了这一关。"""
+    mask = glyph.mask
+    if mask.size == 0 or float(mask.mean()) > 0.35:
+        return False
+    runs = [int(np.count_nonzero(np.diff(np.concatenate(([0], row.astype(np.int8), [0]))) == 1)) for row in mask]
+    busy = sum(1 for count in runs if count > 1)
+    return busy <= 0.15 * len(runs)
+
+
+def _slash_direction(glyph: _Glyph) -> str | None:
+    """斜线：上半截和下半截的墨左右错开。上半截偏右是 "/"（往上滑），偏左是 "\\"。不像斜线返回 None。"""
+    # 陡的斜线也就高的一半宽；1 是竖直的，下面上下两半错不开，会被排除。
+    if glyph.width < 0.4 * glyph.height:
+        return None
+    # 斜线常被一小段弦线从中间横穿，中间几乎整行都是墨的那一行不算。7 的上横在最顶上，留着。
+    full = glyph.mask.mean(axis=1) >= 0.8
+    rows = np.arange(glyph.height)
+    full &= (rows >= 0.25 * glyph.height) & (rows < 0.75 * glyph.height)
+    mask = glyph.mask & ~full[:, None]
+    ys, xs = np.nonzero(mask)
+    middle = glyph.height / 2.0
+    upper, lower = xs[ys < middle], xs[ys >= middle]
+    if upper.size == 0 or lower.size == 0:
+        return None
+    shift = float(upper.mean() - lower.mean())
+    if abs(shift) < max(1.0, 0.12 * glyph.width):
+        return None
+    return "/" if shift > 0 else "\\"
+
+
+def _read_glyph(glyph: _Glyph, region: np.ndarray, bank: Bank) -> tuple[str | None, float, np.ndarray]:
+    patch = np.where(glyph.mask, region[glyph.y0 : glyph.y1, glyph.x0 : glyph.x1], 0)
+    canvas = fit_gray(patch)
+    label, score, margin = classify(canvas, bank, narrow=_narrow(glyph))
+    if label is None or score < 0.8 or margin < MIN_MARGIN:
+        # 字边上粘着一两个像素的残渣（弦线、背景抹剩的）：字框宽出一列，缩放后笔画整体错开，相关值掉得厉害。
+        # 去掉边上只有一两个像素的列再认一次，更像才用。
+        trimmed = _trim_sparse_edges(glyph)
+        if trimmed is not None:
+            patch2 = np.where(trimmed.mask, region[trimmed.y0 : trimmed.y1, trimmed.x0 : trimmed.x1], 0)
+            canvas2 = fit_gray(patch2)
+            label2, score2, margin2 = classify(canvas2, bank, narrow=_narrow(trimmed))
+            if label2 is not None and score2 >= MIN_SCORE and margin2 >= MIN_MARGIN and score2 > score:
+                return label2, score2, canvas2
+    if label is None or score < MIN_SCORE or margin < MIN_MARGIN:
+        return None, score, canvas
+    return label, score, canvas
+
+
+def _trim_sparse_edges(glyph: _Glyph) -> _Glyph | None:
+    """去掉左右边上墨不到两个像素的列；没有可去的返回 None。"""
+    counts = glyph.mask.sum(axis=0)
+    left, right = 0, glyph.mask.shape[1]
+    limit = max(1, int(0.08 * glyph.height))
+    while right - left > 2 and counts[left] <= limit:
+        left += 1
+    while right - left > 2 and counts[right - 1] <= limit:
+        right -= 1
+    if left == 0 and right == glyph.mask.shape[1]:
+        return None
+    return _crop(glyph, left, right)
+
+
+def _segment_note(
+    segment: list[tuple[_Glyph, str | None, float, np.ndarray]],
+    string: int,
+) -> FretNote | None:
+    paren = False
+    while segment and segment[0][1] == "(":
+        segment = segment[1:]
+        paren = True
+    while segment and segment[-1][1] == ")":
+        segment = segment[:-1]
+        paren = True
+    if len(segment) == 1 and segment[0][1] in ("x", "X"):
+        glyph, _label, score, canvas = segment[0]
+        return FretNote(string + 1, 0, (glyph.x0 + glyph.x1) / 2.0, glyph.x0, glyph.x1, score, paren, dead=True, canvases=[canvas])
+    if not 1 <= len(segment) <= 2 or not all(label is not None and label.isdigit() for _g, label, _s, _c in segment):
+        return None
+    fret = int("".join(str(label) for _g, label, _s, _c in segment))
+    if fret > 30:
+        return None
+    left, right = segment[0][0].x0, segment[-1][0].x1
+    return FretNote(
+        string=string + 1,
+        fret=fret,
+        x=(left + right) / 2.0,
+        left=left,
+        right=right,
+        score=min(score for _g, _l, score, _c in segment),
+        paren=paren,
+        canvases=[canvas for _g, _l, _s, canvas in segment],
+    )
+
+
+def _narrow(glyph: _Glyph) -> bool | None:
+    """宽不到高的一半只能是 1，到 0.6 倍以上不会是 1；夹在中间不限（粗体带大旗头的 1 宽到 0.55 倍，最窄的别的数字 0.56 倍）。"""
+    if glyph.width < 0.5 * glyph.height:
+        return True
+    return False if glyph.width >= 0.6 * glyph.height else None
+
+
+def _top_bar(glyph: _Glyph) -> bool:
+    """字顶上（上面四分之一）有一道横：最长的一段墨占字宽一半以上。7 有，斜线没有。"""
+    rows = glyph.mask[: max(1, glyph.mask.shape[0] // 4)]
+    return any(_longest_run(row) >= 0.5 * glyph.width for row in rows)

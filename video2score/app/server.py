@@ -2,7 +2,7 @@
 
 `python -m video2score app` 或双击打包好的 video2score：在 127.0.0.1 上起服务，自动打开浏览器。
 - 只监听本机；每次启动生成一个随机令牌，接口都要带（页面里带着），并检查 Host 头，别的网页借不了本机端口。
-- 转谱、补导出交给 worker 排队；作业、上传的视频、回收站、日志都在 paths 定的数据目录里。
+- 转谱、补导出、重新识别、重排交给 worker 排队；作业、上传的视频、回收站、日志都在 paths 定的数据目录里。
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import filecmp
 import json
 import logging
 import mimetypes
+import os
 import re
 import secrets
 import shutil
@@ -65,11 +66,31 @@ class App:
     def _check_update(self) -> None:
         from video2score.app import update
 
-        shutil.rmtree(update.STAGE, ignore_errors=True)  # 上次更新留下的
+        update.tidy(keep="*.part")  # 上次更新留下的；没下完的包留着接着下
         try:
             self.update = update.latest()
         except Exception as exc:  # 没网、被墙都不影响使用
             log.info("查新版本没成功：%s", exc)
+
+    def check_update(self) -> dict[str, Any]:
+        """界面上点"检查更新"：现查一次。查不到（没网）报错；已是最新就清掉没下完的包。"""
+        from video2score.app import update
+
+        if self.updating:
+            raise ValueError("已经在更新了。")
+        try:
+            self.update = update.latest()
+        except Exception as exc:
+            log.info("查新版本没成功：%s", exc)
+            raise ValueError(f"没连上 GitHub：{exc}") from exc
+        if self.update is None:
+            update.tidy()
+        return {"update": self.update, "can_update": self.can_update}
+
+    @property
+    def can_update(self) -> bool:
+        """只有打包好的程序能自己换文件；从源码运行的拉新代码就行。"""
+        return paths.FROZEN and not paths.translocated()
 
     # ------------------------------------------------------------ 状态
 
@@ -87,16 +108,17 @@ class App:
             "data_dir": str(paths.DATA_DIR),
             "tasks": self.worker.tasks(),
             "update": self.update,
+            "updating": self.updating,
+            "can_update": self.can_update,
         }
 
     # ------------------------------------------------------------ 任务
 
-    def convert(self, source: str, link: str | None, exports: list[str], label: str | None = None, instrument: str | None = None) -> Task:
-        """转谱：先跑识别（截图谱、MusicXML），再按勾选导出；导出失败只记一句，作业照样算完成。"""
+    def convert(self, source: str, link: str | None, exports: list[str], label: str | None = None, instrument: str | None = None, replaces: str | None = None) -> Task:
+        """转谱：先跑识别（截图谱、MusicXML），再按勾选导出；导出失败只记一句，作业照样算完成。
+        replaces：重试时的旧作业，新的转成了就把它移进回收站。"""
         from video2score.run import Options, run
 
-        if self.updating:
-            raise ValueError("正在更新，新版本打开后再转。")
         source = source.strip()
         if not source:
             raise ValueError("请粘贴视频链接，或拖入一个视频文件。")
@@ -107,10 +129,19 @@ class App:
         def work(task: Task) -> str:
             job = run(source, Options(link=link or None, instrument=instrument), progress=task.say)
             task.job = job.name
+            # 下载的视频只在抓帧时用，小节图存好了就删（命令行、基准测试不走这里，照旧留着）。
+            cache = library.cache_dir(job, _manifest(job))
+            if cache is not None:
+                shutil.rmtree(cache, ignore_errors=True)
+            if replaces:
+                try:
+                    library.remove(replaces)
+                except FileNotFoundError:  # 用户已经删了
+                    pass
             self._export(task, job, wanted)
             return job.name
 
-        return self.worker.submit(Task("convert", label or source, work))
+        return self._submit(Task("convert", label or source, work))
 
     def export(self, job_id: str, exports: list[str]) -> Task:
         job = library.job_dir(job_id)
@@ -124,12 +155,103 @@ class App:
 
         task = Task("export", library.summary(job, _manifest(job))["title"], work)
         task.job = job.name
+        return self._submit(task)
+
+    def reread(self, job_id: str) -> Task:
+        """重新识别：用存下的小节图重读 TAB 和节奏、重写 MusicXML，再把已有的导出重导一遍（旧的 Guitar Pro 文件改名留着）。"""
+        from video2score.jobs import save_manifest
+        from video2score.run import video_of, write_tab_score
+
+        job = library.job_dir(job_id)
+        manifest = _manifest(job)
+        problem = library.reread_problem(job, manifest)
+        if problem:
+            raise ValueError(problem)
+        self.check_idle(job_id)
+
+        def work(task: Task) -> str:
+            def say(text: str) -> None:
+                task.say(text)
+                count = re.search(r"(\d+)/(\d+)", text)  # read_job 报的"读 TAB 和节奏 12/80……"
+                if count and int(count[2]):
+                    task.progress = 0.9 * int(count[1]) / int(count[2])
+
+            manifest = _manifest(job)
+            video_of(manifest)
+            say("读 TAB 和节奏……")
+            write_tab_score(job, manifest, progress=say)
+            save_manifest(job, manifest)
+            artifacts = manifest.get("artifacts") or {}
+            self._export(task, job, [item for item in ("gp", "gpx", "gp5") if artifacts.get(item)] + (["pdf"] if artifacts.get("engraved_pdf") else []))
+            return job.name
+
+        task = Task("reread", library.summary(job, manifest)["title"], work)
+        task.job = job.name
+        return self._submit(task)
+
+    def retry(self, job_id: str, exports: list[str]) -> Task:
+        """失败、没跑完的作业按原来的来源重新转；转成了旧作业移进回收站。"""
+        job = library.job_dir(job_id)
+        manifest = _manifest(job)
+        if manifest.get("status") not in ("failed", "running"):
+            raise ValueError("只有失败或没跑完的谱能重试。")
+        if manifest.get("status") == "running" and manifest.get("pid") == os.getpid():
+            raise ValueError("这首正在转。")
+        self.check_idle(job_id)
+        source = manifest["source"]
+        if source["type"] == "local" and not Path(source["ref"]).is_file():
+            raise ValueError("原来的视频文件已经不在了，请重新拖进来转。")
+        # 本地视频的原视频链接（拖文件时另填的）存在视频信息里；网上的视频链接就是来源本身。
+        link = (source.get("video") or {}).get("link") if source["type"] == "local" else None
+        title = library.summary(job, manifest)["title"]
+        return self.convert(source["ref"], link, exports, title, manifest.get("instrument"), replaces=job_id)
+
+    def rename(self, job_id: str, title: str, artist: str) -> dict[str, Any]:
+        """改曲名、原唱；截图谱 PDF 和排版 PDF 的抬头在后台跟着重排。Guitar Pro 文件不自动重导（每导一次留一份旧的），补导出时用新名字。"""
+        self.check_idle(job_id)
+        if self.updating:
+            raise ValueError("正在更新，新版本打开后再改。")
+        data = library.rename(job_id, title, artist)
+        job = library.job_dir(job_id)
+        manifest = _manifest(job)
+        redraw = not manifest.get("vector") and (job / "measures.json").is_file()
+        engraved = bool((manifest.get("artifacts") or {}).get("engraved_pdf"))
+        if redraw or engraved:
+
+            def work(task: Task) -> str:
+                from video2score.run import rewrite_pdf
+
+                if redraw:
+                    task.say("排版……")
+                    rewrite_pdf(job)
+                if engraved:
+                    self._export(task, job, ["pdf"])
+                return job.name
+
+            task = Task("relayout", data["title"], work)
+            task.job = job.name
+            self._submit(task)
+        return data
+
+    def clear_cache(self) -> int:
+        busy = {task["job"] for task in self.worker.tasks() if task["state"] in ("queued", "running") and task["job"]}
+        return library.clear_cache(busy)
+
+    def check_idle(self, job_id: str) -> None:
+        if any(task["job"] == job_id and task["state"] in ("queued", "running") for task in self.worker.tasks()):
+            raise ValueError("这首还有任务在做，等它做完再来。")
+
+    def _submit(self, task: Task) -> Task:
+        if self.updating:
+            raise ValueError("正在更新，新版本打开后再做。")
         return self.worker.submit(task)
 
     def install_update(self) -> Task:
         """下载新版本，交给新版本的程序换文件，然后退出（新版本会自己打开）。"""
         from video2score.app import update
 
+        if not self.can_update:
+            raise ValueError("从源码运行的不能自动更新，请拉取新代码。")
         if self.update is None:
             raise ValueError("没有可用的新版本。")
         if self.updating:
@@ -323,12 +445,18 @@ class Handler(BaseHTTPRequestHandler):
         job_id, action = parts
         if action == "export":
             return self._json(self.app.export(job_id, list(self._body().get("exports") or [])).to_dict())
+        if action == "reread":
+            return self._json(self.app.reread(job_id).to_dict())
+        if action == "retry":
+            return self._json(self.app.retry(job_id, list(self._body().get("exports") or [])).to_dict())
+        if action == "rename":
+            body = self._body()
+            return self._json(self.app.rename(job_id, str(body.get("title") or ""), str(body.get("artist") or "")))
         if action == "open":
             library.open_folder(job_id)
             return self._json({"ok": True})
         if action == "remove":
-            if any(task["job"] == job_id and task["state"] in ("queued", "running") for task in self.app.worker.tasks()):
-                raise ValueError("这首还在导出，等它做完再删。")
+            self.app.check_idle(job_id)
             # 排队的任务可能正要用这个视频：有任务时视频先留着，只移作业。
             target = library.remove(job_id, move_upload=not self.app.worker.busy())
             return self._json({"ok": True, "trash": str(target)})
@@ -338,6 +466,11 @@ class Handler(BaseHTTPRequestHandler):
         if parts != ["empty"]:
             return self._error(HTTPStatus.NOT_FOUND, "没有这个接口。")
         self._json({"freed": library.empty_trash()})
+
+    def _post_cache(self, parts: list[str]) -> None:
+        if parts != ["clear"]:
+            return self._error(HTTPStatus.NOT_FOUND, "没有这个接口。")
+        self._json({"moved": self.app.clear_cache()})
 
     def _post_tasks(self, parts: list[str]) -> None:
         if len(parts) == 2 and parts[1] == "cancel":
@@ -364,7 +497,9 @@ class Handler(BaseHTTPRequestHandler):
         logout()
         self._json({"ok": True})
 
-    def _post_update(self, _parts: list[str]) -> None:
+    def _post_update(self, parts: list[str]) -> None:
+        if parts == ["check"]:
+            return self._json(self.app.check_update())
         self._json(self.app.install_update().to_dict())
 
     def _post_quit(self, _parts: list[str]) -> None:

@@ -1,6 +1,7 @@
 "use strict";
 
-// 视频转谱的页面：新建转谱（链接或拖入视频、PDF）、进行中的任务、我的谱（历史作业）、作业详情（有问题的小节）、B 站扫码登录。
+// 视频转谱的页面：新建转谱（链接或拖入视频、PDF）、进行中的任务、我的谱（历史作业：搜索、重新识别、重试、清理视频缓存）、
+// 作业详情（识别摘要、改曲名原唱、有问题的小节）、B 站扫码登录、检查更新。
 const TOKEN = document.querySelector('meta[name="token"]').content;
 const $ = (selector) => document.querySelector(selector);
 
@@ -68,8 +69,8 @@ async function refreshState() {
   try {
     state = await api("state");
   } catch {
-    // 更新时旧程序会退出，新版本装好后自己打开新页面。
-    if (updating) document.body.replaceChildren(h("main", {}, h("section", { class: "card" }, h("h2", {}, "正在安装新版本"), h("p", { class: "muted" }, "装好后会自动打开新的页面，可以关闭这个页面了。"))));
+    // 更新时旧程序会退出，新版本装好后自己打开新页面。下载失败、取消时后端会把 updating 复位，不会走到这里。
+    if (state.updating) document.body.replaceChildren(h("main", {}, h("section", { class: "card" }, h("h2", {}, "正在安装新版本"), h("p", { class: "muted" }, "装好后会自动打开新的页面，可以关闭这个页面了。"))));
     return;
   }
   renderNotices();
@@ -95,11 +96,11 @@ function renderNotices() {
   if (!state.node) {
     box.append(h("div", { class: "notice" }, "没找到 Node.js：排版 PDF 暂时不能导出。"));
   }
-  if (state.update && !updating) {
+  if (state.update && !state.updating) {
     box.append(h("div", { class: "notice" },
       `有新版本 v${state.update.version}（现在是 v${state.version}）。`,
       state.update.page ? h("a", { href: state.update.page, target: "_blank", rel: "noopener" }, "看更新说明") : null, " ",
-      h("button", { class: "small", onclick: installUpdate }, "更新并重启")));
+      state.can_update ? h("button", { class: "small", onclick: installUpdate }, "更新并重启") : "从源码运行的请拉取新代码。"));
   }
   const pdf = document.querySelector('input[name="export"][value="pdf"]');
   pdf.disabled = !state.browser || !state.node;
@@ -112,6 +113,7 @@ function renderLogin() {
 }
 
 const STATES = { queued: "排队中", running: "进行中", done: "完成", failed: "失败", cancelled: "已取消" };
+const KINDS = { export: "导出：", reread: "重新识别：", relayout: "重排 PDF：" };
 
 function renderTasks() {
   const list = $("#tasks");
@@ -121,7 +123,7 @@ function renderTasks() {
     const live = task.state === "queued" || task.state === "running";
     return h("li", { class: "task" },
       h("div", { class: "row space" },
-        h("strong", {}, (task.kind === "export" ? "导出：" : "") + task.label),
+        h("strong", {}, (KINDS[task.kind] || "") + task.label),
         live ? h("button", { class: "small", onclick: () => guarded(async () => { await api(`tasks/${task.id}/cancel`, { json: {} }); refreshState(); }) }, "取消") : null),
       live ? h("div", { class: "progress" }, h("div", { style: `width:${Math.round(task.progress * 100)}%` })) : null,
       h("div", { class: "small muted" }, task.state === "running" ? `${task.stage}（${Math.round(task.progress * 100)}%）` : STATES[task.state]),
@@ -131,11 +133,33 @@ function renderTasks() {
 
 // ---------------------------------------------------------------- 我的谱
 
+let allJobs = [];
+
 async function refreshJobs() {
   const jobs = await guarded(() => api("jobs"));
   if (!jobs) return;
-  $("#jobs-empty").hidden = jobs.length > 0;
-  $("#jobs").replaceChildren(...jobs.map(renderJob));
+  allJobs = jobs;
+  renderJobs();
+}
+
+function renderJobs() {
+  // 谱少时不显示搜索、筛选（也不按它们过滤）。
+  const many = allJobs.length >= 6;
+  $("#job-filter").hidden = !many;
+  const words = many ? $("#job-search").value.trim().toLowerCase() : "";
+  const pending = many && $("#job-pending").checked;
+  const shown = allJobs.filter((job) => (!pending || job.issues > 0)
+    && (!words || [job.title, job.artist, job.credit].join(" ").toLowerCase().includes(words)));
+  $("#jobs-empty").hidden = shown.length > 0;
+  $("#jobs-empty").textContent = allJobs.length ? "没有对得上的谱。" : "还没有转过谱。";
+  $("#jobs").replaceChildren(...shown.map(renderJob));
+  const cache = allJobs.reduce((sum, job) => sum + (job.cache || 0), 0);
+  $("#clear-cache").hidden = cache === 0;
+  $("#clear-cache").textContent = `清理视频缓存（${Math.max(1, Math.round(cache / 1048576))} MB）`;
+}
+
+function checkedExports() {
+  return [...document.querySelectorAll('input[name="export"]:checked')].map((box) => box.value);
 }
 
 function renderJob(job) {
@@ -162,6 +186,12 @@ function renderJob(job) {
         class: "small",
         onclick: () => guarded(async () => { await api(`jobs/${job.id}/export`, { json: { exports: [exportSelect.value] } }); toast("已加入队列"); refreshState(); }),
       }, "补导出")] : null,
+      job.reread === null ? h("button", { class: "small", onclick: () => reread(job) }, "重新识别") : null,
+      job.can_retry ? h("button", {
+        class: "small",
+        title: "按原来的链接或视频文件重新转，导出格式按上面勾的",
+        onclick: () => guarded(async () => { await api(`jobs/${job.id}/retry`, { json: { exports: checkedExports() } }); toast("已重新开始，进度在上面"); refreshState(); }),
+      }, "重试") : null,
       h("button", { class: "small", onclick: () => guarded(() => api(`jobs/${job.id}/open`, { json: {} })) }, "打开文件夹"),
       h("button", {
         class: "small danger",
@@ -172,6 +202,20 @@ function renderJob(job) {
           refreshJobs();
         }),
       }, "删除")));
+}
+
+async function reread(job) {
+  if (!confirm(`用存下的小节图重新识别"${job.title}"？MusicXML 会重写，已有的导出跟着重导（旧的 Guitar Pro 文件改名留着）。`)) return;
+  await guarded(async () => { await api(`jobs/${job.id}/reread`, { json: {} }); toast("已加入队列"); refreshState(); });
+}
+
+async function clearCache() {
+  if (!confirm("把转完的谱里下载的视频移到回收站？谱和小节图都不受影响，重新识别也用不着视频。清空回收站后才真正腾出空间。")) return;
+  const data = await guarded(() => api("cache/clear", { json: {} }));
+  if (data) {
+    toast(`已把 ${(data.moved / 1048576).toFixed(1)} MB 视频移到回收站`);
+    refreshJobs();
+  }
 }
 
 async function emptyTrash() {
@@ -185,16 +229,35 @@ async function openDetail(id) {
   if (!job) return;
   $("#detail-title").textContent = job.title;
   const body = $("#detail-body");
+  const titleInput = h("input", { type: "text", value: job.title, maxlength: 200 });
+  const artistInput = h("input", { type: "text", value: job.artist || "", maxlength: 200 });
+  const done = job.status === "captured" || job.status === "omr_done";
   body.replaceChildren(h("div", {},
     h("p", { class: "muted small" }, [job.artist, job.created, job.status_text].filter(Boolean).join(" · ")),
     job.link ? h("p", { class: "small" }, "出处：", h("a", { href: job.link, target: "_blank", rel: "noreferrer" }, job.credit || job.link)) : null,
     job.error ? h("p", { class: "error" }, job.error) : null,
+    job.info.length ? h("dl", { class: "info" }, job.info.map(([name, value]) => [h("dt", {}, name), h("dd", {}, value)])) : null,
+    h("div", { class: "rename" },
+      h("label", {}, "曲名", titleInput),
+      h("label", {}, "原唱", artistInput),
+      h("button", { class: "small", onclick: () => rename(job, titleInput.value, artistInput.value) }, "保存")),
+    done && job.reread ? h("p", { class: "muted small" }, "不能重新识别：" + job.reread) : null,
     h("h2", {}, job.issue_list.length ? `要核对的地方（${job.issue_list.length}）` : "没有要核对的地方"),
     ...job.issue_list.map((item) => h("div", { class: "issue" },
       h("strong", {}, item.number ? `第 ${item.number} 小节` : "全曲"),
       h("ul", {}, item.issues.map((text) => h("li", {}, text))),
       item.image ? h("img", { src: fileUrl(job.id, item.image), alt: `第 ${item.number} 小节` }) : null))));
   $("#detail").showModal();
+}
+
+async function rename(job, title, artist) {
+  const data = await guarded(() => api(`jobs/${job.id}/rename`, { json: { title, artist } }));
+  if (!data) return;
+  $("#detail-title").textContent = data.title;
+  const gp = job.files.some((file) => file.key.startsWith("gp"));
+  toast("已保存" + (gp ? "。Guitar Pro 文件要换成新名字，请再点一次补导出" : ""));
+  refreshJobs();
+  refreshState();
 }
 
 // ---------------------------------------------------------------- 新建转谱
@@ -232,7 +295,7 @@ function upload(file) {
 
 async function startConvert(event) {
   event.preventDefault();
-  const exports = [...document.querySelectorAll('input[name="export"]:checked')].map((box) => box.value);
+  const exports = checkedExports();
   const button = $("#start");
   button.disabled = true;
   try {
@@ -295,14 +358,20 @@ async function pollLogin() {
   if (data.status === "expired") clearInterval(loginTimer);
 }
 
-let updating = false;
 async function installUpdate() {
   if (!confirm(`下载 v${state.update.version} 并重启视频转谱？转出的谱和登录信息都会保留。`)) return;
   await guarded(async () => {
     await api("update", { json: {} });
-    updating = true;
     refreshState();
   });
+}
+
+async function checkUpdate() {
+  const data = await guarded(() => api("update/check", { json: {} }));
+  if (!data) return;
+  state.update = data.update;
+  renderNotices();
+  toast(data.update ? `有新版本 v${data.update.version}，见页面上方` : `已经是最新版本 v${state.version}`);
 }
 
 async function quit() {
@@ -333,6 +402,10 @@ function init() {
   window.addEventListener("drop", (event) => event.preventDefault());
   $("#login-button").addEventListener("click", openLogin);
   $("#empty-trash").addEventListener("click", emptyTrash);
+  $("#clear-cache").addEventListener("click", clearCache);
+  $("#check-update").addEventListener("click", checkUpdate);
+  $("#job-search").addEventListener("input", renderJobs);
+  $("#job-pending").addEventListener("change", renderJobs);
   $("#quit-button").addEventListener("click", quit);
   for (const button of document.querySelectorAll("[data-close]")) button.addEventListener("click", () => button.closest("dialog").close());
   refreshState();
