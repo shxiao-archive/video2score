@@ -120,6 +120,30 @@ def _rescan_tail(tracker: Tracker, found: Iterable[FrameMeasures]) -> list[Slot]
     return [slot for slot in ordered_slots(trial) if slot.id in following and slot.id not in known]
 
 
+def _open_tail(video: Path, finder: MeasureFinder, last: Slot) -> list[Slot]:
+    """视频在最后一小节露全之前就切走：最后一格右边谱线一直延到画面边上，收尾线始终没进画面。
+    这时把最后一格右边到画面边上这一段收作截断的最后一格（只露出一小截的不收）。"""
+    seen = last.latest
+    with contextlib.closing(frames_between(video, seen.frame, seen.frame + 1)) as frames:
+        found = next((finder(frame, open_end=True) for frame in frames), None)
+    # 只看最后一行：上面几行右边延到边上的谱线在下一行接着。
+    if found is None or any(measure.row > seen.row for measure in found.measures):
+        return []
+    row = [measure for measure in found.measures if measure.row == seen.row]
+    tolerance = max(3.0, 0.3 * seen.spacing)
+    whole = [measure.right - measure.left for measure in row if not measure.cut]
+    for measure in row:
+        if (
+            measure.cut
+            and abs(measure.left - seen.right) <= tolerance
+            and whole
+            and measure.right - measure.left >= 0.6 * float(np.median(whole))
+            and all(other.right <= seen.right + tolerance for other in row if other is not measure)
+        ):
+            return [Slot(-10_000, [measure], seen=1, first_seconds=measure.seconds)]
+    return []
+
+
 def page_turned(before: FrameMeasures, after: FrameMeasures) -> bool:
     """两帧的小节大半对不上：画面挪过了（翻页、滚动）。光标挡住一道小节线不算。
 
@@ -163,7 +187,7 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
     gone: int | None = None
     say("逐帧找小节……")
     # closing：半路取消时马上关掉视频文件，不然 Windows 上删不掉作业目录。
-    with contextlib.closing(iter_frames(video, sample_every=options.sample_every, start_sec=options.start_sec, end_sec=options.end_sec)) as frames:
+    with contextlib.closing(iter_frames(video, sample_every=options.sample_every, start_sec=options.start_sec, end_sec=options.end_sec)) as frames, contextlib.closing(finder.scan(frames)) as scanned:
         previous: FrameMeasures | None = None
         still = False  # 上两次采样之间画面没动
         turning = False  # 正在逐帧补看一次翻页（翻页滚动可能跨好几个采样间隔，一直补看到画面停下）
@@ -175,9 +199,8 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
         # 这一页停稳的帧里小节线收到最右边的那帧：光标正压在小节线上的那帧，那条线会被当成光标去掉。
         steady: FrameMeasures | None = None
         joined: list[Slot] = []
-        for frame in frames:
+        for frame, found in scanned:
             sampled += 1
-            found = finder(frame)
             settled = found is not None
             if found is not None and previous is not None:
                 jumped = page_turned(previous, found)
@@ -187,7 +210,7 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
                 if turning:
                     # 整屏翻页时翻页前最右边那一小节只露半截，翻页后又出了画面，只有滚动中途的几帧整格露出来：逐帧补看。
                     with contextlib.closing(frames_between(video, previous.frame.index + 1, frame.index)) as between:
-                        middles = [seen for middle in between if (seen := finder(middle)) is not None]
+                        middles = [seen for _, seen in finder.scan(between) if seen is not None]
                     # 只有补看的帧里谱面确实在挪才算翻页滚动：谱带淡出时小节线一条条消失，也会大半对不上，
                     # 那时逐帧补看只会把残影攒成小节（拆开结尾的合并休止）。
                     chain = [previous, *middles, found]
@@ -230,7 +253,7 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
     if last_seen is not None and gone is not None:
         # 视频常在最后一小节刚整格露出来时就切走，两个采样帧之间那几帧才看得到它：这一段逐帧补看。
         with contextlib.closing(frames_between(video, last_seen + 1, gone)) as frames:
-            late = _rescan_tail(tracker, (found for frame in frames if (found := finder(frame)) is not None))
+            late = _rescan_tail(tracker, (found for _, found in finder.scan(frames) if found is not None))
     manifest["sampling"] = {
         "every": options.sample_every,
         "frames": sampled,
@@ -240,6 +263,8 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
         "transitions": summary(tracker),
     }
     slots = ordered_slots(tracker) + late
+    if slots:
+        slots += _open_tail(video, finder, slots[-1])
     if not slots:
         raise RuntimeError("没有找到完整的小节。请确认画面里有谱线和小节线，或用 --crop-* 指定谱面区域。")
     say("读小节号……")

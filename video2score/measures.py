@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections import deque
+from collections.abc import Iterable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import cv2
@@ -104,9 +107,10 @@ def frame_measures(
     ratios: tuple[float | None, float | None, float | None, float | None] = (None, None, None, None),
     scale: float = 1.0,
     page: bool = False,
+    open_end: bool = False,
 ) -> FrameMeasures | None:
     """scale > 1：谱面太小，找到谱面框以后把框里放大这么多倍再找（见 survey）。之后的坐标都是放大后的整帧坐标。
-    page：整页视图，谱面框框整张白纸。"""
+    page：整页视图，谱面框框整张白纸。open_end 见 staff.find_systems。"""
     box = score_box(frame.rgb, ratios, page)
     if box is None:
         return None
@@ -121,7 +125,7 @@ def frame_measures(
     # 灰度、色差下面找谱行、算深浅、找谱带边都要用，这块裁图只算一次。
     gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
     color = chroma(crop)
-    systems = find_systems(crop, _PAGE_COVER if page else 0.40, gray, color)
+    systems = find_systems(crop, _PAGE_COVER if page else 0.40, gray, color, open_end)
     if page and len(systems) > 1:
         # 整页视图每一行谱的结构都一样（比如五线谱 + TAB）。最上、最下那行线数比别的行少，是被画面边沿切掉了一截
         # （只露出五线谱或只露出 TAB，符干还会被当成小节线），这一帧不收，等它整行出现。
@@ -167,15 +171,39 @@ class MeasureFinder:
         self._order = [False, True]
         self.found = {False: 0, True: 0}
 
-    def __call__(self, frame: Frame) -> FrameMeasures | None:
+    def __call__(self, frame: Frame, open_end: bool = False, first: tuple[bool, FrameMeasures | None] | None = None) -> FrameMeasures | None:
+        """first：(方向, 结果)，这一帧已按某个方向算好的（scan 在线程里先算的）；方向和这次先试的一样就不再算。"""
         for invert in self._order:
-            found = frame_measures(inverted(frame) if invert else frame, self.ratios, self.scale, self.page)
+            if first is not None and first[0] == invert:
+                found = first[1]
+            else:
+                found = frame_measures(inverted(frame) if invert else frame, self.ratios, self.scale, self.page, open_end)
             if found is not None and found.measures:
                 if invert != self._order[0]:
                     self._order.reverse()
                 self.found[invert] += 1
                 return found
         return None
+
+    def scan(self, frames: Iterable[Frame], ahead: int = 4, workers: int = 2) -> Iterator[tuple[Frame, FrameMeasures | None]]:
+        """逐帧 (帧, self(帧))，但后面几帧先在线程里按现在先试的方向算好（cv2、numpy 多半放开 GIL，两个线程约快一半）。
+        取用时再走 __call__：先试的方向变了或没找到，照旧当场再算，所以结果和逐帧调用一样。"""
+        with ThreadPoolExecutor(workers) as pool:
+            queue: deque[tuple[Frame, bool, Future]] = deque()
+            source = iter(frames)
+            try:
+                while True:
+                    while len(queue) < ahead and (frame := next(source, None)) is not None:
+                        invert = self._order[0]
+                        image = inverted(frame) if invert else frame
+                        queue.append((frame, invert, pool.submit(frame_measures, image, self.ratios, self.scale, self.page)))
+                    if not queue:
+                        return
+                    frame, invert, future = queue.popleft()
+                    yield frame, self(frame, first=(invert, future.result()))
+            finally:
+                for _, _, future in queue:
+                    future.cancel()
 
     @property
     def polarity(self) -> str:
@@ -323,7 +351,9 @@ def _system_measures(
         hi = min(oy + height, int(np.floor(lower)), box_bottom)
         cx0 = max(ox, dx)
         cx1 = min(ox + width, box_right)
-        if hi - lo < spacing * 3 or cx1 - cx0 < width - 2:
+        # 贴着画面右边截断的一格（staff.find_systems 的 open_end）右边留不出边距，照收。
+        at_edge = right == system.edge and right + 4 >= box_right - dx
+        if hi - lo < spacing * 3 or (cx1 - cx0 < width - 2 and not at_edge):
             continue
         patch[lo - oy : hi - oy, cx0 - ox : cx1 - ox] = darkness[lo - dy : hi - dy, cx0 - dx : cx1 - dx]
         measure.darkness = patch

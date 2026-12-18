@@ -39,6 +39,7 @@ BROWSER_SHA256 = {
     "mac-arm64": "b3e093c06001c41e68decbc8dd4a62f9efe4bf4e4dd247a686ea531863448d75",
     "mac-x64": "6338a784c691f42dd1ed6aeeef650171c7d72cf74bdb8450d0079864e72a8074",
 }
+BROWSER_LOCALES = {"en-US.pak", "zh-CN.pak", "zh-TW.pak", "ja.pak"}
 BUILD = ROOT / "build"
 DIST = ROOT / "dist"
 APP = "video2score"
@@ -114,7 +115,9 @@ def _browser(system: str, arch: str, folder: Path) -> Path:
     platform_name = "win64" if system == "windows" else f"mac-{arch}"
     executable = folder / ("chrome-headless-shell.exe" if system == "windows" else "chrome-headless-shell")
     stamp = folder / "VERSION.txt"
-    if executable.is_file() and stamp.is_file() and stamp.read_text().strip() == f"{BROWSER_VERSION}-{platform_name}":
+    # 带上留下的语言包：以前解压的（语言包全留着）对不上，重新解压。
+    version = f"{BROWSER_VERSION}-{platform_name}-" + ",".join(sorted(BROWSER_LOCALES))
+    if executable.is_file() and stamp.is_file() and stamp.read_text().strip() == version:
         return executable
     name = f"chrome-headless-shell-{platform_name}"
     url = f"https://storage.googleapis.com/chrome-for-testing-public/{BROWSER_VERSION}/{platform_name}/{name}.zip"
@@ -130,6 +133,9 @@ def _browser(system: str, arch: str, folder: Path) -> Path:
             relative = member.filename.split("/", 1)[1] if "/" in member.filename else ""
             if not relative or member.is_dir():
                 continue
+            # 界面语言包只留这几个：打印 PDF 不用界面，但中日文标题按系统语言挑回退字体，少了 zh/ja 字形会变。
+            if relative.startswith("locales/") and Path(relative).name not in BROWSER_LOCALES:
+                continue
             path = folder / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(archive.read(member))
@@ -137,7 +143,7 @@ def _browser(system: str, arch: str, folder: Path) -> Path:
             mode = member.external_attr >> 16
             if mode & 0o777:
                 path.chmod(mode & 0o777)
-    stamp.write_text(f"{BROWSER_VERSION}-{platform_name}\n")
+    stamp.write_text(version + "\n")
     return executable
 
 

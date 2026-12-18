@@ -20,7 +20,7 @@ import numpy as np
 from video2score.images import read_gray
 from video2score.header import key_signature
 from video2score.measures import ABOVE_EXTRA
-from video2score.rhythm import BASE, Event, fermatas, read_staff_rhythm, staff5, stem_event, whole_event
+from video2score.rhythm import BASE, Event, dashed_stem_event, fermatas, read_staff_rhythm, staff5, stem_event, whole_event
 from video2score.tab import (
     Bank,
     FretNote,
@@ -451,7 +451,7 @@ def _read_measure(
             if bent is not None:
                 events = [event for event in events if not (event.rest and bent < event.x <= tip + 0.5 * staff.spacing)]
         notes, issues = _pair(
-            events, groups, tab.spacing, staff, lambda x: stem_event(image, staff, bars, x, limit) or whole_event(image, staff, x, limit), reserve
+            events, groups, tab.spacing, staff, lambda x: stem_event(image, staff, bars, x, limit) or whole_event(image, staff, x, limit) or dashed_stem_event(image, staff, bars, x, limit), reserve
         )
         _slide_owners(image, staff, notes)
         _tie_arcs(frames, staff, notes)

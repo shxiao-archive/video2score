@@ -943,6 +943,32 @@ def whole_event(
     return Event(x=float(head_x), duration=duration, dots=dots, head_y=float(head_y + top), hollow=True)
 
 
+
+def dashed_stem_event(
+    image: np.ndarray,
+    staff: Staff5,
+    bars: tuple[int, int],
+    x: float,
+    limit: tuple[float, float] | None = None,
+) -> Event | None:
+    """符干、全音符都没找到时，看是不是虚线符干（覆盖层里另一声部的音常这样画）。
+
+    只把 x 左右 1.2 个线距内的列、去掉谱线后竖着闭合（补上不到 0.8 个线距的缺口；带着谱线闭合会把线和旁边的墨连成一片），
+    补出来的墨加回原图，再按 stem_event 找一次。
+    """
+    spacing = staff.spacing
+    pad = int(round(1.2 * spacing))
+    x0, x1 = max(0, int(x) - pad), min(image.shape[1], int(x) + pad + 1)
+    if x1 <= x0:
+        return None
+    ink = (255 - image[:, x0:x1]) >= 110
+    no_lines = _without_staff_lines(ink, list(staff.lines), spacing).astype(np.uint8)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(3, int(round(0.8 * spacing)))))
+    bridged = cv2.morphologyEx(no_lines, cv2.MORPH_CLOSE, kernel) > 0
+    closed = image.copy()
+    closed[:, x0:x1][bridged & ~ink] = 0
+    return stem_event(closed, staff, bars, x, limit)
+
 def fermatas(image: np.ndarray, staff: Staff5, bars: tuple[int, int]) -> list[float]:
     """五线谱上方的延长记号：一道拱形（宽 1.5~2.8、高 0.8~1.6 个线距、里面是空的）底下正中一个小圆点。返回横坐标。"""
     spacing = staff.spacing

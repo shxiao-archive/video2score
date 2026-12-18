@@ -27,6 +27,8 @@ layout / header            --> 统一线距、拉齐行宽，输出 score.pdf
 gpfile / engrave           --> 导出 .gp / .gpx / .gp5，经 alphaTab 导出排版 PDF
 ```
 
+找小节（`MeasureFinder.scan`）用 2 个线程先算后面几帧，按原顺序收：黑底白字的方向猜错了就当场重算，结果和逐帧算的逐字节一样。cv2、numpy 多半放开 GIL，再多线程也快不了。清洗没并行：`clean` 用 `warnings.catch_warnings` 压 NaN 警告，它不是线程安全的。
+
 `tab`、`rhythm`、`tabscore` 三个模块按职责分到子模块（见 SPECIFICATION 2.2），原模块照旧导出全部名字，`from video2score.tab import ...` 等写法不用改。
 
 PDF 输入（见 SPECIFICATION 2.4）：

@@ -189,9 +189,11 @@ def find_systems(
     cover: float = 0.40,
     gray: np.ndarray | None = None,
     color: np.ndarray | None = None,
+    open_end: bool = False,
 ) -> list[System]:
     """把谱线组配成谱行，并找每行的小节线。cover 见 line_centers。
-    gray、color：调用方已经算好的这张图的灰度和 chroma（不给就自己算）。"""
+    gray、color：调用方已经算好的这张图的灰度和 chroma（不给就自己算）。
+    open_end：谱线一直延到图的右边时，右沿也当边界（截断的一格），见 _with_line_ends。"""
     if gray is None:
         gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     staves = _mark_five_string_tab(find_staves(gray, cover))
@@ -258,7 +260,7 @@ def find_systems(
             # 播放光标从上到下贯穿整条谱带，小节线只画在谱线之间：最上面一条线往上、最下面一条线往下都还连着的是光标。
             found = [x for x in found if not _through_band(columns3, chosen, x)]
         system = System(staves=tuple(chosen), bars=tuple(found))
-        systems.append(_with_line_ends(system, gray))
+        systems.append(_with_line_ends(system, gray, open_end))
     return systems
 
 
@@ -415,10 +417,11 @@ def _line_colour(colour: np.ndarray, gray: np.ndarray, line_rows: list[int], col
     return np.median(np.concatenate(samples).astype(np.float32), axis=0)
 
 
-def _with_line_ends(system: System, gray: np.ndarray) -> System:
+def _with_line_ends(system: System, gray: np.ndarray, open_end: bool = False) -> System:
     """谱线在画面里就结束时，两端就是这一行的边界，和小节线一样用。
     右端外面的底色和谱面不一样时，那是谱面框的右沿，谱行在框外接着：照样当边界（截出的那一格给追踪当参照），
-    但记在 edge 里，合成小节图时有完整的观测就不用它。"""
+    但记在 edge 里，合成小节图时有完整的观测就不用它。
+    open_end：谱线一直延到图的右边（视频结尾，收尾线还在画面外）时，右沿同样当截断的边界。"""
     bars = list(system.bars)
     reach = max(6.0, system.spacing)
     ends = []
@@ -429,6 +432,9 @@ def _with_line_ends(system: System, gray: np.ndarray) -> System:
         ends.append(system.right - 1)
         if _frame_edge(gray, system, system.right - 1):
             edge = system.right - 1
+    elif open_end:
+        ends.append(system.right - 1)
+        edge = system.right - 1
     for x in ends:
         if all(abs(x - bar) > reach for bar in bars):
             bars.append(x)

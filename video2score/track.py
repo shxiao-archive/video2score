@@ -117,8 +117,8 @@ class Tracker:
     def __init__(self) -> None:
         self.slots: list[Slot] = []
         self.transitions: list[Transition] = []
-        # 最近几帧。和上一帧对不上时（转场、闪过一帧放大画面），再往前找。
-        self._history: list[tuple[FrameMeasures, list[Slot]]] = []
+        # 最近几帧，带着它比前一帧挪了多少（只记翻页途中补看的帧，别的记 None）。和上一帧对不上时（转场、闪过一帧放大画面），再往前找。
+        self._history: list[tuple[FrameMeasures, list[Slot], tuple[float, float] | None]] = []
         self._spacings: list[float] = []
         self._next_id = 0
 
@@ -140,12 +140,16 @@ class Tracker:
         assigned: list[Slot | None] = [None] * len(measures)
         kind = "new"
         offset = (0.0, 0.0)
-        for previous, previous_slots in reversed(self._history):
-            motion = _match_motion(previous, previous_slots, current)
+        # 往前找时，跳过的那几帧已经挪了多少。只算翻页途中补看的帧：连续滚动的视频在普通帧之间也会往回跳（反复）。
+        travelled: tuple[float, float] | None = (0.0, 0.0)
+        for previous, previous_slots, step in reversed(self._history):
+            motion = _match_motion(previous, previous_slots, current, travelled, glimpse)
             if motion is not None:
                 offset, assigned = motion
                 kind = "motion"
                 break
+            if travelled is not None:
+                travelled = None if step is None else (travelled[0] + step[0], travelled[1] + step[1])
         if kind == "new" and self.slots:
             tail = self._match_tail(measures)
             if tail is not None:
@@ -167,7 +171,7 @@ class Tracker:
                 slot.observations.clear()
             slot.glimpsed = glimpse
             slot.observe(measure)
-        self._history.append((current, final))
+        self._history.append((current, final, offset if kind == "motion" and glimpse else None))
         del self._history[:-_HISTORY]
         return final
 
@@ -223,7 +227,7 @@ class Tracker:
             if assigned[index] is not None:
                 continue
             tol = max(6.0, 0.4 * measure.spacing)
-            for previous, previous_slots in reversed(self._history):
+            for previous, previous_slots, _step in reversed(self._history):
                 found = next(
                     (
                         slot
@@ -298,8 +302,13 @@ def _match_motion(
     previous: FrameMeasures,
     previous_slots: list[Slot],
     current: FrameMeasures,
+    travelled: tuple[float, float] | None = (0.0, 0.0),
+    glimpse: bool = False,
 ) -> tuple[tuple[float, float], list[Slot | None]] | None:
-    """求两帧之间的整体位移，按位移把本帧小节对到上一帧的槽位。对不上返回 None。"""
+    """求两帧之间的整体位移，按位移把本帧小节对到上一帧的槽位。对不上返回 None。
+
+    travelled：previous 之后、本帧之前跳过的那几帧已经挪了多少（None 是不知道）。
+    glimpse：本帧是滚动中途补看的，有拖影。"""
     old = previous.measures
     new = current.measures
     spacing = current.spacing
@@ -319,8 +328,15 @@ def _match_motion(
     for candidate in sorted(candidates, key=lambda item: abs(item[0]) + abs(item[1])):
         if all(abs(candidate[0] - o[0]) > tol_x or abs(candidate[1] - o[1]) > tol_y for o in offsets):
             offsets.append(candidate)
+    # 翻页滚动是单向的：回头拿更早的一帧比时，跳过的那几帧已经挪远了，总位移在这个方向上至少要走到一半。
+    # 不然拍弦这类一连几小节长得一样的谱，翻页时会只挪一点点就和翻页前的几格对上，新的几小节被并掉。
+    # 滚动中途有拖影，号常读错（125 读成 121、把握 0.64）：拿号去否位移时只认读得很准的。
+    read = _SURE if glimpse else _READ
+    ahead = travelled if travelled is not None and abs(travelled[0]) + abs(travelled[1]) > tol_x + tol_y else None
     best: tuple[tuple[bool, int, int, float], tuple[float, float]] | None = None
     for dx, dy in offsets:
+        if ahead is not None and dx * ahead[0] + dy * ahead[1] < 0.5 * (ahead[0] ** 2 + ahead[1] ** 2):
+            continue
         still = abs(dx) <= tol_x and abs(dy) <= tol_y
         support = 0
         conflicts = 0
@@ -353,7 +369,7 @@ def _match_motion(
                     support += 1
                     if _numbers_differ(a, b) or (not labels_agree(a, b) and not _numbers_same(a, b)):
                         conflicts += 1
-                    if a.number is not None and b.number is not None and min(a.number_score, b.number_score) >= _READ:
+                    if a.number is not None and b.number is not None and min(a.number_score, b.number_score) >= read:
                         same = _same_number(a.number, b.number)
                         agree += same
                         disagree += not same

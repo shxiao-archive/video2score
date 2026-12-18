@@ -305,10 +305,15 @@ def _split(slots: list[Slot], readings: dict[int, list[Reading | None]]) -> tupl
     for here, slot in enumerate(slots):
         found = readings[id(slot)]
         counts = Counter(item.number for item in found if item is not None)
+        best: dict[int, float] = {}
+        for item in found:
+            if item is not None:
+                best[item.number] = max(best.get(item.number, 0.0), item.score)
         strong = [number for number, votes in counts.most_common() if votes >= 2]
         nearby = {other.number for other in slots[max(0, here - _MERGE_REACH) : here + _MERGE_REACH + 1]}
         far = {number for number in strong if number in numbered and number not in nearby}
-        if len(strong) < 2:
+        # 要拆出去的号一回都没读准（翻页拖影里 51 读成 52，把握 0.6 上下）：说明不了观测混在了一起。
+        if len(strong) < 2 or all(best[number] < CONFIDENT for number in strong if number != slot.number):
             result.append(slot)
             continue
         split += 1
