@@ -40,6 +40,20 @@ def main(argv: list[str] | None = None) -> int:
             print(str(exc), file=sys.stderr)
             return 1
         return 0
+    if args.command == "review":
+        from pathlib import Path
+
+        from video2score.jobs import resolve_job_dir
+        from video2score.review import write_review
+
+        try:
+            written = write_review(resolve_job_dir(args.job), Path(args.out) if args.out else None)
+        except Exception as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        for path in written:
+            print(path)
+        return 0
     if args.command == "bench-pdf":
         from video2score.benchpdf import main as bench_pdf
 
@@ -113,12 +127,15 @@ def _parser() -> argparse.ArgumentParser:
     export_from.add_argument("--musicxml", help="任意一份带 TAB 行的 MusicXML（比如 GP 导出的）")
     export_parser.add_argument("--to", required=True, help="逗号分开：gp（GP7/8）、gpx（GP6）、gp5（GP5）、pdf")
     export_parser.add_argument("--out", default=None, help="输出目录（--musicxml 时默认和它放在一起）")
-    compare_parser = commands.add_parser("compare", help="和 Guitar Pro 导出的 PDF 原谱逐小节比对，写 compare.txt")
+    compare_parser = commands.add_parser("compare", help="和打谱软件导出的 PDF 原谱（或 MusicXML）逐小节比对，写 compare.txt")
     compare_parser.add_argument("--job", required=True, help="作业 id 或作业目录")
-    compare_parser.add_argument("--reference", required=True, help="原谱 PDF（Guitar Pro 导出）")
+    compare_parser.add_argument("--reference", required=True, help="原谱 PDF（打谱软件导出）或 MusicXML")
     pdf_parser = commands.add_parser("pdf", help="用已有作业的小节库重新排版 score.pdf（不重跑视频）")
     pdf_parser.add_argument("--job", required=True, help="作业 id 或作业目录")
     pdf_parser.add_argument("--link", default=None, help=_LINK_HELP)
+    review_parser = commands.add_parser("review", help="给 tab_issues 里要核对的小节拼核对图（原图、干净图、识别出的音），写到作业的 review/")
+    review_parser.add_argument("--job", required=True, help="作业 id 或作业目录")
+    review_parser.add_argument("--out", default=None, help="输出目录（默认作业目录下的 review/）")
     commands.add_parser("app", help="打开本机网页界面（--port、--no-browser、--selftest）")
     commands.add_parser("glyphs", help="用本机字体重新生成冻结的字形模板和字宽（resources/glyphs.npz、font_widths.json）")
     bench_parser = commands.add_parser("bench-pdf", help="在 jobs/_user_test 里的视频 + 原谱 PDF 配对上跑基准")

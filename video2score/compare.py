@@ -1,4 +1,4 @@
-"""把识别结果和标准答案（Guitar Pro 导出的 PDF）按小节号逐小节比对。
+"""把识别结果和标准答案（打谱软件导出的 PDF，或 MusicXML）按小节号逐小节比对。
 
 python -m video2score compare --job <id> --reference <pdf>，结果写到作业目录的 compare.txt。
 

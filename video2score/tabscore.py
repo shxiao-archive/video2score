@@ -19,6 +19,7 @@ import numpy as np
 
 from video2score.images import read_gray
 from video2score.header import key_signature
+from video2score.inkcheck import tab_digit_ink
 from video2score.measures import ABOVE_EXTRA
 from video2score.rhythm import BASE, Event, dashed_stem_event, fermatas, read_staff_rhythm, staff5, stem_event, whole_event
 from video2score.tab import (
@@ -48,7 +49,7 @@ from video2score.tabscore_model import (  # noqa: F401
 )
 from video2score.tabscore_tuning import (  # noqa: F401
     _KEY_REFERENCE, _LETTERS, _SHARP_ORDER, _TUNE_SAMPLES, _check_key_changes, _fret_from_head,
-    _settle_dead_frets, _written_from_head, tuning_from_heads,
+    _HEAD_GAP, _check_heads, _settle_dead_frets, _written_from_head, tuning_from_heads,
 )
 from video2score.tabscore_meter import (  # noqa: F401
     _METERS, _base, _choose, _copy_similes, _drop_held_tail, _expand_multirests, _fit_meter,
@@ -57,7 +58,7 @@ from video2score.tabscore_meter import (  # noqa: F401
 )
 from video2score.tabscore_link import (  # noqa: F401
     _from_reserve, _link_arcs, _link_bends, _link_slides, _link_ties, _link_vibrato, _merge_slurs,
-    _pair, _score_note, _slide_owners, _tie_arcs,
+    _PAIRS, _pair, _repair_pairs, _score_note, _slide_owners, _tie_arcs,
 )
 from video2score.tabscore_xml import (  # noqa: F401
     _LEVELS, _articulations_xml, _attributes, _beams, _mark_xml, _note_xml, _ornaments_xml, _spell,
@@ -183,6 +184,7 @@ def read_job(job_dir: Path, progress: Callable[[str], None] | None = None, marks
     for index, (measure, (record, images, tab, staff, clean)) in enumerate(zip(measures, loaded)):
         measure.seconds, measure.seen = record.get("first_seconds"), int(record.get("seen") or 0)
         measure.image = record.get("image")
+        measure.raw = record.get("raw")
         staves = [(item.lines, item.spacing) for item in (staff, tab) if item is not None]
         image = clean if clean is not None else (images[0] if images else None)
         measure.repeat_start, end = repeat_signs(image, staves, tuple(record["bars"])) if image is not None else (False, False)
@@ -195,7 +197,6 @@ def read_job(job_dir: Path, progress: Callable[[str], None] | None = None, marks
             times = read_repeat_times(images[0], later[1][0], (float(record["staff_top"]), float(later[0]["staff_top"])), float(record["spacing"]), (int(record["bars"][1]), int(later[0]["bars"][0])))
             measure.repeat_times = times or 2
     _link_ties(measures)
-    _link_vibrato(measures)
     _link_slides(measures)
     _link_arcs(measures)
     _merge_slurs(measures)
@@ -212,7 +213,7 @@ def read_job(job_dir: Path, progress: Callable[[str], None] | None = None, marks
     digits: list[list[np.ndarray]] = []
     rests: list[bool] = []
     similes: list[int] = []
-    for record in library:
+    for measure, record, start in zip(measures, library, starts):
         clean = read_gray(job_dir / record["image"])
         spacing = float(record["spacing"])
         top = float(record["staff_top"]) + float(record["lines"][0])
@@ -227,9 +228,16 @@ def read_job(job_dir: Path, progress: Callable[[str], None] | None = None, marks
         ink = (255.0 - clean.astype(np.float32)) / 255.0
         rests.append(has_multirest(ink, geo))
         similes.append(simile_mark(ink, geo))
+        if not rests[-1] and not similes[-1] and all(note.rest or not note.frets for note in measure.notes) and tab_digit_ink(clean, geo, start):
+            measure.issues.append("整小节写成休止，但 TAB 上有像数字的墨迹：可能漏了音，请核对")
     _copy_similes(measures, similes)
     _expand_multirests(measures, library, digits, rests)
-    return _drop_held_tail(measures)
+    measures = _drop_held_tail(measures)
+    # 揉弦配到下一个发声的音：放在抄单小节反复、按符头补音、去掉结尾延音小节之后，“下一个音”才是最后写出去的那个。
+    _link_vibrato(measures)
+    _repair_pairs(measures)
+    _check_heads(measures, marks)
+    return measures
 
 
 def estimate_tempo(measures: list[ScoreMeasure]) -> int | None:

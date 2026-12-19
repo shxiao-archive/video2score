@@ -288,19 +288,19 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
 
 
 def _run_pdf(job_dir: Path, manifest: dict[str, Any], pdf: Path, options: Options, say: Callable[[str], None]) -> None:
-    """PDF：只收 Guitar Pro 导出的矢量谱，直接读文字和线条。截图拼的、扫描的按图识别不如转视频，不做。"""
-    from video2score.vectorpdf import is_gp_vector
+    """PDF：只收打谱软件导出的矢量谱（有五线谱），直接读文字和线条。只有 TAB 的、截图拼的、扫描的按图识别不如转视频，不做。"""
+    from video2score.vectorpdf import is_vector_score
 
     if not pdf.is_file():
         raise FileNotFoundError(f"找不到 {pdf}")
-    if not is_gp_vector(pdf):
-        raise RuntimeError("只支持 Guitar Pro 导出的 PDF 谱。截图谱、扫描件请改用原视频转。")
+    if not is_vector_score(pdf):
+        raise RuntimeError("只支持打谱软件导出的矢量 PDF（Guitar Pro、MuseScore）。只有 TAB 的谱、截图谱、扫描件请改用原视频转。")
     video_of(manifest, options.link, say)
     _run_vector(job_dir, manifest, pdf, options, say)
 
 
 def _run_vector(job_dir: Path, manifest: dict[str, Any], pdf: Path, options: Options, say: Callable[[str], None]) -> None:
-    """GP 矢量谱：score.pdf 就是原 PDF；小节库只记每小节的号、页、方框（没有识别问题要配图，不裁小节图）。"""
+    """矢量谱：score.pdf 就是原 PDF；小节库只记每小节的号、页、方框（没有识别问题要配图，不裁小节图）。"""
     from video2score.reference import read_reference
 
     say("读矢量谱……")
@@ -402,7 +402,7 @@ def write_tab_score(job_dir: Path, manifest: dict[str, Any], title: str | None =
     path = job_dir / "score.musicxml"
     where = "PDF" if manifest.get("vector") else "视频"
     if manifest.get("vector"):
-        # GP 矢量谱：重新读一遍 score.pdf（就是原 PDF），速度、调弦、演奏法都从矢量里来。
+        # 矢量谱：重新读一遍 score.pdf（就是原 PDF），速度、调弦、演奏法都从矢量里来。
         from video2score.vectorpdf import write_score
 
         if progress:
@@ -418,6 +418,7 @@ def write_tab_score(job_dir: Path, manifest: dict[str, Any], title: str | None =
             marks.tempo_estimated = marks.tempo is not None
         write_musicxml(path, measures, title=title or found, marks=marks, artist=artist, rights=credit)
         tempo_text = [f"速度：画面里没印，按视频时间估成 {marks.tempo}"] if marks.tempo_estimated else []
+    tempo_text += self_check(path, measures)
     issues = [
         f"第 {measure.number if measure.number is not None else '?'} 小节：{issue}"
         for measure in measures
@@ -427,7 +428,11 @@ def write_tab_score(job_dir: Path, manifest: dict[str, Any], title: str | None =
     overall = tempo_text + [f"第 {first} 小节：{where}里没读到，谱里缺了这一小节，请对照{where}补上" if first == last else f"第 {first}~{last} 小节：{where}里没读到，谱里缺了这几小节，请对照{where}补上" for first, last in skipped_measures(measures)]
     (job_dir / "tab_issues.txt").write_text("\n".join(overall + issues) + "\n", encoding="utf-8")
     listed = [{"number": None, "image": None, "issues": [text]} for text in overall]
-    listed += [{"number": measure.number, "image": getattr(measure, "image", None), "issues": measure.issues} for measure in measures if measure.issues]
+    listed += [
+        {"number": measure.number, "image": measure.image, "raw": measure.raw, "seconds": measure.seconds, "issues": measure.issues}
+        for measure in measures
+        if measure.issues
+    ]
     (job_dir / "tab_issues.json").write_text(json.dumps(listed, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     manifest["tab"] = tab_summary(measures)
     manifest["artifacts"]["musicxml"] = relative_to_job(job_dir, path)
@@ -435,6 +440,34 @@ def write_tab_score(job_dir: Path, manifest: dict[str, Any], title: str | None =
     manifest["status"] = "omr_done"
     manifest.pop("error", None)
     return measures
+
+
+def self_check(path: Path, measures: list[ScoreMeasure]) -> list[str]:
+    """写好的 MusicXML 按不看答案的规则再查一遍（xmldiff.check_musicxml：时值守恒、两行谱一一对应、成对记号、闷音写法）。
+    问题记到对应小节的 issues 上（多小节休止写成几个小节，按文件里的小节顺序对回去）；对不上小节的返回成整首的提醒。"""
+    import xml.etree.ElementTree as ET
+
+    from video2score.xmldiff import check_musicxml
+
+    try:
+        problems = check_musicxml(path)
+        numbers = iter(item.get("number") for item in ET.parse(path).getroot().iter("measure"))
+        owner: dict[str | None, ScoreMeasure] = {}
+        for measure in measures:
+            for _ in range(1 + measure.rests_after):
+                owner[next(numbers, None)] = measure
+    except Exception as exc:  # 自检出错不能挡住导出
+        return [f"MusicXML 自检没做完：{exc}"]
+    overall: list[str] = []
+    for number, text in problems:
+        measure = owner.get(number)
+        if measure is None:
+            overall.append(f"第 {number} 小节：MusicXML 自检：{text}")
+        elif "时值" in text and any(issue.startswith("时值超出") for issue in measure.issues):
+            continue  # 时值超出已经列过了
+        elif f"MusicXML 自检：{text}" not in measure.issues:
+            measure.issues.append(f"MusicXML 自检：{text}")
+    return overall
 
 
 def export_score(job_dir: Path, manifest: dict[str, Any], formats: tuple[str, ...] | list[str], title: str | None = None) -> list[Path]:

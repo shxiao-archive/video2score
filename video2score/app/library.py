@@ -104,7 +104,7 @@ def detail(job_id: str) -> dict[str, Any]:
 
 
 def reread_problem(path: Path, manifest: dict[str, Any]) -> str | None:
-    """不能重新识别的原因；能就 None。重新识别只读存下的小节图（GP 矢量谱读 score.pdf），不重跑视频。"""
+    """不能重新识别的原因；能就 None。重新识别只读存下的小节图（矢量谱读 score.pdf），不重跑视频。"""
     if manifest.get("status") not in _DONE:
         return "这首没转完，请用“重试”。"
     if "tab" not in (manifest.get("notation") or ""):

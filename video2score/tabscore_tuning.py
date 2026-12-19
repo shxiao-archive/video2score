@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from video2score.tabscore_model import _STEPS, Marks, ScoreMeasure, _measure_keys, standard_tuning
+from video2score.tabscore_model import _STEPS, TUNINGS, Marks, ScoreMeasure, _measure_keys, standard_tuning
 
 
 # 核对曲中改调：一根弦上不受这次改调影响的单音至少这么多，才拿它们定这根弦的基准。
@@ -158,3 +158,32 @@ def tuning_from_heads(measures: list[ScoreMeasure], marks: Marks) -> tuple[int, 
     else:
         return None
     return tuple(pitch + shift for pitch in standard[:-1]) + (standard[-1] + low,)
+
+
+# 符头和 TAB 差这么多半音才提醒：临时升降号不认，差 1、2 个半音很常见；48 首统计里差 3 个以上的才有漏认的十位数。
+_HEAD_GAP = 3
+
+
+def _check_heads(measures: list[ScoreMeasure], marks: Marks) -> None:
+    """逐音核对：TAB 品位算出的记谱音高和五线谱符头差太多，记进这一小节的 issues。只提醒，不改品位和音高。
+
+    只看单音（和弦、闷音、括号音、装饰音、延音后半截都跳过）。正好差整八度的不报：八度记号还不认，这种多半是谱面写高/低了八度。
+    """
+    if not measures:
+        return
+    strings = max(measure.strings for measure in measures)
+    tuning = marks.tuning or standard_tuning(strings, marks.bass) or TUNINGS[4]
+    bass = marks.bass if marks.bass is not None else min(tuning) < 36
+    for measure, fifths in zip(measures, _measure_keys(measures, marks.key or 0)):
+        found = []
+        for note in measure.notes:
+            if note.rest or note.grace or note.tie_from_previous or note.staff_y is None or len(note.frets) != 1:
+                continue
+            fret = note.frets[0]
+            if fret.dead or fret.paren:
+                continue
+            gap = tuning[min(fret.string, len(tuning)) - 1] + fret.fret + 12 - _written_from_head(note.staff_y, fifths, bass)
+            if abs(gap) >= _HEAD_GAP and gap % 12:
+                found.append(f"{fret.string} 弦 {fret.fret} 品（{'高' if gap > 0 else '低'} {abs(gap)} 个半音）")
+        if found:
+            measure.issues.append(f"五线谱符头和 TAB 品位对不上：{'、'.join(found)}，请核对")

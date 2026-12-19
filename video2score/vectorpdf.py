@@ -1,6 +1,6 @@
-"""Guitar Pro 导出的矢量 PDF：不渲染成图，直接读文字和线条（reference.py），换成 MusicXML。
+"""打谱软件（Guitar Pro、MuseScore）导出的矢量 PDF：不渲染成图，直接读文字和线条（reference.py），换成 MusicXML。
 
-符头、休止、拍号、演奏法是 Bravura 字体的文字，品位是普通文字，谱线、小节线、符干、符杠、滑音线、弧线是矢量线条，
+符头、休止、拍号、演奏法是 SMuFL 音乐字体的文字，品位是普通文字，谱线、小节线、符干、符杠、滑音线、弧线是矢量线条，
 读出来就是准的，用不着图片识别里的投票和修正。
 """
 
@@ -11,22 +11,25 @@ from pathlib import Path
 
 from video2score.reference import RefEvent, RefMeasure, read_reference
 from video2score.tab import FretNote
-from video2score.tabscore import Marks, ScoreMeasure, ScoreNote, _kind, _link_vibrato, _merge_slurs, write_musicxml
+from video2score.tabscore import Marks, ScoreMeasure, ScoreNote, _kind, _link_vibrato, _merge_slurs, tuning_from_heads, write_musicxml
 
 
-def is_gp_vector(path: Path) -> bool:
-    """页面上有 Bravura 字体的文字、线条里找得到谱线：按 GP 导出的矢量谱读。"""
+def is_vector_score(path: Path) -> bool:
+    """首页有 SMuFL 的谱号（TAB 谱号不算；轮廓画的也认）、线条里找得到五线谱：按矢量谱读。只有 TAB 的谱不收。"""
     import pymupdf
 
-    from video2score.reference import _systems
+    from video2score.reference import _page, _systems
 
     with pymupdf.open(path) as document:
         if not len(document):
             return False
-        page = document[0]
-        if not any("Bravura" in font[3] for font in page.get_fonts()):
-            return False
-        return bool(_systems(page.get_drawings()))
+        glyphs, drawings, _ = _page(document[0])
+    if not any(0xE050 <= g.code <= 0xE07F and g.code not in _TAB_CLEFS for g in glyphs):
+        return False
+    return any(system.staff is not None for system in _systems(drawings))
+
+
+_TAB_CLEFS = (0xE06D, 0xE06E)  # 六弦、四弦 TAB 谱号
 
 
 def score_measures(measures: list[RefMeasure]) -> list[ScoreMeasure]:
@@ -75,12 +78,15 @@ def write_score(pdf: Path, path: Path, title: str = "", artist: str = "", rights
     tempo = next((measure.tempo for measure in measures if measure.tempo), None)
     marks = Marks(tuning=measures[0].tuning, key=measures[0].key, tempo=round(tempo) if tempo else None)
     scored = score_measures(measures)
+    if marks.tuning is None:
+        # 没印调弦（MuseScore 默认不印；GP 只在非标准调弦时印）：拿五线谱的音高核对品位推出来，推不出就是标准调弦。
+        marks.tuning = tuning_from_heads(scored, marks)
     write_musicxml(path, scored, title=title, marks=marks, artist=artist, rights=rights)
     return scored, marks.tempo
 
 
 def _note(event: RefEvent) -> ScoreNote:
-    frets = [_fret(fret, event.x) for fret in event.frets]
+    frets = [_fret(fret, event.x, "dead" in event.marks) for fret in event.frets]
     note = ScoreNote(
         event.duration,
         rest=event.rest,
@@ -88,8 +94,9 @@ def _note(event: RefEvent) -> ScoreNote:
         dots=event.dots,
         kind=_kind(_base(event)),
         tuplet=event.tuplet,
-        marks={mark for mark in event.marks if not mark.startswith("tie-")},
+        marks={mark for mark in event.marks if not mark.startswith("tie-") and mark != "dead"},
         x=event.x,
+        staff_y=event.staff_y,
     )
     if not event.rest:
         note.tie_from_previous = any(fret.paren for fret in event.frets) or "tie-stop" in event.marks
@@ -110,9 +117,9 @@ def _link_legato(measures: list[ScoreMeasure]) -> None:
                 following.marks.update((f"{kind}-stop", "slur-stop"))
 
 
-def _fret(fret, x: float) -> FretNote:
-    dead = fret.fret is None
-    return FretNote(fret.string, 0 if dead else fret.fret, x, 0, 0, 1.0, paren=fret.paren, dead=dead)
+def _fret(fret, x: float, dead: bool = False) -> FretNote:
+    """dead：五线谱上是 x 符头。TAB 上写 X（品位是 None）的也是闷音，品位由 write_musicxml 按符头高度补。"""
+    return FretNote(fret.string, fret.fret or 0, x, 0, 0, 1.0, paren=fret.paren, dead=dead or fret.fret is None)
 
 
 def _base(event: RefEvent | ScoreNote) -> Fraction:

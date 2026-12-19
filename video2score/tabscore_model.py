@@ -76,6 +76,8 @@ class ScoreMeasure:
     seen: int = 0
     # 小节库里这一格的干净图（相对作业目录），界面上列有问题的小节时显示。
     image: str | None = None
+    # 同一格的原图（截下来没清洗的），核对时和干净图对照。
+    raw: str | None = None
     # 反复记号（和 reference.RefMeasure 一样）：左边是正向反复线；右边是反向反复线时这一段一共演几遍（0 是没有）。
     repeat_start: bool = False
     repeat_times: int = 0

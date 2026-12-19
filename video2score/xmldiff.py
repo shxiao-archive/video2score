@@ -333,7 +333,140 @@ def _features(note: ET.Element, divisions: int) -> dict[str, object]:
         "vibrato": types("ornaments/wavy-line"),
         "fermata": notations is not None and notations.find("fermata") is not None,
         "attack": gp_attack(notations),
+        # 成对的起止（check_musicxml 用，不参与对照）：(元素名, type, number)。
+        "spans": tuple(
+            sorted((item.tag, item.get("type", ""), item.get("number", "1")) for path in _SPAN_PATHS for item in notations.findall(path))
+        )
+        if notations is not None
+        else (),
     }
+
+
+_SPAN_PATHS = ("slide", "slur", "tuplet", "ornaments/wavy-line", "technical/hammer-on", "technical/pull-off")
+_SPAN_NAMES = {"slide": "滑音", "slur": "连线", "tuplet": "连音括号", "wavy-line": "揉弦波浪线", "hammer-on": "击弦", "pull-off": "勾弦"}
+
+
+def check_musicxml(path: Path) -> list[tuple[str, str]]:
+    """不看答案的自检，返回 (小节号, 问题)；全对是空列表。查这几样：
+    每行谱时值总和等于拍号；五线谱和 TAB 一个音对一个音、音高差固定、TAB 音高等于空弦加品；
+    x 符头配 <mute>straight</mute>、品在 0~24；TAB 的音都 dynamics="0"；
+    延音两头相邻、同弦同品同音高；击勾弦两头同弦；滑音、连线、击勾弦、揉弦、连音括号的起止成对（连音不跨小节）。"""
+    measures = _read(path, False)
+    strings = _open_strings(path)
+    problems: list[tuple[str, str]] = []
+    label = {"notation": "五线谱", "tab": "TAB"}
+    ties: dict[str, dict[tuple, str]] = {"notation": {}, "tab": {}}
+    spans: dict[str, dict[tuple[str, str], tuple[str, set[int]]]] = {"notation": {}, "tab": {}}
+    gaps: Counter = Counter()
+    pairs: list[tuple[str, int, int]] = []
+    for number, measure in measures.items():
+        meter = Fraction(*measure.time) if measure.time else None
+        events_by_role: dict[str, list[list[_Note]]] = {}
+        for role, notes in measure.staves.items():
+            name = label.get(role, role)
+            total = measure.totals.get(role)
+            if meter is not None and total is not None and total != meter:
+                problems.append((number, f"{name}时值 {total} 和拍号 {meter} 对不上"))
+            events: list[list[_Note]] = []
+            for note in notes:
+                if events and (events[-1][0].onset, events[-1][0].grace) == (note.onset, note.grace):
+                    events[-1].append(note)
+                else:
+                    events.append([note])
+            events_by_role[role] = events
+            for note in notes:
+                f = note.features
+                if (f["notehead"] == "x") != (f["mute"] == "straight"):
+                    problems.append((number, f"{name}闷音写法不全：符头 {f['notehead']}、mute {f['mute']}"))
+                if role == "tab" and not f["rest"]:
+                    if not f["silent"]:
+                        problems.append((number, 'TAB 的音没写 dynamics="0"'))
+                    if f["fret"] is None or not 0 <= f["fret"] <= 24:
+                        problems.append((number, f"TAB 品位 {f['fret']} 不在 0~24"))
+                    elif f["string"] in strings and f["pitch"] != strings[f["string"]] + f["fret"]:
+                        problems.append((number, f"TAB {f['string']} 弦 {f['fret']} 品写成音高 {f['pitch']}，按调弦应为 {strings[f['string']] + f['fret']}"))
+                if role == "notation" and f["silent"]:
+                    problems.append((number, '五线谱的音写了 dynamics="0"'))
+            open_ties = ties.setdefault(role, {})
+            open_spans = spans.setdefault(role, {})
+            for event in events:
+                sounding = [note for note in event if not note.features["rest"]]
+                keys = {_tie_key(note, role) for note in sounding}
+                stops = {_tie_key(note, role) for note in sounding if "stop" in note.features["tie"]}
+                for key in stops - set(open_ties):
+                    problems.append((number, f"{name}延音终点前面没有接上的起点（{_key_text(key)}）"))
+                for key, where in open_ties.items():
+                    if key not in stops:
+                        problems.append((where, f"{name}延音起点后面没有同弦同品的终点（{_key_text(key)}）"))
+                open_ties.clear()
+                open_ties.update({_tie_key(note, role): number for note in sounding if "start" in note.features["tie"]})
+                played = {note.features["string"] for note in sounding if note.features["string"] is not None}
+                marks = [item for note in event for item in note.features["spans"]]
+                for tag, kind, span in sorted(marks, key=lambda item: item[1] != "stop"):
+                    key = (tag, span)
+                    if kind == "stop":
+                        if key not in open_spans:
+                            problems.append((number, f"{name}{_SPAN_NAMES[tag]}终点前面没有起点"))
+                            continue
+                        _where, before = open_spans.pop(key)
+                        if tag in ("hammer-on", "pull-off") and before and played and not before & played:
+                            problems.append((number, f"{name}{_SPAN_NAMES[tag]}两头不在同一根弦上"))
+                    elif kind == "start":
+                        if key in open_spans:
+                            problems.append((open_spans[key][0], f"{name}{_SPAN_NAMES[tag]}起点没收尾就又起了一个"))
+                        open_spans[key] = (number, played)
+            for key in [key for key in open_spans if key[0] == "tuplet"]:
+                problems.append((open_spans.pop(key)[0], f"{name}连音括号没在本小节收尾"))
+        notation, tab = events_by_role.get("notation"), events_by_role.get("tab")
+        if notation is None or tab is None:
+            continue
+        if len(notation) != len(tab):
+            problems.append((number, f"五线谱 {len(notation)} 个音、TAB {len(tab)} 个音，对不上"))
+            continue
+        for upper, lower in zip(notation, tab):
+            a = sorted(note.features["pitch"] for note in upper if note.features["pitch"] is not None)
+            b = sorted(note.features["pitch"] for note in lower if note.features["pitch"] is not None)
+            if (upper[0].onset, upper[0].grace) != (lower[0].onset, lower[0].grace) or len(a) != len(b):
+                problems.append((number, f"五线谱和 TAB 在 {upper[0].onset} 处的音对不上"))
+                continue
+            for x, y in zip(a, b):
+                gaps[x - y] += 1
+                pairs.append((number, x, y))
+    for role, open_ties in ties.items():
+        for key, where in open_ties.items():
+            problems.append((where, f"{label[role]}延音起点后面没有同弦同品的终点（{_key_text(key)}）"))
+    for role, open_spans in spans.items():
+        for (tag, _span), (where, _strings) in open_spans.items():
+            problems.append((where, f"{label[role]}{_SPAN_NAMES[tag]}起点没有收尾"))
+    if gaps:
+        # 五线谱比 TAB 高几个八度看写法（贝斯、吉他记谱高八度）；整首应当一样。
+        usual = gaps.most_common(1)[0][0]
+        problems += [(number, f"五线谱音高 {x} 和 TAB {y} 对不上") for number, x, y in pairs if x - y != usual]
+    return problems
+
+
+def _tie_key(note: _Note, role: str) -> tuple:
+    f = note.features
+    return (f["string"], f["fret"], f["pitch"]) if role == "tab" else (f["pitch"],)
+
+
+def _key_text(key: tuple) -> str:
+    return f"{key[0]} 弦 {key[1]} 品" if len(key) == 3 else f"音高 {key[0]}"
+
+
+def _open_strings(path: Path) -> dict[int, int]:
+    """TAB 每根弦（1 是最高的弦）的空弦 MIDI 音高，按第一处 staff-tuning；没写返回空。"""
+    for details in parse_musicxml(path).iter("staff-details"):
+        lines = details.findall("staff-tuning")
+        if lines:
+            count = len(lines)
+            return {
+                count - int(item.get("line", "0")) + 1: 12 * (int(item.findtext("tuning-octave")) + 1)
+                + _STEPS[item.findtext("tuning-step")]
+                + int(float(item.findtext("tuning-alter") or 0))
+                for item in lines
+            }
+    return {}
 
 
 def run_diff(ours: Path, answer: Path, out: Path | None = None) -> XmlDiff:

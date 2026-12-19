@@ -34,7 +34,7 @@ gpfile / engrave           --> 导出 .gp / .gpx / .gp5，经 alphaTab 导出排
 PDF 输入（见 SPECIFICATION 2.4）：
 
 ```text
-PDF（仅限 GP 导出矢量谱）--> vectorpdf / reference：直接读文字与线条 --> score.musicxml --> 导出
+PDF（打谱软件导出的矢量谱，要有五线谱）--> vectorpdf / reference（轮廓画的符号先经 outline 认回字形）：直接读文字与线条 --> score.musicxml --> 导出
 ```
 
 ---
@@ -98,7 +98,7 @@ jobs/<id>/
 ├── score.pdf                  # 截图清洗拼接 PDF
 ├── score.musicxml             # 识别出的五线谱 + TAB
 ├── score.gp / .gpx / .gp5     # Guitar Pro 文件（重导时旧文件改名保留：score.<修改时间>.gp）
-└── tab_issues.json / .txt     # 可疑小节清单；顶部列整首提醒（估算速度、缺小节）
+└── tab_issues.json / .txt     # 可疑小节清单（含导出自检、符头和 TAB 交叉核对的提醒）；顶部列整首提醒（估算速度、缺小节）；review --job 按需拼核对图到 review/
 ```
 
 ---

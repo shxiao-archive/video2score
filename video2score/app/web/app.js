@@ -243,11 +243,27 @@ async function openDetail(id) {
       h("button", { class: "small", onclick: () => rename(job, titleInput.value, artistInput.value) }, "保存")),
     done && job.reread ? h("p", { class: "muted small" }, "不能重新识别：" + job.reread) : null,
     h("h2", {}, job.issue_list.length ? `要核对的地方（${job.issue_list.length}）` : "没有要核对的地方"),
-    ...job.issue_list.map((item) => h("div", { class: "issue" },
-      h("strong", {}, item.number ? `第 ${item.number} 小节` : "全曲"),
-      h("ul", {}, item.issues.map((text) => h("li", {}, text))),
-      item.image ? h("img", { src: fileUrl(job.id, item.image), alt: `第 ${item.number} 小节` }) : null))));
+    ...job.issue_list.map((item) => issueItem(job.id, item))));
   $("#detail").showModal();
+}
+
+// 一处要核对的地方：小节号、在视频里第一次出现的时间；有原图（没清洗的截图）时可以和干净图来回切换。
+function issueItem(id, item) {
+  const image = item.image ? h("img", { src: fileUrl(id, item.image), alt: `第 ${item.number} 小节` }) : null;
+  let raw = false;
+  const toggle = image && item.raw ? h("button", { class: "small", onclick: () => {
+    raw = !raw;
+    image.src = fileUrl(id, raw ? item.raw : item.image);
+    toggle.textContent = raw ? "看干净图" : "看原图";
+  } }, "看原图") : null;
+  const seconds = typeof item.seconds === "number" ? Math.floor(item.seconds) : null;
+  return h("div", { class: "issue" },
+    h("div", { class: "issue-head" },
+      h("strong", {}, item.number ? `第 ${item.number} 小节` : "全曲"),
+      seconds !== null ? h("span", { class: "muted small" }, `视频 ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`) : null,
+      toggle),
+    h("ul", {}, item.issues.map((text) => h("li", {}, text))),
+    image);
 }
 
 async function rename(job, title, artist) {
@@ -267,7 +283,7 @@ let chosenFile = null;
 function chooseFile(file) {
   chosenFile = file || null;
   $("#drop").classList.toggle("chosen", Boolean(chosenFile));
-  $("#drop-text").textContent = chosenFile ? `已选：${chosenFile.name}（点这里换一个）` : "或者把视频文件或 Guitar Pro 导出的 PDF 拖到这里（也可以点这里选择）";
+  $("#drop-text").textContent = chosenFile ? `已选：${chosenFile.name}（点这里换一个）` : "或者把视频文件或打谱软件（Guitar Pro、MuseScore）导出的 PDF 拖到这里（也可以点这里选择）";
   $("#link-row").hidden = !chosenFile;
   if (chosenFile) $("#source").value = "";
 }

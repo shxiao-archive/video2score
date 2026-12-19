@@ -168,7 +168,13 @@ def _settle_meters(measures: list[ScoreMeasure]) -> None:
             last.duration, last.kind, last.dots = longer
             measure.issues.append(f"时值不足 {total}，最后的闷音按 {longer[0]} 算")
         elif measure.notes and total < current:
-            measure.notes.extend(_rest_notes(current - total))
+            # 延到下一小节的音一定顶到小节线：缺的时值补在它（连同紧挨在前面的装饰音）前面，补在后面会隔断延音线。
+            at = len(measure.notes)
+            if not last.rest and last.frets and last.tie_to_next and last.tuplet is None:
+                at -= 1
+                while at > 0 and measure.notes[at - 1].grace:
+                    at -= 1
+            measure.notes[at:at] = _rest_notes(current - total)
             measure.issues.append(f"时值不足 {total}，补了休止")
         elif total > current:
             measure.issues.append(f"时值超出：{total} > {current}")

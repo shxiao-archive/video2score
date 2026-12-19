@@ -60,6 +60,69 @@ def _link_vibrato(measures: list[ScoreMeasure]) -> None:
                 pending = note
 
 
+_PAIRS = (("slide-start", "slide-stop", "滑音"), ("slur-start", "slur-stop", "连线"), ("hammer", "hammer-stop", "击弦"), ("pull", "pull-stop", "勾弦"), ("vibrato-start", "vibrato-stop", "揉弦"))
+
+
+def _repair_pairs(measures: list[ScoreMeasure]) -> None:
+    """导出前最后一道：成对的记号缺了另一头，去掉孤立的那一头并记进 issues；不改音高、品位、时值。
+    按拍号修正、抄单小节反复、展开多小节休止、去掉结尾延音小节都可能拆散前面配好的对。
+    延音只连紧挨着的两个音（中间隔了休止就断）：同弦同品、只缺一头的补上，否则两头都去掉。"""
+    previous: ScoreNote | None = None
+    owner: ScoreMeasure | None = None
+    opened: dict[str, tuple[ScoreMeasure, ScoreNote]] = {}
+    for measure in measures:
+        bracket: ScoreNote | None = None
+        for note in measure.notes:
+            sounding = not note.rest and bool(note.frets)
+            started = previous is not None and not previous.rest and bool(previous.frets) and previous.tie_to_next
+            same = sounding and previous is not None and not previous.rest and {(f.string, f.fret) for f in previous.frets} == {(f.string, f.fret) for f in note.frets}
+            if sounding and note.tie_from_previous:
+                # 终点是图上看到的（带括号、没印数字）；起点是推出来的：同弦同品就补起点，否则两头都去掉。
+                if same and not started:
+                    previous.tie_to_next = True
+                    owner.issues.append("延音起点缺了，按后一个音同弦同品补上")
+                elif not same:
+                    note.tie_from_previous = False
+                    measure.issues.append("延音终点前面不是同弦同品的音，去掉了延音")
+            if started and not (sounding and note.tie_from_previous):
+                previous.tie_to_next = False
+                owner.issues.append("延音起点后面接的不是同弦同品的延音，去掉了延音")
+            if sounding:
+                for start, stop, name in _PAIRS:
+                    if stop in note.marks and opened.pop(start, None) is None:
+                        note.marks.discard(stop)
+                        measure.issues.append(f"{name}只有终点，去掉了")
+                    if start in note.marks:
+                        if start in opened:
+                            where, earlier = opened[start]
+                            earlier.marks.discard(start)
+                            where.issues.append(f"{name}只有起点，去掉了")
+                        opened[start] = (measure, note)
+            if note.tuplet_mark in ("stop", "start") and (note.tuplet_mark == "stop") == (bracket is None):
+                # 连音括号不跨小节：没起就收、没收又起的，去掉孤立的那一头（时值照旧按连音算）。
+                (note if bracket is None else bracket).tuplet_mark = None
+                measure.issues.append("连音括号只有一头，去掉了")
+            if note.tuplet_mark == "start":
+                bracket = note
+            elif note.tuplet_mark == "stop":
+                bracket = None
+            previous, owner = note, measure
+        if bracket is not None:
+            bracket.tuplet_mark = None
+            measure.issues.append("连音括号只有一头，去掉了")
+        if (measure.rests_after or measure is measures[-1]) and previous is not None and not previous.rest and previous.tie_to_next:
+            # 后面是多小节休止（写成几个休止小节）或整首结束：延音到这里断开。
+            previous.tie_to_next = False
+            owner.issues.append("延音起点后面没有音了，去掉了延音")
+        if measure.rests_after:
+            previous = None
+    for start, _stop, name in _PAIRS:
+        if start in opened:
+            where, note = opened[start]
+            note.marks.discard(start)
+            where.issues.append(f"{name}只有起点，去掉了")
+
+
 def _score_note(event: Event, frets: list[FretNote]) -> ScoreNote:
     """节奏事件 → 音符。不是休止、又没有品位的是延音的后半个音，品位等 _link_ties 从前一个音抄过来。"""
     if event.hollow and frets and all(fret.dead for fret in frets):
@@ -221,7 +284,11 @@ def _link_ties(measures: list[ScoreMeasure]) -> None:
                             replace(fret, paren=True, slide=None, slide_next=False, slide_x=None, arc=None, arc_next=False, slur_next=False, legato=False)
                             for fret in previous.frets
                         ]
-                    previous.tie_to_next = True
+                    elif not {(f.string, f.fret) for f in note.frets if f.paren} <= {(f.string, f.fret) for f in previous.frets}:
+                        # 括号音该和前一个音同弦同品：对不上多半是数字或括号认错了。不接延音，品位照读到的写，留给人核对。
+                        note.tie_from_previous = False
+                        measure.issues.append("带括号的音和前一个音不在同一弦同一品：没接延音，请核对")
+                    previous.tie_to_next = note.tie_from_previous
             previous = note
 
 

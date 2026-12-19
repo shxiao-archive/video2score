@@ -133,6 +133,7 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.4); }
 .qr { display: flex; justify-content: center; margin: 12px 0; }
 .qr img { width: 220px; height: 220px; background: #fff; padding: 8px; border-radius: 8px; }
 .issue { border-top: 1px solid var(--line); padding: 10px 0; }
+.issue-head { display: flex; align-items: center; gap: 10px; }
 .issue img { display: block; max-width: 100%; margin-top: 6px; background: #fff; border-radius: 4px; }
 .issue ul { margin: 4px 0 0; padding-left: 20px; font-size: 14px; }
 #toast {

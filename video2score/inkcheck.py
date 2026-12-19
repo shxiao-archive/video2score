@@ -98,3 +98,29 @@ def _without_lines(mask: np.ndarray, spacing: float) -> np.ndarray:
     solid = mask.astype(np.uint8)
     lines = cv2.morphologyEx(solid, cv2.MORPH_OPEN, np.ones((1, max(5, int(round(1.5 * spacing)))), np.uint8))
     return cv2.subtract(solid, lines) > 0
+
+
+def tab_digit_ink(clean: np.ndarray, geo, start: int | None = None) -> int:
+    """TAB 线之间像数字的墨迹有几块（去掉谱线；行首谱号、调号、拍号从 start 往后才算）。没有 TAB 就是 0。
+
+    给“整小节休止但 TAB 上有墨迹”的提醒用：48 首统计里，这样的小节 3 个有 2 个真漏了音。
+    """
+    tabs = [ys for ys, is_tab in geo.groups if is_tab]
+    if not tabs:
+        return 0
+    spacing, ys = geo.spacing, tabs[-1]
+    y0, y1 = max(0, int(ys[0] - 0.6 * spacing)), min(clean.shape[0], int(ys[-1] + 0.6 * spacing) + 1)
+    x0, x1 = int(max(geo.left, start or geo.left) + 0.6 * spacing), int(geo.right - 0.6 * spacing)
+    if x1 <= x0 or y1 <= y0:
+        return 0
+    mask = np.zeros(clean.shape, bool)
+    mask[y0:y1, x0:x1] = True
+    ink = _without_lines((clean < 128) & mask, spacing).astype(np.uint8)
+    # 谱线穿过数字会把它切成上下两截，竖着合一下。
+    ink = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((max(3, int(round(0.25 * spacing))), 1), np.uint8))
+    count, _labels, stats, _centers = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    return sum(
+        1
+        for _x, _y, w, h, area in stats[1:count]
+        if 0.45 * spacing <= h <= 1.6 * spacing and 0.15 * spacing <= w <= 1.6 * spacing and area >= (0.25 * spacing) ** 2
+    )
