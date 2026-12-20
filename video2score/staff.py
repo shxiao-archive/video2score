@@ -355,13 +355,19 @@ def _dark_bars(gray: np.ndarray, staff: Staff, bars: list[int]) -> list[int]:
     between = [row for row in range(y0, y1) if all(abs(row - line) > 2 for line in line_rows)]
     if not between:
         return bars
-    kept: list[int] = []
-    for x in bars:
-        # 双小节线合并后，中心落在两条线之间的空隙上。取附近最黑的一列。
-        window = gray[between, max(0, x - 6) : x + 7]
-        if window.size and float(np.median(window, axis=0).min()) <= limit:
-            kept.append(x)
-    return kept
+    # 双小节线合并后，中心落在两条线之间的空隙上。取附近最黑的一列。
+    darkest = _window_medians(gray, between, bars).min(axis=1)
+    return [x for x, level in zip(bars, darkest) if level <= limit]
+
+
+def _window_medians(gray: np.ndarray, between: list[int], bars: list[int]) -> np.ndarray:
+    """每条竖线 x-6..x+6 这 13 列在 between 那些行里的中位灰度，(条数, 13)，画面外的列记 inf。
+    所有竖线一次算：逐条调 np.median 时小调用的开销比算本身还大（每帧每行谱都调）。"""
+    width = gray.shape[1]
+    xs = np.asarray(bars)[:, None] + np.arange(-6, 7)
+    medians = np.median(gray[np.asarray(between)[:, None, None], np.clip(xs, 0, width - 1)], axis=0)
+    medians[(xs < 0) | (xs >= width)] = np.inf
+    return medians
 
 
 def _line_coloured(rgb: np.ndarray, gray: np.ndarray, staff: Staff, bars: list[int]) -> list[int]:
@@ -378,29 +384,36 @@ def _line_coloured(rgb: np.ndarray, gray: np.ndarray, staff: Staff, bars: list[i
     between = [row for row in range(y0, y1) if all(abs(row - line) > 2 for line in line_rows)]
     if not between:
         return bars
-    # 只取用到的那几个像素再转浮点：整帧转一次比整个函数都慢（每帧每行谱都调）。
-    colour = rgb
+    if not line_rows:
+        return []
     width = gray.shape[1]
-    kept: list[int] = []
-    for x in bars:
-        lo, hi = max(0, x - 6), min(width, x + 7)
-        if hi <= lo:
-            continue
-        # 竖线本身：附近最深的一列（双小节线合并后中心落在两条线之间），谱线之间那些行的中位色。
-        column = lo + int(np.argmin(np.median(gray[between, lo:hi], axis=0)))
-        bar = np.median(colour[between, column].astype(np.float32), axis=0)
-        # 两侧分别比，有一侧对得上就行：行首、行尾的线外面没有谱线。
-        for sides in (range(column - 12, column - 7), range(column + 8, column + 13)):
-            line = _line_colour(colour, gray, line_rows, [c for c in sides if 0 <= c < width])
-            if line is not None and float(np.abs(_tint(bar) - _tint(line)).max()) <= 30:
-                kept.append(x)
-                break
-    return kept
+    medians = _window_medians(gray, between, bars)
+    shown = np.isfinite(medians).any(axis=1)
+    # 竖线本身：附近最深的一列（双小节线合并后中心落在两条线之间），谱线之间那些行的中位色。
+    # 只取用到的那几个像素再转浮点：整帧转一次比整个函数都慢（每帧每行谱都调）。
+    columns = np.asarray(bars)[shown] - 6 + np.argmin(medians[shown], axis=1)
+    bar = np.median(rgb[np.asarray(between)[:, None], columns].astype(np.float32), axis=0)
+    matched = np.zeros(len(columns), bool)
+    # 两侧分别比，有一侧对得上就行：行首、行尾的线外面没有谱线。
+    for offsets in (np.arange(-12, -7), np.arange(8, 13)):
+        sides = columns[:, None] + offsets
+        whole = ((sides >= 0) & (sides < width)).all(axis=1)
+        line = np.zeros_like(bar)
+        found = whole.copy()
+        if whole.any():
+            line[whole] = _line_colours(rgb, gray, line_rows, sides[whole])
+        for index in np.flatnonzero(~whole):
+            # 贴着画面边的那一侧不到 5 列：逐条算。
+            part = _line_colour(rgb, gray, line_rows, [int(c) for c in sides[index] if 0 <= c < width])
+            if part is not None:
+                line[index], found[index] = part, True
+        matched |= found & (np.abs(_tint(bar) - _tint(line)).max(axis=1) <= 30)
+    return [x for x, keep in zip([x for x, seen in zip(bars, shown) if seen], matched) if keep]
 
 
 def _tint(colour: np.ndarray) -> np.ndarray:
-    """色调：三个通道各自减掉平均值。灰色是 0。"""
-    return colour - colour.mean()
+    """色调：三个通道各自减掉平均值。灰色是 0。最后一维是通道，可以一次算好几个颜色。"""
+    return colour - colour.mean(axis=-1, keepdims=True)
 
 
 def _line_colour(colour: np.ndarray, gray: np.ndarray, line_rows: list[int], columns: list[int]) -> np.ndarray | None:
@@ -415,6 +428,16 @@ def _line_colour(colour: np.ndarray, gray: np.ndarray, line_rows: list[int], col
         darkest = rows[np.argmin(gray[rows[:, None], cols], axis=0)]
         samples.append(colour[darkest, cols])
     return np.median(np.concatenate(samples).astype(np.float32), axis=0)
+
+
+def _line_colours(colour: np.ndarray, gray: np.ndarray, line_rows: list[int], columns: np.ndarray) -> np.ndarray:
+    """_line_colour 一次算好几组列：columns 是 (组数, 列数)，每组都在画面里，返回 (组数, 3)。"""
+    samples = []
+    for row in line_rows:
+        rows = np.asarray([r for r in (row - 1, row, row + 1) if 0 <= r < gray.shape[0]])
+        darkest = rows[np.argmin(gray[rows[:, None, None], columns], axis=0)]
+        samples.append(colour[darkest, columns])
+    return np.median(np.concatenate(samples, axis=1).astype(np.float32), axis=1)
 
 
 def _with_line_ends(system: System, gray: np.ndarray, open_end: bool = False) -> System:

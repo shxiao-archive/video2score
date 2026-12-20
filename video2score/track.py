@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+import copy
+import hashlib
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -121,6 +123,8 @@ class Tracker:
         self._history: list[tuple[FrameMeasures, list[Slot], tuple[float, float] | None]] = []
         self._spacings: list[float] = []
         self._next_id = 0
+        # 读过的号：号那块逐字节一样时结果也一样（画面停着时常见），只记号和把握。
+        self._readings: dict[bytes, tuple[int, float] | None] = {}
 
     def add(self, current: FrameMeasures, glimpse: bool = False) -> list[Slot]:
         """收下一帧，返回这一帧每个小节对应的槽位（按阅读顺序）。
@@ -134,9 +138,9 @@ class Tracker:
             return []
         measures = current.measures
         for measure in measures:
-            reading = read_measure(measure)
+            reading = self._read(measure)
             if reading is not None:
-                measure.number, measure.number_score = reading.number, reading.score
+                measure.number, measure.number_score = reading
         assigned: list[Slot | None] = [None] * len(measures)
         kind = "new"
         offset = (0.0, 0.0)
@@ -174,6 +178,26 @@ class Tracker:
         self._history.append((current, final, offset if kind == "motion" and glimpse else None))
         del self._history[:-_HISTORY]
         return final
+
+    def trial(self) -> Tracker:
+        """试着往里加帧用的副本，原来的不动。观测和近几帧画面里的图追踪时只读不改，和原来的共用：
+        整个深拷贝要把攒下的观测图再复制一份，收尾时内存一下多出几百 MB。"""
+        holders = [measure for slot in self.slots for measure in slot.observations]
+        for found, slots, _step in self._history:
+            holders += [found.frame, *found.measures, *(measure for slot in slots for measure in slot.observations)]
+        shared = {id(value): value for item in holders for value in vars(item).values() if isinstance(value, np.ndarray)}
+        return copy.deepcopy(self, shared)
+
+    def _read(self, measure: Measure) -> tuple[int, float] | None:
+        """read_measure 的号和把握，号那块（和谱行开头那块）逐字节一样时直接用上次的。"""
+        key = hashlib.blake2b(repr(measure.spacing).encode(), digest_size=16)
+        for patch in (measure.label, measure.label_valid, measure.head_label, measure.head_label_valid):
+            key.update(b"-" if patch is None else repr((patch.shape, patch.dtype.str)).encode() + patch.tobytes())
+        digest = key.digest()
+        if digest not in self._readings:
+            reading = read_measure(measure)
+            self._readings[digest] = None if reading is None else (reading.number, reading.score)
+        return self._readings[digest]
 
     def _zoomed(self, current: FrameMeasures) -> bool:
         """线距和前面多数帧差得多：缩放动画、画中画，整帧不参与追踪。
@@ -315,8 +339,9 @@ def _match_motion(
     tol_x = max(6.0, 0.4 * spacing)
     tol_y = max(4.0, 0.5 * spacing)
     candidates: list[tuple[float, float]] = []
-    # 每一对长得像不像只算一次，下面挨个试位移时还要查。
-    alike = [[same_measure(a, b) for b in new] for a in old]
+    # 每一对长得像不像只算一次，下面挨个试位移时还要查。每个小节的缩略图只膨胀一次（cache）。
+    cache: dict = {}
+    alike = [[same_measure(a, b, cache) for b in new] for a in old]
     for i, a in enumerate(old):
         for j, b in enumerate(new):
             if alike[i][j]:
@@ -425,7 +450,7 @@ def _match_motion(
             union = max(a.right, right) - min(a.left, left)
             if union <= 0 or overlap / union < 0.85:
                 continue
-            if loosely_same(a, b) and not numbers_conflict(a, b) and (still or not slot_conflict(previous_slots[position], b)):
+            if loosely_same(a, b, cache) and not numbers_conflict(a, b) and (still or not slot_conflict(previous_slots[position], b)):
                 assigned[index] = previous_slots[position]
                 used.add(position)
                 break

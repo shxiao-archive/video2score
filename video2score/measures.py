@@ -361,10 +361,11 @@ def _system_measures(
             # 谱行第一小节（开头那段谱线太短、不算小节时，是第二段）左边：乐器名、调弦字母（和只有谱头的那一段）。
             measure.prefix = _prefix_patch(darkness, box, (ox, oy), (lo, hi), height, spacing, head_left)
             measure.above = _above_patch(darkness, box, (ox, oy), upper, (cx0, cx1), width, spacing)
-        if tinted is not None:
-            colored = np.zeros((height, width), np.uint8)
-            colored[lo - oy : hi - oy, cx0 - ox : cx1 - ox] = tinted[lo - dy : hi - dy, cx0 - dx : cx1 - dx]
-            measure.tinted = colored
+        colored = None if tinted is None else tinted[lo - dy : hi - dy, cx0 - dx : cx1 - dx]
+        # 一点彩色都没有就不存（合成时 None 和全 0 一样）：多数小节省下一块和 darkness 一样大的图，追踪时攒的观测里全是它。
+        if colored is not None and colored.any():
+            measure.tinted = np.zeros((height, width), np.uint8)
+            measure.tinted[lo - oy : hi - oy, cx0 - ox : cx1 - ox] = colored
         measure.valid = (lo - oy, hi - oy)
         measure.signature, measure.sig_rows = _signature(patch, measure)
         labels.append((measure, "label", _label_patch(darkness, measure, box), _label_patch(label_ink, measure, box)))
@@ -752,6 +753,22 @@ def _heads_distance(
         valid_a, valid_b = valid_a[r0:r1, c0:c1], valid_b[r0:r1, c0:c1]
     kernel = np.ones((3, 3), np.uint8)
     best: tuple[float, int, int] | None = None
+    # 两块都整块可见、墨离左右边都超过挪动距离时（常见），下面每次挪动都只是把 b 整块平移，
+    # 没有笔画被裁掉：两边各膨胀一次再平移，和逐次裁、逐次膨胀算出来一样。
+    ink = np.flatnonzero((a | b).any(axis=0))
+    if ink.size and ink[0] > reach and ink[-1] < a.shape[1] - reach - 1 and valid_a.all() and valid_b.all():
+        one_count, two_count = int(np.count_nonzero(a)), int(np.count_nonzero(b))
+        if one_count < 15 or two_count < 15:
+            return None
+        total = one_count + two_count
+        grown_b = cv2.dilate(b.astype(np.uint8), kernel) > 0
+        outside_a = ~(cv2.dilate(a.astype(np.uint8), kernel) > 0)
+        for shift in range(-reach, reach + 1):
+            missing = int(np.count_nonzero(a & ~_shifted(grown_b, shift))) + int(np.count_nonzero(_shifted(b, shift) & outside_a))
+            found = (missing / total, total, missing)
+            if best is None or found < best:
+                best = found
+        return best
     for shift in range(-reach, reach + 1):
         moved_b = _shifted(b, shift)
         common = valid_a & _shifted(valid_b, shift)
@@ -780,10 +797,10 @@ def same_layout(left: tuple, right: tuple) -> bool:
     )
 
 
-def same_measure(left: Measure, right: Measure) -> bool:
+def same_measure(left: Measure, right: Measure, cache: dict | None = None) -> bool:
     """同一张谱上的同一个小节：谱类一样、宽度差不多、墨迹缩略图对得上。
 
-    一连几小节音符相同时这里分不开，要再看 labels_agree。
+    一连几小节音符相同时这里分不开，要再看 labels_agree。cache 见 _distance。
     """
     if not same_layout(left.layout, right.layout):
         return False
@@ -791,22 +808,48 @@ def same_measure(left: Measure, right: Measure) -> bool:
         return False
     if abs(left.spacing - right.spacing) > max(0.8, 0.06 * left.spacing):
         return False
-    a, b = _common_rows(left, right)
-    if a is None or b is None:
-        return False
-    return signature_distance(a, b) <= 0.16
+    distance = _distance(left, right, cache)
+    return distance is not None and distance <= 0.16
 
 
-def loosely_same(left: Measure, right: Measure) -> bool:
+def loosely_same(left: Measure, right: Measure, cache: dict | None = None) -> bool:
     """位置已经对上时用：长相大体一致即可。"""
     if not same_layout(left.layout, right.layout):
         return False
     if abs(left.spacing - right.spacing) > max(0.8, 0.06 * left.spacing):
         return False
-    a, b = _common_rows(left, right)
-    if a is None or b is None:
-        return False
-    return signature_distance(a, b) <= 0.40
+    distance = _distance(left, right, cache)
+    return distance is not None and distance <= 0.40
+
+
+def _distance(left: Measure, right: Measure, cache: dict | None) -> float | None:
+    """signature_distance(*_common_rows(left, right))，没法比时返回 None。
+
+    一帧的每个小节要和上一帧的每个小节比：给了 cache（只在这一批比较里用的空字典）时，
+    每个小节那几行缩略图只膨胀一次、记在里面，结果和逐对算一样。"""
+    if cache is None or left.signature.shape != right.signature.shape:
+        a, b = _common_rows(left, right)
+        return None if a is None or b is None else signature_distance(a, b)
+    span = _row_span(left, right)
+    if span is None:
+        return None
+    rows_a, outside_a, count_a = _grown_rows(left, span, cache)
+    rows_b, outside_b, count_b = _grown_rows(right, span, cache)
+    total = count_a + count_b
+    if total < 12:
+        return 0.0
+    return (np.count_nonzero(rows_a & outside_b) + np.count_nonzero(rows_b & outside_a)) / total
+
+
+def _grown_rows(measure: Measure, span: tuple[int, int], cache: dict) -> tuple[np.ndarray, np.ndarray, int]:
+    """缩略图的 span 那几行、膨胀一格后盖不到的地方、墨点数。"""
+    key = (id(measure), span)
+    found = cache.get(key)
+    if found is None:
+        rows = measure.signature[span[0] : span[1]]
+        outside = ~(cv2.dilate(rows.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) if rows.size else rows
+        found = cache[key] = (rows, outside, int(np.count_nonzero(rows)))
+    return found
 
 
 def _common_rows(left: Measure, right: Measure) -> tuple[np.ndarray | None, np.ndarray | None]:
@@ -814,12 +857,21 @@ def _common_rows(left: Measure, right: Measure) -> tuple[np.ndarray | None, np.n
     a, b = left.signature, right.signature
     if a.shape != b.shape:
         b = cv2.resize(b.astype(np.uint8), (a.shape[1], a.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
-    first = max(left.sig_rows[0], right.sig_rows[0])
-    last = min(left.sig_rows[1], right.sig_rows[1], a.shape[0])
-    needed = int(round(_SIGNATURE_SPACING * 3.0))
-    if first > needed or last < a.shape[0] - needed:
+    span = _row_span(left, right)
+    if span is None:
         return None, None
-    return a[first:last], b[first:last]
+    return a[span[0] : span[1]], b[span[0] : span[1]]
+
+
+def _row_span(left: Measure, right: Measure) -> tuple[int, int] | None:
+    """_common_rows 取的行范围 [first, last)；盖不住谱线那一段时返回 None。"""
+    height = left.signature.shape[0]
+    first = max(left.sig_rows[0], right.sig_rows[0])
+    last = min(left.sig_rows[1], right.sig_rows[1], height)
+    needed = int(round(_SIGNATURE_SPACING * 3.0))
+    if first > needed or last < height - needed:
+        return None
+    return first, last
 
 
 def signature_distance(a: np.ndarray, b: np.ndarray) -> float:

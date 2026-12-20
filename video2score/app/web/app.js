@@ -126,9 +126,26 @@ function renderTasks() {
         h("strong", {}, (KINDS[task.kind] || "") + task.label),
         live ? h("button", { class: "small", onclick: () => guarded(async () => { await api(`tasks/${task.id}/cancel`, { json: {} }); refreshState(); }) }, "取消") : null),
       live ? h("div", { class: "progress" }, h("div", { style: `width:${Math.round(task.progress * 100)}%` })) : null,
-      h("div", { class: "small muted" }, task.state === "running" ? `${task.stage}（${Math.round(task.progress * 100)}%）` : STATES[task.state]),
+      h("div", { class: "small muted" }, task.state === "running" ? taskStatusText(task) : STATES[task.state]),
       task.error ? h("div", { class: "error" }, task.error) : null);
   }));
+}
+
+function taskStatusText(task) {
+  const percent = `${Math.round(task.progress * 100)}%`;
+  const eta = task.eta_seconds !== null && task.eta_seconds !== undefined
+    ? `，约剩${formatDuration(task.eta_seconds)}` : "";
+  const phase = task.phase_seconds !== null && task.phase_seconds !== undefined
+    ? `，本阶段${formatDuration(task.phase_seconds)}` : "";
+  return `${task.stage}（${percent}${eta}${phase}）`;
+}
+
+function formatDuration(seconds) {
+  seconds = Math.max(0, Math.round(seconds));
+  if (seconds < 60) return `${seconds}秒`;
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds % 60;
+  return rest ? `${minutes}分${rest}秒` : `${minutes}分钟`;
 }
 
 // ---------------------------------------------------------------- 我的谱

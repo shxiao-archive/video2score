@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import copy
 import json
 import os
 import shutil
@@ -50,7 +49,7 @@ class Options:
     link: str | None = None
     # 乐器："bass" 或 "guitar"（用户选的）。None 是没选：按 TAB 线数猜，6 弦贝斯会被当成吉他。
     instrument: str | None = None
-    # False：截图谱做完就停，不读 TAB、不导出（调用方随后自己调 write_tab_score，比如基准测试要换曲名）。
+    # False：截图谱做完就停，不读 TAB、不导出（调用方随后自己调 write_tab_score，比如基准测试要换曲名、拿读出的小节）。
     tab: bool = True
 
 
@@ -111,7 +110,7 @@ def _rescan_tail(tracker: Tracker, found: Iterable[FrameMeasures]) -> list[Slot]
     if not kept:
         return []
     known = {slot.id for slot in kept}
-    trial = copy.deepcopy(tracker)
+    trial = tracker.trial()
     following: set[int] = set()
     for item in found:
         ids = [slot.id for slot in trial.add(item)]
@@ -282,9 +281,14 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
         "rescued": rescued,
         "jumps": gaps(slots),
     }
-    _finish(job_dir, manifest, slots, options, say)
     if options.debug:
         _write_debug(job_dir, tracker, slots)
+    # 调试输出是最后一个用到追踪观测的：写完就放掉这些整帧大小的图，再到 _finish 里读 TAB。
+    tracker.slots.clear()
+    tracker.transitions.clear()
+    tracker._history.clear()
+    tracker._spacings.clear()
+    _finish(job_dir, manifest, slots, options, say)
 
 
 def _run_pdf(job_dir: Path, manifest: dict[str, Any], pdf: Path, options: Options, say: Callable[[str], None]) -> None:
@@ -353,6 +357,13 @@ def _finish(job_dir: Path, manifest: dict[str, Any], slots: list[Slot], options:
         manifest["artifacts"]["prefix"] = _PREFIX
     manifest["status"] = "captured"
     manifest.pop("pid")
+    # 截图谱和小节图都写好了。读 TAB 用不到槽位观测和排好的图，先放掉，read_job 再从磁盘读自己要的。
+    for slot in slots:
+        slot.observations.clear()
+    cleaned.clear()
+    prefix = None
+    above = None
+    pages = None
     _tab_and_export(job_dir, manifest, options, say)
 
 
@@ -360,6 +371,8 @@ def _tab_and_export(job_dir: Path, manifest: dict[str, Any], options: Options, s
     # 截图谱已经有了：后面哪一步出错都不算整个作业失败，记一句，界面和命令行都会提示。
     if "tab" not in manifest["notation"] or not options.tab:
         return
+    # 读 TAB 时 job_bass、_upscaled 从磁盘读 manifest：先存下抓完小节的状态（仍标进行中，界面不列半成品），和事后重读一致。
+    save_manifest(job_dir, {**manifest, "status": "running", "pid": os.getpid()}, strict=False)
     try:
         say("读 TAB 和节奏……")
         write_tab_score(job_dir, manifest, progress=say)

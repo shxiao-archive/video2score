@@ -4,7 +4,7 @@ python -m video2score bench-pdf                  全部（复用每个视频最�
 python -m video2score bench-pdf --rerun          重新跑视频
 python -m video2score bench-pdf <曲名> <曲名>     只跑这几首（jobs/_user_test 下的文件夹名）
 python -m video2score bench-pdf --pdf            改成从原谱 PDF（GP 导出的矢量谱）转
-python -m video2score bench-pdf --jobs=6         几首同时跑（每首一个进程），输出照旧按曲名顺序
+python -m video2score bench-pdf --jobs=6         几首同时跑（每首一个新进程，内存峰值就是这一首的），输出照旧按曲名顺序
 
 测试集在 jobs/_user_test/<曲名>/：标准答案（MusicXML 优先，.musicxml 或 GP8 导出的 .xml；没有就用 Guitar Pro 导出的原谱 PDF；只有 .gp 时只比小节数），
 加上视频（source-1080.mp4 或 source.mp4；没有的话按 source.txt 里的 B 站链接下载成 source.mp4）。每首的明细写到作业目录的 compare.txt。
@@ -13,6 +13,7 @@ python -m video2score bench-pdf --jobs=6         几首同时跑（每首一个�
 from __future__ import annotations
 
 import os
+import json
 import sys
 import time
 import zipfile
@@ -34,6 +35,37 @@ from video2score.xmldiff import run_diff
 TEST_DIR = JOBS_DIR / "_user_test"
 
 
+class _PhaseTimer:
+    """Collect phase timings from the same progress stream shown by the app."""
+
+    _PHASES = ("取视频", "逐帧找小节", "读小节号", "清洗", "排版", "读 TAB 和节奏", "导出")
+
+    def __init__(self) -> None:
+        self.started = time.perf_counter()
+        self.phase_started = self.started
+        self.phase: str | None = None
+        self.phases: dict[str, float] = {}
+
+    def __call__(self, text: str) -> None:
+        now = time.perf_counter()
+        value = text.strip()
+        phase = next((name for name in self._PHASES if value.startswith(name)), None)
+        if phase is not None and phase != self.phase:
+            if self.phase is not None:
+                self.phases[self.phase] = self.phases.get(self.phase, 0.0) + now - self.phase_started
+            self.phase = phase
+            self.phase_started = now
+
+    def finish(self) -> dict[str, object]:
+        now = time.perf_counter()
+        if self.phase is not None:
+            self.phases[self.phase] = self.phases.get(self.phase, 0.0) + now - self.phase_started
+        return {
+            "seconds": round(now - self.started, 3),
+            "phases": {name: round(value, 3) for name, value in self.phases.items()},
+        }
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     rerun = "--rerun" in args
@@ -51,10 +83,19 @@ def main(argv: list[str] | None = None) -> int:
         if answers:
             songs.append((folder, answers))
     latest = {} if rerun else _latest_jobs()
+    metrics: dict[str, object] = {
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "rerun": rerun,
+        "workers": workers,
+        "songs": {},
+    }
     if workers == 1:
         for folder, answers in songs:
-            print(_one(folder, answers, rerun, latest), flush=True)
+            song_metrics: dict[str, object] = {}
+            print(_one(folder, answers, rerun, latest, song_metrics), flush=True)
+            metrics["songs"][folder.name] = song_metrics
         _report_peaks({os.getpid(): _peak_memory()})
+        _write_metrics(metrics)
         return 0
     # 要下载的视频先在这里一首一首下好；时长最长的先交出去，最后不会只剩一首长的在跑。
     lengths = []
@@ -71,20 +112,23 @@ def main(argv: list[str] | None = None) -> int:
     rows: list[str | None] = [None] * len(songs)
     peaks: dict[int, int | None] = {}
     printed = 0
-    with ProcessPoolExecutor(workers, initializer=_init_worker, initargs=(str(JOBS_DIR),)) as pool:
+    with ProcessPoolExecutor(workers, initializer=_init_worker, initargs=(str(JOBS_DIR),), max_tasks_per_child=1) as pool:
         order = sorted(range(len(songs)), key=lambda index: lengths[index], reverse=True)
         futures = {pool.submit(_one_in_worker, *songs[index], rerun, latest): index for index in order}
         for future in as_completed(futures):
             index = futures[future]
             try:
-                rows[index], pid, peak = future.result()
+                rows[index], pid, peak, song_metrics = future.result()
                 peaks[pid] = peak
+                song_metrics["peak_mb"] = round(peak / 2**20) if peak else None
+                metrics["songs"][songs[index][0].name] = song_metrics
             except Exception as exc:  # 进程整个挂了（比如内存不够被杀）：没跑完的每首都记出错
                 rows[index] = f"{songs[index][0].name}: 出错 {exc!r}"
             while printed < len(rows) and rows[printed] is not None:
                 print(rows[printed], flush=True)
                 printed += 1
     _report_peaks(peaks)
+    _write_metrics(metrics)
     return 0
 
 
@@ -95,32 +139,44 @@ def _init_worker(jobs_dir: str) -> None:
     cv2.setNumThreads(1)
 
 
-def _one_in_worker(folder: Path, answers: list[Path], rerun: bool, latest: dict[str, Path]) -> tuple[str, int, int | None]:
-    return _one(folder, answers, rerun, latest), os.getpid(), _peak_memory()
+def _one_in_worker(folder: Path, answers: list[Path], rerun: bool, latest: dict[str, Path]) -> tuple[str, int, int | None, dict[str, object]]:
+    song_metrics: dict[str, object] = {}
+    return _one(folder, answers, rerun, latest, song_metrics), os.getpid(), _peak_memory(), song_metrics
 
 
-def _one(folder: Path, answers: list[Path], rerun: bool, latest: dict[str, Path]) -> str:
+def _one(
+    folder: Path,
+    answers: list[Path],
+    rerun: bool,
+    latest: dict[str, Path],
+    metrics: dict[str, object] | None = None,
+) -> str:
     """跑一首、和答案比，返回要打印的那几行。"""
     started = time.time()
     try:
         video = _video(folder)
         job_dir = None if rerun else latest.get(str(video.resolve()))
         instrument = _instrument(answers[0])
+        timer = None
         if job_dir is None:
-            # 只做到截图谱：TAB 下面按曲名读一次就够了，不用读两遍。
-            job_dir = run(str(video), Options(instrument=instrument, tab=False), progress=None)
-        # 每次按现在的识别代码重新导出 MusicXML（不用重跑视频），再拿导出的文件和答案比。
+            # 和界面、命令行的步骤一样：先抓小节，再读 TAB（run 里 _tab_and_export 也只调 write_tab_score）。
+            # 读 TAB 放到 run 返回后、同一进程里做：直接拿到读出的小节比结构，不用再读一遍。
+            timer = _PhaseTimer()
+            job_dir = run(str(video), Options(instrument=instrument, tab=False), progress=timer)
+            timer("读 TAB 和节奏……")
+        # 复用作业时也按现在的识别代码重新读 TAB、导出 MusicXML（不用重跑视频）。
         manifest = load_manifest(job_dir)
         manifest.setdefault("artifacts", {})
         manifest["instrument"] = instrument
         try:
-            measures = write_tab_score(job_dir, manifest, title=folder.name)
+            measures = write_tab_score(job_dir, manifest, title=folder.name, progress=timer)
         except Exception as exc:
-            # 和 run 里读 TAB 失败时一样，把原因记进 manifest，这一首照样记为出错。
             manifest["error"] = f"读 TAB 没完成：{exc}"
             save_manifest(job_dir, manifest, strict=False)
             raise
         save_manifest(job_dir, manifest)
+        if metrics is not None:
+            metrics.update(timer.finish() if timer is not None else {"reused": True, "seconds": round(time.time() - started, 3)})
         if answers[0].suffix.lower() == ".gp":
             # 没有读 .gp 的代码，只比小节数：丢没丢小节一眼能看出来。
             bars = f"小节数 答案 {_gp_bars(answers[0])} / 我们 {sum(1 + item.rests_after for item in measures)}"
@@ -152,9 +208,15 @@ def _one(folder: Path, answers: list[Path], rerun: bool, latest: dict[str, Path]
 
 
 def _peak_memory() -> int | None:
-    """本进程到现在为止的内存峰值（字节，Windows 的 PeakWorkingSetSize）。别的系统返回 None。"""
+    """本进程到现在为止的内存峰值。Windows 用 PeakWorkingSetSize，macOS/Linux 用 rusage。"""
     if sys.platform != "win32":
-        return None
+        try:
+            import resource
+
+            value = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+            return value if sys.platform == "darwin" else value * 1024
+        except (ImportError, OSError):
+            return None
     import ctypes
     from ctypes import wintypes
 
@@ -186,7 +248,17 @@ def _report_peaks(peaks: dict[int, int | None]) -> None:
     known = sorted((peak for peak in peaks.values() if peak), reverse=True)
     if known:
         text = "、".join(f"{peak / 2**20:.0f}" for peak in known)
-        print(f"内存峰值（MB，每个进程）：{text}；合计 {sum(known) / 2**20:.0f}", file=sys.stderr, flush=True)
+        print(f"内存峰值（MB，每个进程）：{text}；最大 {known[0] / 2**20:.0f}", file=sys.stderr, flush=True)
+
+
+def _write_metrics(metrics: dict[str, object]) -> Path:
+    """把基准指标写到 jobs/_bench，避免混入作业产物和比较结果。"""
+    folder = JOBS_DIR / "_bench"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"bench-metrics-{time.strftime('%Y%m%d-%H%M%S')}.json"
+    path.write_text(json.dumps(metrics, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"指标：{path}", file=sys.stderr, flush=True)
+    return path
 
 
 def _pdf_bench(wanted: set[str]) -> int:
