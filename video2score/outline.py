@@ -21,10 +21,9 @@ from video2score import reference as ref
 _GRID = 32
 _MATCH = 0.8  # 重合度至少这么多才算认出
 _EM = 4 * ref._GP_GAP  # 正常字号：1 em = 4 个线距
-_TAB_CLEFS = (0xE06D, 0xE06E)
 _CODES = sorted(
     {
-        *ref._HEADS, *ref._RESTS, *ref._FLAGS, ref._DOT, *ref._TIME_DIGITS, *ref._CLEFS, *_TAB_CLEFS,
+        *ref._HEADS, *ref._RESTS, *ref._FLAGS, ref._DOT, *ref._TIME_DIGITS, *ref._CLEFS, *ref._TAB_CLEFS,
         ref._FLAT, ref._NATURAL, ref._SHARP, *ref._ARTICULATIONS, ref._REPEAT_DOT, *ref._VIBRATO, ref._BEND_ARROW,
         *ref._TEMPO_NOTES, *range(ref._STRING_1, ref._STRING_1 + 7),
         # 读谱用不上、但谱上常见的也认出来（拍号的括号和加号、文字里的音符、变音记号、力度、指法），免得被当成形状相近的别的字形。

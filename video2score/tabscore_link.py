@@ -117,7 +117,8 @@ def _repair_pairs(measures: list[ScoreMeasure]) -> None:
         if measure.rests_after:
             previous = None
     for start, _stop, name in _PAIRS:
-        if start in opened:
+        # 揉弦在 _link_vibrato 里已配好终点，还开着只能是全曲最后一个音：照留，GP 只认起点。
+        if start in opened and start != "vibrato-start":
             where, note = opened[start]
             note.marks.discard(start)
             where.issues.append(f"{name}只有起点，去掉了")

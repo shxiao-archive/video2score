@@ -91,7 +91,11 @@ def write_review(job_dir: Path, out: Path | None = None) -> list[Path]:
     listed = json.loads((job_dir / "tab_issues.json").read_text(encoding="utf-8"))
     score = job_dir / "score.musicxml"
     measures = _read(score, False) if score.is_file() else {}
-    out = out or job_dir / "review"
+    if out is None:
+        out = job_dir / "review"
+        # 默认目录只放核对图：上次的先清掉，免得已经修好的小节还留着图。--out 指的目录不动。
+        for old in out.glob("*.png"):
+            old.unlink()
     font = _font()
     written = []
     for item in listed:

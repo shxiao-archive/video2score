@@ -402,7 +402,8 @@ def check_musicxml(path: Path) -> list[tuple[str, str]]:
                 open_ties.update({_tie_key(note, role): number for note in sounding if "start" in note.features["tie"]})
                 played = {note.features["string"] for note in sounding if note.features["string"] is not None}
                 marks = [item for note in event for item in note.features["spans"]]
-                for tag, kind, span in sorted(marks, key=lambda item: item[1] != "stop"):
+                # 同一个音上：连音括号先起后收（单音连音），其他记号先收旧的再起新的。
+                for tag, kind, span in sorted(marks, key=lambda item: item[1] != ("start" if item[0] == "tuplet" else "stop")):
                     key = (tag, span)
                     if kind == "stop":
                         if key not in open_spans:
@@ -437,6 +438,8 @@ def check_musicxml(path: Path) -> list[tuple[str, str]]:
             problems.append((where, f"{label[role]}延音起点后面没有同弦同品的终点（{_key_text(key)}）"))
     for role, open_spans in spans.items():
         for (tag, _span), (where, _strings) in open_spans.items():
+            if tag == "wavy-line":
+                continue  # 全曲最后一个音的揉弦只写起点
             problems.append((where, f"{label[role]}{_SPAN_NAMES[tag]}起点没有收尾"))
     if gaps:
         # 五线谱比 TAB 高几个八度看写法（贝斯、吉他记谱高八度）；整首应当一样。

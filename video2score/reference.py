@@ -31,6 +31,7 @@ _FLAGS = {0xE240: 1, 0xE241: 1, 0xE242: 2, 0xE243: 2, 0xE244: 3, 0xE245: 3}
 _DOT = 0xE1E7
 _TIME_DIGITS = range(0xE080, 0xE08A)
 _CLEFS = {0xE050, 0xE052, 0xE062}  # 高音谱号、低八度高音谱号、低音谱号
+_TAB_CLEFS = (0xE06D, 0xE06E)  # 六弦、四弦 TAB 谱号
 _FLAT, _NATURAL, _SHARP = 0xE260, 0xE261, 0xE262
 # 谱面上下的演奏记号（朝上、朝下各一个码位）。
 _ARTICULATIONS = {

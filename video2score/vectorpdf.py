@@ -18,7 +18,7 @@ def is_vector_score(path: Path) -> bool:
     """首页有 SMuFL 的谱号（TAB 谱号不算；轮廓画的也认）、线条里找得到五线谱：按矢量谱读。只有 TAB 的谱不收。"""
     import pymupdf
 
-    from video2score.reference import _page, _systems
+    from video2score.reference import _TAB_CLEFS, _page, _systems
 
     with pymupdf.open(path) as document:
         if not len(document):
@@ -27,9 +27,6 @@ def is_vector_score(path: Path) -> bool:
     if not any(0xE050 <= g.code <= 0xE07F and g.code not in _TAB_CLEFS for g in glyphs):
         return False
     return any(system.staff is not None for system in _systems(drawings))
-
-
-_TAB_CLEFS = (0xE06D, 0xE06E)  # 六弦、四弦 TAB 谱号
 
 
 def score_measures(measures: list[RefMeasure]) -> list[ScoreMeasure]:
