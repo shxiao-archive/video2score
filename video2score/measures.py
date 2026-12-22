@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 
 from video2score.frames import Frame, inverted, score_box
-from video2score.staff import System, chroma, find_systems
+from video2score.staff import Staff, System, chroma, find_systems
 
 # 小节上下各留几个线距：上面是小节号、高音和演奏记号，下面是 TAB 下方的节奏符干。
 PAD_ABOVE = 6.0
@@ -65,7 +65,7 @@ class Measure:
     # 合成时彩色像素不算这一帧看到了，交给别的帧；每帧都是彩色的地方才用这里的值。
     tinted: np.ndarray | None = field(repr=False, default=None)
     # 谱行第一小节才有：它左边那一段（竖排的乐器名、TAB 左边的调弦字母）。
-    # 和 darkness 同样的行，宽 PREFIX_WIDTH 个线距，右端贴着 darkness 的左端。别的小节是 None。
+    # 和 darkness 同样的行，宽 PREFIX_WIDTH（或 PREFIX_WIDTH_CUT）个线距，右端贴着 darkness 的左端。别的小节是 None。
     prefix: np.ndarray | None = field(repr=False, default=None)
     # 谱行第一小节才有：横跨小节图上沿的一条（见 ABOVE_EXTRA），印得高的速度记号在这里是完整的。宽和 darkness 一样。
     above: np.ndarray | None = field(repr=False, default=None)
@@ -89,6 +89,8 @@ class Measure:
 _MARGIN = 3
 # 谱行开头左边截多宽（线距）：乐器名、调弦字母在这里面。
 PREFIX_WIDTH = 10.0
+# 谱线一直通到画面左边（谱号被裁在画面外，左边只剩调号、拍号）时截这么宽：七个升号加两位数的拍号。
+PREFIX_WIDTH_CUT = 16.0
 
 
 @dataclass
@@ -129,9 +131,10 @@ def frame_measures(
     if page and len(systems) > 1:
         # 整页视图每一行谱的结构都一样（比如五线谱 + TAB）。最上、最下那行线数比别的行少，是被画面边沿切掉了一截
         # （只露出五线谱或只露出 TAB，符干还会被当成小节线），这一帧不收，等它整行出现。
+        # 切掉一截的 TAB 和窗口边框线凑成一组时，这一行会拆成两截：从两头往里去，直到完整的一行。
         lines = [sum(staff.count for staff in system.staves) for system in systems]
-        ends = {0, len(systems) - 1}
-        systems = [system for index, system in enumerate(systems) if index not in ends or lines[index] == max(lines)]
+        whole = [index for index, count in enumerate(lines) if count == max(lines)]
+        systems = systems[whole[0] : whole[-1] + 1]
     if not systems:
         return None
     darkness, tinted = darkness_map(crop, with_tinted=True, gray=gray, color=color)
@@ -359,7 +362,8 @@ def _system_measures(
         measure.darkness = patch
         if not found:
             # 谱行第一小节（开头那段谱线太短、不算小节时，是第二段）左边：乐器名、调弦字母（和只有谱头的那一段）。
-            measure.prefix = _prefix_patch(darkness, box, (ox, oy), (lo, hi), height, spacing, head_left)
+            reach = PREFIX_WIDTH if head_left is not None or _lines_start_at(darkness, measure, box) else PREFIX_WIDTH_CUT
+            measure.prefix = _prefix_patch(darkness, box, (ox, oy), (lo, hi), height, spacing, head_left, reach)
             measure.above = _above_patch(darkness, box, (ox, oy), upper, (cx0, cx1), width, spacing)
         colored = None if tinted is None else tinted[lo - dy : hi - dy, cx0 - dx : cx1 - dx]
         # 一点彩色都没有就不存（合成时 None 和全 0 一样）：多数小节省下一块和 darkness 一样大的图，追踪时攒的观测里全是它。
@@ -433,7 +437,8 @@ def _clef_edge(system: System, darkness: np.ndarray) -> list[int]:
     """谱线一直通到画面左边缘、紧贴着边缘就是谱号时（视频把谱行开头的竖线裁在了画面外），画面边缘当这一行的左边界：
     返回要补在最前面的那条“小节线”（darkness 的列），不是这种情况返回空。横向滚动的谱只有全曲开头印谱号，
     别处被画面边缘截断的小节开头不会是谱号。被截断的一串连杠音符、画面边上的装饰花纹也又宽又高，像谱号：
-    有 TAB 时 TAB 开头还要有竖着叠起来的三个字母（窄而高）才算。"""
+    有 TAB 时 TAB 开头还要有竖着叠起来的三个字母（窄而高）才算。
+    谱号也被裁掉、画面边上直接是调号的见 _key_edge。"""
     from video2score.header import _clef_end, _height, _segments
 
     if system.left > 3 or not system.bars or len(system.staves) not in (1, 2):
@@ -444,19 +449,40 @@ def _clef_edge(system: System, darkness: np.ndarray) -> list[int]:
     image = 255 - darkness
     staff, *tab = sorted(system.staves, key=lambda item: item.top)
     if _clef_end(image, list(staff.lines), staff.spacing, left, system.bars[0]) is None:
-        return []
+        return _key_edge(image, staff, left, system.bars[0])
     if tab:
         sp = tab[0].spacing
         top, bottom = int(max(0, tab[0].lines[0] - 0.5 * sp)), int(tab[0].lines[-1] + 0.5 * sp)
         ink = (image[top:bottom, left : left + int(4 * sp)] < 128).astype(np.uint8)
         ink = cv2.subtract(ink, cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, max(5, int(round(1.5 * sp)))), np.uint8)))
         segments = _segments(ink.sum(axis=0) > 0, max(1, int(round(0.3 * sp))))
-        if not segments:
-            return []
-        a, b = segments[0]
-        if a > 1.5 * sp or b - a > 1.3 * sp or _height(ink[:, a:b]) < 2.0 * sp:
-            return []
+        a, b = segments[0] if segments else (0, 0)
+        if not segments or a > 1.5 * sp or b - a > 1.3 * sp or _height(ink[:, a:b]) < 2.0 * sp:
+            return _key_edge(image, staff, left, system.bars[0])
     return [left]
+
+
+def _key_edge(image: np.ndarray, staff: Staff, left: int, right: int) -> list[int]:
+    """谱号被裁在画面外，画面左边直接是调号加拍号（两样都读得出才算，行中很少同时换调换拍）：左边界取第一个升降号前半个线距，
+    滚动时小节宽度才不变。拍号到小节线不足一个半线距的只有谱头（后面紧跟反复线），留给前缀图。"""
+    from video2score.header import key_signature
+    from video2score.tabrhythm import time_signature
+
+    spacing, lines = staff.spacing, list(staff.lines)
+    ink = (image <= 145).astype(np.uint8)
+    rows = ink[max(0, int(lines[0] - spacing)) : int(lines[-1] + spacing) + 1, left:right]
+    symbols = cv2.subtract(rows, cv2.morphologyEx(rows, cv2.MORPH_OPEN, np.ones((1, max(5, int(round(1.5 * spacing)))), np.uint8)))
+    tall = np.flatnonzero(symbols.sum(axis=0) >= spacing)
+    if not tall.size:
+        return []
+    edge = left + int(tall[0]) - int(round(0.5 * spacing))
+    if edge < left:
+        return []
+    key = next((found for bass in (True, False) if (found := key_signature(image, lines, spacing, edge, right, bass)) is not None), None)
+    if key is None or key[0] == 0:
+        return []
+    meter, span = time_signature(ink, staff, (key[1], right), reach=6.0, tall=1.0)
+    return [edge] if meter is not None and right - span[1] >= 1.5 * spacing else []
 
 
 def _above_patch(
@@ -491,13 +517,14 @@ def _prefix_patch(
     height: int,
     spacing: float,
     head_left: int | None = None,
+    reach: float = PREFIX_WIDTH,
 ) -> np.ndarray:
-    """谱行开头左边那一段：小节图左端（整帧坐标 origin）往左 PREFIX_WIDTH 个线距，行和小节图对齐，截到谱面框边为止。
-    head_left：谱行开头只有谱头的那一段的左小节线，从它再往左 PREFIX_WIDTH 个线距截起。"""
+    """谱行开头左边那一段：小节图左端（整帧坐标 origin）往左 reach 个线距，行和小节图对齐，截到谱面框边为止。
+    head_left：谱行开头只有谱头的那一段的左小节线，从它再往左 reach 个线距截起。"""
     dx, dy = box[0], box[1]
     ox, oy = origin
     lo, hi = rows
-    width = int(round(PREFIX_WIDTH * spacing)) + (ox - head_left if head_left is not None else 0)
+    width = int(round(reach * spacing)) + (ox - head_left if head_left is not None else 0)
     patch = np.zeros((height, width), np.uint8)
     x0, x1 = max(ox - width, dx), ox
     if x1 > x0:

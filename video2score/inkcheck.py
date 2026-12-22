@@ -100,17 +100,19 @@ def _without_lines(mask: np.ndarray, spacing: float) -> np.ndarray:
     return cv2.subtract(solid, lines) > 0
 
 
-def tab_digit_ink(clean: np.ndarray, geo, start: int | None = None) -> int:
+def tab_digit_ink(clean: np.ndarray, geo, start: int | None = None, repeats: tuple[bool, bool] = (False, False)) -> int:
     """TAB 线之间像数字的墨迹有几块（去掉谱线；行首谱号、调号、拍号从 start 往后才算）。没有 TAB 就是 0。
 
     给“整小节休止但 TAB 上有墨迹”的提醒用：48 首统计里，这样的小节 3 个有 2 个真漏了音。
+    repeats：左、右小节线是不是反复记号。它的圆点也印在 TAB 上，有数字那么大：那一头多让开一个线距。
     """
     tabs = [ys for ys, is_tab in geo.groups if is_tab]
     if not tabs:
         return 0
     spacing, ys = geo.spacing, tabs[-1]
     y0, y1 = max(0, int(ys[0] - 0.6 * spacing)), min(clean.shape[0], int(ys[-1] + 0.6 * spacing) + 1)
-    x0, x1 = int(max(geo.left, start or geo.left) + 0.6 * spacing), int(geo.right - 0.6 * spacing)
+    near_left, near_right = (1.6 if repeat else 0.6 for repeat in repeats)
+    x0, x1 = int(max(geo.left + near_left * spacing, (start or 0) + 0.6 * spacing)), int(geo.right - near_right * spacing)
     if x1 <= x0 or y1 <= y0:
         return 0
     mask = np.zeros(clean.shape, bool)

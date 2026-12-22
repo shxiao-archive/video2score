@@ -123,6 +123,8 @@ class Tracker:
         self._history: list[tuple[FrameMeasures, list[Slot], tuple[float, float] | None]] = []
         self._spacings: list[float] = []
         self._next_id = 0
+        # 每帧每行里左右紧挨着的几格（槽位 id，从左到右），一样的只记一次。号一格加一，order 拿它给读不出号的格定号。
+        self.rows: set[tuple[int, ...]] = set()
         # 读过的号：号那块逐字节一样时结果也一样（画面停着时常见），只记号和把握。
         self._readings: dict[bytes, tuple[int, float] | None] = {}
 
@@ -167,6 +169,8 @@ class Tracker:
             Transition(current.frame.seconds, kind, offset, matched, added)
         )
         final = [slot for slot in assigned if slot is not None]
+        if not glimpse:
+            self.rows.update(_touching(measures, final))
         for measure, slot in zip(measures, final):
             if glimpse and slot.seen and not slot.glimpsed:
                 slot.seen += 1
@@ -320,6 +324,19 @@ class Tracker:
         for k in range(span):
             assigned[k] = tail[start + k]
         return assigned
+
+
+def _touching(measures: list[Measure], slots: list[Slot]) -> list[tuple[int, ...]]:
+    """这一帧里同一行、前一格的右边就是后一格的左边的，连成一串。"""
+    runs: list[list[int]] = []
+    before: Measure | None = None
+    for measure, slot in zip(measures, slots):
+        if before is not None and (before.row, before.right) == (measure.row, measure.left):
+            runs[-1].append(slot.id)
+        else:
+            runs.append([slot.id])
+        before = measure
+    return [tuple(run) for run in runs if len(run) > 1]
 
 
 def _match_motion(

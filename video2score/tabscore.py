@@ -21,13 +21,14 @@ from video2score.images import read_gray
 from video2score.header import key_signature
 from video2score.inkcheck import tab_digit_ink
 from video2score.measures import ABOVE_EXTRA
-from video2score.rhythm import BASE, Event, dashed_stem_event, fermatas, read_staff_rhythm, staff5, stem_event, whole_event
+from video2score.rhythm import BASE, Event, dashed_stem_event, fermatas, has_accidental, read_staff_rhythm, staff5, stem_event, whole_event
 from video2score.tab import (
     Bank,
     FretNote,
     Onset,
     adapted_tab_bank,
     bass_attacks,
+    legato_letters,
     bends,
     fill_frets,
     mark_arcs,
@@ -79,6 +80,7 @@ def score_marks(job_dir: Path) -> Marks:
     """读乐谱开头的调弦字母（measures/prefix.png）、第一小节行首的调号、上方的速度。
 
     谱号、调号单独一段印在反复线前面时，这一段并在前缀图里（measures._header_only），调号从前缀图读。
+    谱号被裁在画面外、前缀图里只剩调号的，两个以上升降号才认（没有谱号作证，一个可能是乐器名的笔画）。
     """
     from video2score.clean import CleanMeasure
     from video2score.header import _header_end, key_fifths
@@ -120,7 +122,9 @@ def score_marks(job_dir: Path) -> Marks:
         image = read_gray(job_dir / record["image"])
         if image is not None:
             heads.append(clean_measure(image, record, int(record["bars"][0]), int(record["bars"][1])))
-    found = key_signature(prefix, list(staff.lines), staff.spacing, start, prefix.shape[1], marks.bass is not False) if head is not None else None
+    found = key_signature(prefix, list(staff.lines), staff.spacing, start, prefix.shape[1], marks.bass is not False) if start is not None else None
+    if head is None and found is not None and abs(found[0]) < 2:
+        found = None
     if found is not None:
         marks.key = found[0]
     elif heads:
@@ -139,6 +143,16 @@ def score_marks(job_dir: Path) -> Marks:
         tempos = [found] if found is not None else []
     marks.tempo = Counter(tempos).most_common(1)[0][0] if tempos else None
     return marks
+
+
+def _prefix_meter(job_dir: Path, record: dict) -> Fraction | None:
+    """第一小节左边前缀图里印的拍号：谱头单独一段印在反复线前面，或者谱号被裁在画面外。"""
+    path = job_dir / "measures" / "prefix.png"
+    image, staff = read_gray(path) if path.is_file() else None, staff5(record)
+    start = _staff_start(image, list(staff.lines), staff.spacing) if image is not None and staff is not None else None
+    if start is None:
+        return None
+    return time_signature((255 - image >= 110).astype(np.uint8), staff, (start, image.shape[1]), reach=image.shape[1] / staff.spacing, tall=1.0)[0]
 
 
 def _staff_start(image: np.ndarray, lines: list[float], spacing: float) -> int | None:
@@ -180,6 +194,9 @@ def read_job(job_dir: Path, progress: Callable[[str], None] | None = None, marks
         if index % 10 == 0:
             say(f"读 TAB 和节奏 {index}/{len(loaded)}……")
         candidates.append(_read_measure(record, images, tab, staff, bank, clean, start, thick, opening, bass))
+    if candidates and all(measure.signature is None for _votes, measure in candidates[0]) and (printed := _prefix_meter(job_dir, library[0])):
+        for _votes, measure in candidates[0]:
+            measure.signature, measure.new_meter = printed, True
     measures = _choose(candidates)
     for index, (measure, (record, images, tab, staff, clean)) in enumerate(zip(measures, loaded)):
         measure.seconds, measure.seen = record.get("first_seconds"), int(record.get("seen") or 0)
@@ -228,7 +245,7 @@ def read_job(job_dir: Path, progress: Callable[[str], None] | None = None, marks
         ink = (255.0 - clean.astype(np.float32)) / 255.0
         rests.append(has_multirest(ink, geo))
         similes.append(simile_mark(ink, geo))
-        if not rests[-1] and not similes[-1] and all(note.rest or not note.frets for note in measure.notes) and tab_digit_ink(clean, geo, start):
+        if not rests[-1] and not similes[-1] and all(note.rest or not note.frets for note in measure.notes) and tab_digit_ink(clean, geo, start, (measure.repeat_start, bool(measure.repeat_times))):
             measure.issues.append("整小节写成休止，但 TAB 上有像数字的墨迹：可能漏了音，请核对")
     _copy_similes(measures, similes)
     _expand_multirests(measures, library, digits, rests)
@@ -332,6 +349,16 @@ def _upscaled(job_dir: Path) -> bool:
     return float(mode.get("scale", 1.0)) > 1.0
 
 
+def _voted_stem(frames: list[np.ndarray], staff, bars: tuple[int, int], x: float, limit: tuple[float, float]) -> Event | None:
+    """参考帧（第一张）上有符干时每帧都量，取多数帧的读法：背景里的暗影只在一两帧里压着符尾，时值和符头高度都会量错。一样多时信参考帧。"""
+    first = stem_event(frames[0], staff, bars, x, limit)
+    if first is None:
+        return None
+    found = [first] + [event for frame in frames[1:] if (event := stem_event(frame, staff, bars, x, limit)) is not None]
+    votes = Counter((event.duration, event.stem_up) for event in found)
+    return max(found, key=lambda event: votes[event.duration, event.stem_up])
+
+
 def _read_measure(
     record: dict,
     images: list[np.ndarray],
@@ -364,6 +391,8 @@ def _read_measure(
     if clean is not None and clean.shape == image.shape:
         # 参考帧被背景盖住时 "sl."、弧线常看不出来：清洗图（逐像素投票合成）上再找一遍，只补不删。
         mark_arcs(clean, tab, frets, bars=(bars[0], bars[-1]))
+    letters = [bass_attacks(frame, tab, (bars[0], bars[-1])) for frame in images + ([clean] if clean is not None and clean.shape == image.shape else [])]
+    legato_letters(frets, letters, tab.spacing)
     groups = onsets(frets, tab.spacing)
     if staff is None:
         # 纯 TAB（Guitar Pro 那种）：节奏记号画在 TAB 下面。
@@ -371,7 +400,6 @@ def _read_measure(
         # TAB 上方的记号（揉弦、推弦、拍勾弦字母、跳音点）和五线谱 + TAB 时一样按帧投票，清洗图也算一帧。
         frames = images + ([clean] if clean is not None and clean.shape == image.shape else [])
         trusted = len(frames) > len(images)
-        letters = [bass_attacks(frame, tab, (bars[0], bars[-1])) for frame in frames]
         waves = [vibratos(frame, tab, (bars[0], bars[-1])) for frame in frames]
         dots = [[(x, "staccato") for x in staccato_dots(frame, tab, (bars[0], bars[-1]))] for frame in frames]
         arrows = _vote_bends([bends(frame, tab, bank, (bars[0], bars[-1])) for frame in frames], tab.spacing)
@@ -390,8 +418,10 @@ def _read_measure(
     # 五线谱开头的拍号：两个粗体数字常被当成空心符头（全音符）。读出来了才用，读不出的多半不是拍号。
     # 几帧各读一遍，一半以上的帧读出同一个拍号才用。
     readings = [time_signature(((255 - frame) >= 110).astype(np.uint8), staff, bars, reach=9.0, tall=1.0) for frame in images]
-    if all(found is None for found, _span in readings) and _header_end_of(record, image) is not None:
-        # 行首小节的拍号在谱号、调号后面（四个升号以后离小节线快 10 个线距）：放远一些再找一次。
+    if all(found is None for found, _span in readings) and (
+        _header_end_of(record, image) is not None or key_signature(image, list(staff.lines), staff.spacing, bars[0], bars[-1], bass) is not None
+    ):
+        # 行首小节的拍号在谱号、调号后面（四个升号以后离小节线快 10 个线距；谱号可能被裁在画面外）：放远一些再找一次。
         readings = [time_signature(((255 - frame) >= 110).astype(np.uint8), staff, bars, reach=13.0, tall=1.0) for frame in images]
     meters = [found for found, _span in readings]
     votes_for = [found for found in meters if found is not None and found <= Fraction(7, 4)]
@@ -440,12 +470,12 @@ def _read_measure(
                 near = [next((value for x, value in frame if abs(x - event.x) < 0.5 * staff.spacing), None) for frame in marked]
                 seen = [value for value in near if value]
                 setattr(event, attribute, Counter(seen).most_common(1)[0][0] if len(seen) * 2 > len(results) else absent)
-    letters = [bass_attacks(frame, tab, (bars[0], bars[-1])) for frame in frames]
     waves = [vibratos(frame, tab, (bars[0], bars[-1])) for frame in frames]
     holds = [fermatas(frame, staff, (bars[0], bars[-1])) for frame in frames]
     ceiling = staff.bottom + 0.6 * staff.spacing
     arrows = _vote_bends([bends(frame, tab, bank, (bars[0], bars[-1]), ceiling) for frame in frames], tab.spacing)
     out = []
+    direct: dict[int, int] = {}  # 每种读法有几处 TAB 上的音直接认出了符头
     for votes, events in _distinct(results, lambda found: tuple((e.duration, e.rest) for e in found), positions=lambda found: [e.x for e in found]):
         if meter is not None and span is not None:
             events = [event for event in events if not span[0] - margin <= event.x <= span[1] + margin]
@@ -459,8 +489,11 @@ def _read_measure(
             if bent is not None:
                 events = [event for event in events if not (event.rest and bent < event.x <= tip + 0.5 * staff.spacing)]
         notes, issues = _pair(
-            events, groups, tab.spacing, staff, lambda x: stem_event(image, staff, bars, x, limit) or whole_event(image, staff, x, limit) or dashed_stem_event(image, staff, bars, x, limit), reserve
+            events, groups, tab.spacing, staff, lambda x: _voted_stem(frames, staff, bars, x, limit) or whole_event(image, staff, x, reach) or dashed_stem_event(image, staff, bars, x, limit), reserve
         )
+        for note in notes:
+            if note.frets and note.x is not None and note.staff_y is not None and all(fret.dead for fret in note.frets):
+                note.altered = sum(has_accidental(frame, staff, note.x, staff.top + note.staff_y * staff.spacing) for frame in frames) * 2 > len(frames)
         _slide_owners(image, staff, notes)
         _tie_arcs(frames, staff, notes)
         _attacks(notes, letters, tab.spacing, trusted=letters[-1] if len(frames) > len(images) else None)
@@ -471,7 +504,22 @@ def _read_measure(
         measure.signature, measure.new_meter = meter, meter is not None
         measure.fifths = key[0] if key is not None else None
         measure.bends = [(x, amount, tab.spacing) for x, amount in arrows]
+        direct[id(measure)] = sum(any(not event.rest and abs(event.x - group.x) <= 0.5 * tab.spacing for event in events) for group in groups)
         out.append((votes, measure))
+    # 闷音的 X 在选中的那种读法里没量出高度时，用别的读法量到的。
+    for _votes, measure in out:
+        for note in measure.notes:
+            if note.staff_y is None and note.x is not None and note.frets and all(fret.dead for fret in note.frets):
+                same = [
+                    other
+                    for _count, item in out
+                    for other in item.notes
+                    if other.staff_y is not None and other.x is not None and abs(other.x - note.x) < 0.5 * staff.spacing and other.frets and other.frets[0].dead
+                ]
+                if same:
+                    note.staff_y, note.altered = same[0].staff_y, same[0].altered
+    # 票数一样多时先用认出符头多的那种（靠 TAB 位置补出来的音不知道符杠连着谁）；还一样就信参考帧。
+    out.sort(key=lambda item: -direct[id(item[1])])
     return out
 
 
@@ -707,7 +755,7 @@ def _notes_from_heads(measures: list[ScoreMeasure], marks: Marks) -> None:
             before = previous_sounding.get(id(note))
             if before is not None and any(mark.startswith("bend-") for mark in before.marks):
                 note.rest, note.placeholder = False, False
-                note.frets = [replace(fret, paren=True, slide=None, slide_next=False) for fret in before.frets]
+                note.frets = [replace(fret, paren=True, slide=None, slide_next=False, slide_in=None) for fret in before.frets]
                 note.tie_from_previous, before.tie_to_next = True, True
                 note.kind = note.kind if note.kind else _kind(note.duration)
                 continue
@@ -724,7 +772,7 @@ def _notes_from_heads(measures: list[ScoreMeasure], marks: Marks) -> None:
                 # 五线谱上看到了延音弧线、和前一个音一样高：是前一个音的延音（前一个音自己可能也是刚按符头补的）。
                 note.rest, note.placeholder = False, False
                 note.frets = [
-                    replace(fret, paren=True, slide=None, slide_next=False, slide_x=None, arc=None, arc_next=False, slur_next=False, legato=False)
+                    replace(fret, paren=True, slide=None, slide_next=False, slide_in=None, slide_x=None, arc=None, arc_next=False, slur_next=False, legato=False)
                     for fret in prior.frets
                 ]
                 note.tie_from_previous, prior.tie_to_next = True, True

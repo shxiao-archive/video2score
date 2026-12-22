@@ -126,19 +126,24 @@ def _crop(glyph: _Glyph, x0: int, x1: int) -> _Glyph | None:
     return _Glyph(left, top, left + part.shape[1], top + part.shape[0], part, glyph.string)
 
 
-def _split_slash(glyph: _Glyph, region: np.ndarray, bank: Bank) -> list[tuple[_Glyph, str | None, float, np.ndarray]] | None:
-    """一块切成左右两半：一半是一笔斜线、另一半认得出数字（相关值 0.7 以上）。斜线在左右都试。"""
+def _split_slash(glyph: _Glyph, region: np.ndarray, bank: Bank, tall: float = 0.0) -> list[tuple[_Glyph, str | None, float, np.ndarray]] | None:
+    """一块切成左右两半：一半是一笔斜线、另一半认得出数字（相关值 0.7 以上）。斜线在左右都试。
+    tall：数字那一半至少这么高（一道斜线切下的半截只有半个字高，会被认成 1），而且要认得很准（0.85 以上）。给了它，
+    斜线那一半也可以是弦线抹剩的矮残段（不到半个数字高、又细，看不出是一笔）；4 的左半截有七成高，不会当成残段。"""
     best = None
     for cut in range(int(0.3 * glyph.width), int(0.7 * glyph.width) + 1):
         left, right = _crop(glyph, 0, cut), _crop(glyph, cut, glyph.width)
         if left is None or right is None:
             continue
         for slash_part, digit_part, slash_first in ((left, right, True), (right, left, False)):
-            direction = _slash_direction(slash_part) if _single_stroke(slash_part) else None
+            if digit_part.height < tall:
+                continue
+            stub = slash_part.height < 0.5 * tall and int(slash_part.mask.sum(axis=0).max()) <= 0.35 * tall
+            direction = _slash_direction(slash_part) if stub or _single_stroke(slash_part) else None
             if direction is None:
                 continue
             label, score, canvas = _read_glyph(digit_part, region, bank)
-            if label is None or not label.isdigit() or score < 0.7:
+            if label is None or not label.isdigit() or score < (0.85 if tall else 0.7):
                 continue
             if best is None or score > best[0]:
                 slash_item = (slash_part, direction, 0.0, np.zeros((20, 12), np.float32))
@@ -168,6 +173,36 @@ def _largest_part(glyph: _Glyph) -> _Glyph | None:
     x, y, w, h, _area = (int(value) for value in stats[index])
     part = labels[y : y + h, x : x + w] == index
     return _Glyph(glyph.x0 + x, glyph.y0 + y, glyph.x0 + x + w, glyph.y0 + y + h, part, glyph.string)
+
+
+def _join_slash(group: list[_Glyph], typical: float) -> list[_Glyph]:
+    """斜线穿过弦线的地方跟着弦线被抹掉，断成一高一低两截（各不到七成字高）：两截斜的方向一样、首尾挨着的拼回一道。"""
+    out: list[_Glyph] = []
+    for glyph in group:
+        before = out[-1] if out else None
+        if before is not None and max(before.height, glyph.height) < 0.7 * typical and -0.15 * typical <= glyph.x0 - before.x1 <= 0.15 * typical:
+            slash = _slash_direction(glyph)
+            top, bottom = min(before.y0, glyph.y0), max(before.y1, glyph.y1)
+            rising = glyph.y1 < before.y1 and glyph.y0 < before.y0
+            falling = glyph.y1 > before.y1 and glyph.y0 > before.y0
+            if slash is not None and slash == _slash_direction(before) and (rising if slash == "/" else falling) and bottom - top <= 1.2 * typical:
+                mask = np.zeros((bottom - top, glyph.x1 - before.x0), bool)
+                for part in (before, glyph):
+                    mask[part.y0 - top : part.y1 - top, part.x0 - before.x0 : part.x1 - before.x0] |= part.mask
+                out[-1] = _Glyph(before.x0, top, glyph.x1, bottom, mask, glyph.string)
+                continue
+        out.append(glyph)
+    return out
+
+
+def _without_tails(glyph: _Glyph, typical: float) -> _Glyph | None:
+    """字的一边或两边拖着一截细尾巴（两音之间的斜线末端碰到了数字）：竖着只有三分之一个字高的列从两头裁掉。没有可裁的返回 None。"""
+    rows = np.arange(glyph.height)[:, None]
+    tall = np.where(glyph.mask, rows, -1).max(axis=0) - np.where(glyph.mask, rows, glyph.height).min(axis=0) + 1
+    columns = np.flatnonzero(tall > 0.35 * typical)
+    if columns.size == 0 or (columns[0] == 0 and columns[-1] == glyph.width - 1):
+        return None
+    return _crop(glyph, int(columns[0]), int(columns[-1]) + 1)
 
 
 def _arc_side(glyph: _Glyph, digit: _Glyph) -> str:
@@ -293,6 +328,15 @@ def _read_glyph(glyph: _Glyph, region: np.ndarray, bank: Bank) -> tuple[str | No
             if label2 is not None and score2 >= MIN_SCORE and margin2 >= MIN_MARGIN and score2 > score:
                 return label2, score2, canvas2
     if label is None or score < MIN_SCORE or margin < MIN_MARGIN:
+        # 还认不出：顶上搭着弧线的尾巴，字框高出一行，也会整体错开。去掉上下边上只有一两个像素的行，认得很准才用。
+        rows = np.flatnonzero(glyph.mask.sum(axis=1) > max(1, int(0.08 * glyph.height)))
+        if rows.size and rows[-1] - rows[0] + 1 < glyph.height:
+            y0, y1 = int(rows[0]), int(rows[-1]) + 1
+            part = _Glyph(glyph.x0, glyph.y0 + y0, glyph.x1, glyph.y0 + y1, glyph.mask[y0:y1], glyph.string)
+            canvas3 = fit_gray(np.where(part.mask, region[part.y0 : part.y1, part.x0 : part.x1], 0))
+            label3, score3, margin3 = classify(canvas3, bank, narrow=_narrow(part))
+            if label3 is not None and label3.isdigit() and score3 >= 0.85 and margin3 >= MIN_MARGIN:
+                return label3, score3, canvas3
         return None, score, canvas
     return label, score, canvas
 

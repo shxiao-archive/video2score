@@ -8,12 +8,15 @@ from __future__ import annotations
 import bisect
 import itertools
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 import numpy as np
 
 from video2score.measures import Measure, loosely_same, same_measure
 from video2score.ocr import Bank, Reading, adapted_bank, generic_bank, read_measure
+from video2score.tabrhythm import multirest_digits, read_multirest
+from video2score.tidy import rest_bar
 from video2score.track import MAX_OBSERVATIONS, Slot
 
 # 挪动位置、合并槽位这类动作，只用这么有把握的号。
@@ -38,23 +41,26 @@ class Summary:
     cleared: int
 
 
-def arrange(slots: list[Slot]) -> tuple[list[Slot], Summary]:
+def arrange(slots: list[Slot], rows: Iterable[tuple[int, ...]] = ()) -> tuple[list[Slot], Summary]:
+    """rows：追踪时每帧里左右紧挨着的几格（Tracker.rows）。"""
     if not slots:
         return slots, Summary(0, 0, 0, 0, 0, 0)
-    readings = _read_all(slots, generic_bank())
+    readings = _heed_right(slots, _read_all(slots, generic_bank()))
     _vote_all(slots, readings)
     samples = _trusted_samples(slots, readings)
     if samples:
-        readings = _read_all(slots, adapted_bank(samples))
+        readings = _heed_right(slots, _read_all(slots, adapted_bank(samples)))
         _vote_all(slots, readings)
-    slots, split = _split(slots, readings)
+    settled = _agree_in_rows(slots, rows)
+    slots, split = _split(slots, readings, settled)
     misread_first = _clear_late_first(slots) + _clear_twin_numbers(slots)
     # 先按号排好，追踪收重的两份才会挨在一起，再合并。
     slots, moved, misread = _reorder(slots)
     slots, merged, cleared = _merge(slots)
     slots, absorbed = _absorb(slots, readings)
+    slots, tucked = _tuck_tail(slots)
     slots, dropped = _drop_redundant(slots)
-    merged += absorbed + dropped
+    merged += absorbed + tucked + dropped
     _fill_from_neighbours(slots, readings)
     cleared += _clear_outliers(slots)
     read = sum(1 for slot in slots if slot.number is not None)
@@ -144,11 +150,12 @@ def _clear_outliers(slots: list[Slot]) -> int:
     return cleared
 
 
-def rescue(slots: list[Slot], fragments: list[Slot]) -> tuple[list[Slot], int]:
+def rescue(slots: list[Slot], fragments: list[Slot], opening: Slot | None = None) -> tuple[list[Slot], int]:
     """补漏：整理好的序列里号断了档（32 后面直接是 36），到只出现过一两帧的碎片里找。
 
     高亮在小节间移动、翻页时，同一小节常被拆成几个只有一两帧的碎片，被当成残影丢了。
     号正好落在断档里、出现的时间也在前后两格之间的碎片，同号的合成一个补进去。只增加，不改动已有的。
+    opening：整理以前追踪到的第一格（整理时合并会挤掉最早几帧的观测）。
     """
     if not fragments:
         return slots, 0
@@ -215,6 +222,19 @@ def rescue(slots: list[Slot], fragments: list[Slot]) -> tuple[list[Slot], int]:
         result.append(merged)
         added += 1
         tail = merged
+    # 开头：横向滚动谱的第 1 小节常只露几帧就滚走了。和第一格在同一帧里、紧贴在它左边的碎片，号就是它的前一个。
+    if opening is not None and result and (result[0].number or 0) > 1 and loosely_same(result[0].latest, opening.latest):
+        head = {(item.frame, item.row, item.left) for item in opening.observations}
+        candidates = [
+            fragment for fragment in fragments if fragment not in result and any((item.frame, item.row, item.right) in head for item in fragment.observations)
+        ]
+        if candidates:
+            merged = candidates[0]
+            for other in candidates[1:]:
+                merged.absorb(other)
+            merged.number, merged.number_score = result[0].number - 1, CONFIDENT
+            result.insert(0, merged)
+            added += 1
     return result, added
 
 
@@ -289,12 +309,107 @@ def harvest(
     return samples
 
 
-def _split(slots: list[Slot], readings: dict[int, list[Reading | None]]) -> tuple[list[Slot], int]:
+def _heed_right(slots: list[Slot], readings: dict[int, list[Reading | None]]) -> dict[int, list[Reading | None]]:
+    """去掉和同一帧里右边紧挨着那格对不上的读数：右边那格清楚地是 3，这格自己别的帧也读得出 2，
+    这一帧读成 1 就是误读（光标的竖线压在号上）。在表决以前做，不然误读会把票数打平、把一格拆成两格。"""
+    result = {}
+    for here, slot in enumerate(slots):
+        found = readings[id(slot)]
+        own = {item.number for item in found if item is not None}
+        if len(own) > 1:
+            due = {
+                (measure.frame, measure.row, measure.left): item.number - 1
+                for other in slots[here + 1 : here + 1 + _MERGE_REACH]
+                for measure, item in zip(other.observations, readings[id(other)])
+                if item is not None and item.score >= CONFIDENT and item.number - 1 in own
+            }
+            wanted = [due.get((measure.frame, measure.row, measure.right)) for measure in slot.observations]
+            found = [None if item is not None and want is not None and item.number != want else item for item, want in zip(found, wanted)]
+        result[id(slot)] = found
+    return result
+
+
+def _agree_in_rows(slots: list[Slot], rows: Iterable[tuple[int, ...]]) -> set[int]:
+    """同一行里左右紧挨着的格，号一格加一（合并休止除外）。一行里两格以上的号照这个对得上时，这一行的号就算读准了：
+    没读出号的格按它定号；读得没把握（_SURE_MERGE 以下）、又和左右邻格都对不上的号，和只是头尾出了错的号，改过来。
+
+    追踪收重的格常读不出号，不定号的话会被拿去填后面的断档，内容放错格还没有提醒。返回号读准了的格的 id。
+    """
+    settled: set[int] = set()
+    known = {slot.id: slot for slot in slots}
+    rests = {slot.id for slot in slots if is_multirest(slot.latest)}
+    # 合并休止后面的号接不上，从那儿断开。不在 slots 里的（只露过一两帧的碎片）留着占位。
+    runs: set[tuple[int, ...]] = set()
+    for row in rows:
+        start = 0
+        for end, key in enumerate(row, start=1):
+            if key in rests or end == len(row):
+                runs.add(row[start:end])
+                start = end
+    # 左右邻格的号正好差 1 的，这个号有旁证。
+    backed = {
+        key
+        for run in runs
+        for a, b in zip(run, run[1:])
+        if a in known and b in known and known[a].number is not None and known[b].number == known[a].number + 1
+        for key in (a, b)
+    }
+
+    def base_of(run: tuple[int, ...]) -> tuple[int, int] | None:
+        """(几格支持, 第一格的号)。号的头尾出了错的（115 读成 5）也算支持。支持一样多的有两种时，
+        原样对上的格数不少、又更少用“多读出一位”来解释的那种才算（4、5、16、117 是 114～117，不是 14～17），否则分不出。"""
+        read = [(place, known[key].number) for place, key in enumerate(run) if key in known and known[key].number is not None]
+        votes = []
+        for base in {number - place for place, number in read}:
+            exact = sum(number == base + place for place, number in read)
+            cut = sum(_truncated(number, base + place) for place, number in read)
+            extra = sum(number != base + place and _same_or_extra(number, base + place) for place, number in read)
+            votes.append((exact + cut + extra, exact, -extra, base))
+        votes.sort(reverse=True)
+        if not votes or votes[0][0] < 2:
+            return None
+        if any(item[0] == votes[0][0] and item[2] >= votes[0][2] for item in votes[1:]):
+            return None
+        return votes[0][0], votes[0][3]
+
+    # 支持多的一行先定，定下来的号再给别的行作证。
+    waiting = {run for run in runs if len(run) > 1}
+    while waiting:
+        ranked = [(*found, run) for run in waiting if (found := base_of(run)) is not None]
+        if not ranked:
+            break
+        _votes, base, run = max(ranked)
+        waiting.discard(run)
+        held = {known[key].number for key in run if key in known}
+        for number, key in enumerate(run, start=base):
+            slot = known.get(key)
+            # 只见过截断画面的不定号：定了会顶掉后面才露全的那一份。
+            if slot is None or number < 1 or all(item.cut for item in slot.observations):
+                continue
+            if slot.number != number:
+                if number in held:
+                    continue
+                if slot.number is not None and not _ends_of(slot.number, number) and (slot.number_score >= _SURE_MERGE or key in backed):
+                    continue
+                slot.number, slot.number_score = number, _SURE_MERGE
+            # 自己就读对了、又有旁证的，比照着邻格定出来的更可信（_longest_increasing 只认 _SURE_MERGE 以上的）。
+            elif slot.number_score <= _SURE_MERGE:
+                slot.number_score = _SURE_MERGE + 0.05
+            settled.add(key)
+    return settled
+
+
+def _ends_of(read: int, number: int) -> bool:
+    """读数就是这个号，或者只是头尾出了错：截得只剩一头（115 读成 5、15），或多读出一位（5 读成 15）。"""
+    return _truncated(read, number) or _same_or_extra(read, number)
+
+
+def _split(slots: list[Slot], readings: dict[int, list[Reading | None]], settled: Iterable[int] = ()) -> tuple[list[Slot], int]:
     """一个槽位里清楚地读到两个不同的号（各至少两票），是追踪时把几个小节的观测混在了一起。
 
     按号分组：号已经有别的槽位的，这组观测并给那个槽位；号没有主人的，另立一个槽位。
     追踪只会把挨着的小节混在一起：号的主人在前后 4 格以外的（134 读成 31）是误读，这组观测留在原槽位，
-    不分给远处的主人（分过去会顶掉那个小节的 latest）。
+    不分给远处的主人（分过去会顶掉那个小节的 latest）。settled：号读准了的格，里面只是头尾出了错的读数（70 读成 701）也留在原槽位。
     """
     owners = {slot.number: slot for slot in slots if slot.number is not None}
     numbered = set(owners)
@@ -310,6 +425,8 @@ def _split(slots: list[Slot], readings: dict[int, list[Reading | None]]) -> tupl
             if item is not None:
                 best[item.number] = max(best.get(item.number, 0.0), item.score)
         strong = [number for number, votes in counts.most_common() if votes >= 2]
+        if slot.id in settled:
+            strong = [number for number in strong if number == slot.number or not _ends_of(number, slot.number)]
         nearby = {other.number for other in slots[max(0, here - _MERGE_REACH) : here + _MERGE_REACH + 1]}
         far = {number for number in strong if number in numbered and number not in nearby}
         # 要拆出去的号一回都没读准（翻页拖影里 51 读成 52，把握 0.6 上下）：说明不了观测混在了一起。
@@ -348,6 +465,30 @@ def _split(slots: list[Slot], readings: dict[int, list[Reading | None]]) -> tupl
             next_id += 1
             result.append(piece)
     return result, split
+
+
+def _tuck_tail(slots: list[Slot]) -> tuple[list[Slot], int]:
+    """最后一行收了两遍：号读得出的最后一格已经和前面那份并成一个，同一行里没读出号的几格却还留在它后面。
+    同一帧里它们排在最后一格前面，不会是结尾后面的小节：从右往左和前面长得一样的格并起来，没有的放回最后一格前面。"""
+    last = next((index for index in range(len(slots) - 1, -1, -1) if slots[index].number is not None), None)
+    if last is None:
+        return slots, 0
+    tail = [slot for slot in slots[last + 1 :] if _shown_before(slot, slots[last])]
+    result = slots[:last]
+    place = last
+    for slot in reversed(tail):
+        twin = next(
+            (index for index in range(place - 1, max(-1, place - 1 - _MERGE_REACH), -1) if loosely_same(result[index].latest, slot.latest) and not _together(result[index], slot)),
+            None,
+        )
+        if twin is None:
+            result.insert(place, slot)
+        else:
+            result[twin].absorb(slot)
+            place = twin
+    tucked = {id(slot) for slot in tail}
+    result += [slot for slot in slots[last:] if id(slot) not in tucked]
+    return result, len(slots) - len(result)
 
 
 def _drop_redundant(slots: list[Slot]) -> tuple[list[Slot], int]:
@@ -399,7 +540,7 @@ def _drop_redundant(slots: list[Slot]) -> tuple[list[Slot], int]:
             twins = [index for index in run if alike(index)]
             drop.update(twins)
             run = [index for index in run if index not in twins]
-            room = max(0, after.number - before.number - 2)
+            room = 0 if before.number + (_printed_rests(before) or 0) == after.number else max(0, after.number - before.number - 2)
         else:
             room = after.number - before.number - 1
         surplus = len(run) - room
@@ -441,19 +582,19 @@ def is_multirest(measure: Measure) -> bool:
         return False
     spacing = measure.spacing
     middle = int(round(PAD_ABOVE * spacing + measure.lines[2]))
-    band = measure.darkness[max(0, middle - int(spacing)) : middle + int(spacing) + 1]
-    if band.size == 0:
-        return False
-    ink = band >= 150
     # 粗横杠这几行里，墨迹连续铺开小节宽度的四分之一以上（号数大时小节宽、横杠相对短）。
-    thick = 0
-    for row in ink:
-        runs = np.diff(np.concatenate(([0], row.astype(np.int8), [0])))
-        starts, ends = np.flatnonzero(runs == 1), np.flatnonzero(runs == -1)
-        longest = int((ends - starts).max()) if starts.size else 0
-        if longest >= 0.25 * measure.width:
-            thick += 1
-    return thick >= 0.4 * spacing
+    return rest_bar(measure.darkness >= 150, middle - int(spacing), middle + int(spacing) + 1, 0.25 * measure.width, 0.4 * spacing, spacing)
+
+
+def _printed_rests(slot: Slot) -> int | None:
+    """合并休止那一格上面印的小节数（多数帧读出来的）。"""
+    from video2score.measures import PAD_ABOVE
+
+    read = Counter(
+        read_multirest(multirest_digits(255 - item.darkness, PAD_ABOVE * item.spacing + item.lines[0], item.spacing, (0, item.width)))
+        for item in slot.observations
+    )
+    return read.most_common(1)[0][0]
 
 
 def _fill_from_neighbours(
@@ -579,8 +720,12 @@ def _absorb(
             absorbed += 1
             continue
         # 读到的号全都已有别的槽位、长相也和其中之一对得上：这是追踪时把几个小节的观测混在一起的多余槽位。
+        # 前后号之间正好缺一个、读到的是它的残段（170 和 172 之间读成 1）：是缺的那一格，不是多余的。
+        around = [slots[other].number for other in (index - 1, index + 1) if 0 <= other < len(slots)]
+        missing = around[0] + 1 if len(around) == 2 and None not in around and around[1] - around[0] == 2 else None
         if (
             heard
+            and not (missing is not None and any(_truncated(number, missing) for number in heard))
             and all(number in owners for number in heard)
             and any(loosely_same(owners[number].latest, slot.latest) and not _together(owners[number], slot) for number in heard)
         ):
@@ -623,7 +768,7 @@ def _reorder(slots: list[Slot]) -> tuple[list[Slot], int, int]:
     没有号的槽位和它前面那个槽位绑成一块一起挪。
     """
     numbered = [index for index, slot in enumerate(slots) if slot.number is not None]
-    keep = set(_longest_increasing([slots[index].number for index in numbered]))
+    keep = set(_longest_increasing([(slots[index].number, slots[index].number_score) for index in numbered]))
     spine = {numbered[position] for position in keep}
     taken = {slots[index].number for index in spine}
     # 每个号现在在哪个槽位上（下标）。收重的一份要挪到它旁边。
@@ -714,26 +859,18 @@ def _reorder(slots: list[Slot]) -> tuple[list[Slot], int, int]:
     return [slot for _key, members in blocks for slot in members], moved, misread
 
 
-def _longest_increasing(values: list[int | None]) -> list[int]:
-    """严格递增的最长子序列，返回下标。"""
-    tails: list[int] = []
-    tail_index: list[int] = []
-    parent = [-1] * len(values)
-    for index, value in enumerate(values):
-        assert value is not None
-        position = bisect.bisect_left(tails, value)
-        if position == len(tails):
-            tails.append(value)
-            tail_index.append(index)
-        else:
-            tails[position] = value
-            tail_index[position] = index
-        parent[index] = tail_index[position - 1] if position > 0 else -1
+def _longest_increasing(values: list[tuple[int, float]]) -> list[int]:
+    """号严格递增的最长子序列，返回下标。一样长时取读得准（_SURE_MERGE 以上）的格数多的，再一样留后收的那份：
+    把握的高低说明不了画面好坏，被背景截断的一份号也能读得很准。"""
+    best: list[tuple[int, int, int, int, int]] = []  # 长度、读得准的格数、号（负）、下标、前一个
+    for index, (number, score) in enumerate(values):
+        before = max((item for item in best if -item[2] < number), default=(0, 0, 0, -1, -1))
+        best.append((before[0] + 1, before[1] + (score > _SURE_MERGE), -number, index, before[3]))
     result: list[int] = []
-    current = tail_index[-1] if tail_index else -1
+    current = max(best, default=(0, 0, 0, -1, -1))[3]
     while current != -1:
         result.append(current)
-        current = parent[current]
+        current = best[current][4]
     return result[::-1]
 
 

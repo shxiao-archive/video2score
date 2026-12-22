@@ -24,7 +24,7 @@ import numpy as np
 from video2score.rhythm_heads import (  # noqa: F401
     _RING_ANGLES, _RING_COS, _RING_SIN, _TILT, _TILT_COS, _TILT_SIN, _accent, _check_whole_heads,
     _crosses, _dots, _fill_holes, _hollow_heads_on_stems, _ledgered, _line_rows, _longest_true_run,
-    _noteheads, _ring_score, _runs, _staccato, _touching_dot, _wedge, _x_head_center,
+    _noteheads, _ring_score, _runs, _slashed_dot, _staccato, _touching_dot, _wedge, _x_head_center,
 )
 
 # 很黑的墨（255 里的深度）：数符杠时只看它。
@@ -122,7 +122,8 @@ def read_staff_rhythm(
     thick：谱面原本很小、放大过才识别的（survey 的小谱面模式）。原图一个像素的笔画放大后有两三个像素，相对线距比一般的谱粗。
     reach：读图窗口（谱表上下 4 个线距，再按 limit 截）切到符干时最多能扩到的上下界。有符干的自由端贴着窗口上沿（下沿），
     符杠多半被切掉了（高音的斜符杠伸出 4 个线距；整页视图五线谱和 TAB 挨得近，limit 切到朝下的符杠）：
-    那一边外扩 1.5 个线距（不超过 reach）重读一次。
+    那一边外扩 1.5 个线距（不超过 reach）重读一次。TAB 挨得很近、limit 在五线谱下面留不到 2 个线距时，谱下加线的符头也放不下：
+    有符干伸到五线谱下面（符头挂在它下端），或者一个音、一个休止都没读到（没符干的全音符），下面同样外扩重读。
     """
     spacing = staff.spacing
     top = int(max(0, staff.top - 4.0 * spacing))
@@ -131,13 +132,15 @@ def read_staff_rhythm(
         top = max(top, int(limit[0]))
         bottom = min(bottom, int(limit[1]))
     events, stems = _read_window(image, staff, bars, top, bottom, thick)
-    if reach is None or not stems:
+    if reach is None:
         return events
     edge = 0.3 * spacing
     upper, lower = top, bottom
-    if min(y0 for _x, y0, _y1 in stems) <= edge:
+    if stems and min(y0 for _x, y0, _y1 in stems) <= edge:
         upper = int(max(0, reach[0], top - 1.5 * spacing))
-    if max(y1 for _x, _y0, y1 in stems) >= bottom - top - 1 - edge:
+    lowest = max((y1 for _x, _y0, y1 in stems), default=0)
+    tight = bottom < staff.bottom + 2.0 * spacing and (lowest > staff.bottom + 0.5 * spacing - top or not events)
+    if tight or (stems and lowest >= bottom - top - 1 - edge):
         lower = int(min(image.shape[0], reach[1], bottom + 1.5 * spacing))
     if upper < top or lower > bottom:
         events, _stems_again = _read_window(image, staff, bars, min(upper, top), max(lower, bottom), thick)
@@ -356,7 +359,7 @@ def _head_event(
     if stem is None and not hollow:
         return None
     # 附点用原图找：抹线后符尾的尖会断成一个小点，原图里它还连着符干，碰到框边就被排除。
-    dots = _dots(original, head_x, head_y, spacing)
+    dots = _dots(original, head_x, head_y, spacing) or _slashed_dot(ink, head_x, head_y, spacing)
     half_w = int(round(0.8 * spacing))
     used[
         max(0, int(head_y - 0.7 * spacing)) : int(head_y + 0.7 * spacing),
@@ -374,7 +377,13 @@ def _head_event(
             # 竖线比符干长得多、符头在它中段：符干和播放光标（贯穿上下的竖线）连在一起了。按符头高度定：中线及以上朝下。
             stem_up = head_y > middle + 0.1 * spacing
         free_end = y0 if stem_up else y1
-        beams = _count_beams(solid if solid is not None else original, x, free_end, stem_up, spacing, flags_ink=original)
+        beams = _count_beams(solid if solid is not None else original, x, free_end, stem_up, spacing, flags_ink=original, head_y=head_y)
+        if not beams and not hollow:
+            # 符干和符杠之间有一两行白缝（一组中间的音）：符干量到缝为止，外面那道才是符杠。
+            beam = _beam_beyond(solid if solid is not None else original, x, free_end, stem_up, spacing)
+            if beam is not None:
+                stem = (x, beam, y1) if stem_up else (x, y0, beam)
+                beams = _count_beams(solid if solid is not None else original, x, beam, stem_up, spacing, flags_ink=original, head_y=head_y)
         # 空心符头不会带符杠、符尾：带了的是被当成空心的 X 形闷音符头，按符杠数算。
         if hollow and beams >= 1:
             hollow = False
@@ -447,6 +456,28 @@ def _merge_chords(events: list[Event], spacing: float) -> list[Event]:
     return merged
 
 
+def _beam_beyond(ink: np.ndarray, x: int, free_end: int, stem_up: bool, spacing: float) -> int | None:
+    """符干自由端外面隔着 0.25 个线距以内的白缝，左右两侧都是符杠那么厚（0.3~0.7 个线距）的一道：返回它外沿的行。"""
+    offset = max(3, int(round(0.35 * spacing)))
+    gap, thick = max(2, int(round(0.25 * spacing))), 0.7 * spacing
+    edges = []
+    for column in (x - offset, x + offset):
+        if not 1 <= column < ink.shape[1] - 1:
+            return None
+        rows = range(free_end, -1, -1) if stem_up else range(free_end, ink.shape[0])
+        profile = [bool(ink[row, column - 1 : column + 2].all()) for row in rows[: gap + int(thick) + 3]]
+        start = next((index for index, value in enumerate(profile[: gap + 1]) if value), None)
+        if start is None:
+            return None
+        length = next((index for index, value in enumerate(profile[start:]) if not value), None)
+        if length is None or not max(3, 0.3 * spacing) <= length <= thick:
+            return None
+        edges.append(rows[start + length - 1])
+    if abs(edges[0] - edges[1]) > 0.5 * spacing:
+        return None
+    return min(edges) if stem_up else max(edges) + 1
+
+
 def _count_beams(
     ink: np.ndarray,
     x: int,
@@ -454,14 +485,19 @@ def _count_beams(
     stem_up: bool,
     spacing: float,
     flags_ink: np.ndarray | None = None,
+    head_y: float | None = None,
 ) -> int:
     """在符干自由端附近，符干左右两侧各看一列，数有几道符杠或符尾。
 
     用没抹谱线的原图：符杠常压在谱线上，抹线会把它切成两条细线。
     按每段墨的长度折算：一道符杠约 0.45 个线距厚，两道之间空 0.25 个线距；
     谱线穿过两道符杠的空当时，两道会连成一段，也按长度拆开。只有一两像素厚的是谱线，不算。
+    head_y：符头中心。斜符杠底下的符干可以很短，只看到符头边上为止，别把符头也数成一道
+    （不到 1.2 个线距的是被背景盖断的半截符干，不收窄）。
     """
     span = int(round(1.8 * spacing))
+    if head_y is not None and abs(head_y - free_end) >= 1.2 * spacing:
+        span = min(span, int(abs(head_y - free_end) - 0.6 * spacing))
     if stem_up:
         rows = slice(max(0, free_end - 2), min(ink.shape[0], free_end + span))
     else:
@@ -583,11 +619,10 @@ def _rest(
     centre_x: float,
     duration: Fraction,
 ) -> Event:
-    """休止符，右边一个线距内、上半截高度上有个小圆点就是附点休止。
-    全休止、二分休止看一个半线距：GP 的二分休止附点离得远，右缘到 1.2 个线距；别的休止符看这么远会碰上后面音符的笔画。"""
-    reach = 1.5 if duration >= Fraction(1, 2) else 1.0
+    """休止符，右边一个半线距内、上半截高度上（四分休止的点印在正中间）有个小圆点就是附点休止。GP 的附点离得远，右缘到 1.3 个线距。"""
+    reach = 1.5
     x0, x1 = x + width, x + width + int(round(reach * spacing))
-    y0, y1 = max(0, y - int(round(0.4 * spacing))), y + max(int(round(0.8 * spacing)), height // 2)
+    y0, y1 = max(0, y - int(round(0.4 * spacing))), y + max(int(round(0.8 * spacing)), height // 2 + int(round(0.35 * spacing)))
     patch = ink[y0:y1, x0:x1].astype(np.uint8)
     dots = 0
     if patch.size:
@@ -859,6 +894,16 @@ def stem_event(
         low_head = _x_head_center(no_lines, stem_x, y1, True, spacing)
         if low_head is not None and _x_head_center(no_lines, stem_x, y0, False, spacing) is None:
             return Event(x=float(stem_x), duration=Fraction(1, 4), beams=0, head_y=low_head + top, stem_up=True)
+    # 两头都数到了：粗体的 X 两条斜臂也像符杠。只有一头量得出 X 大小的符头时，符头就在那头，只数另一头。
+    # 下头连着旁边符干的是符杠，符头不会在下头（同上）。
+    if up and down:
+        low_head = _x_head_center(no_lines, stem_x, y1, True, spacing)
+        high_head = _x_head_center(no_lines, stem_x, y0, False, spacing)
+        if low_head is not None and _beam_to_neighbor(no_lines, all_stems, (stem_x, y0, y1), spacing):
+            low_head = None
+        if (low_head is None) != (high_head is None):
+            up, down = (up, 0) if high_head is None else (0, down)
+            beams = max(up, down)
     if up > down:
         head_y, stem_up = float(y1 + top + reach), True
     elif down > up:
@@ -968,6 +1013,36 @@ def dashed_stem_event(
     closed = image.copy()
     closed[:, x0:x1][bridged & ~ink] = 0
     return stem_event(closed, staff, bars, x, limit)
+
+
+def has_accidental(image: np.ndarray, staff: Staff5, x: float, y: float) -> bool:
+    """符头（中心 x、y）左边紧挨着有没有临时升降号：抹掉谱线后，中心在符头左边 1~2.2 个线距、上下和符头对齐的一块，
+    高 1.4~3.2 个线距、宽 0.4~1.2 个线距。休止符、别的音的符头和符干不和它一样高，或者宽窄不对。
+    竖笔细得发灰没过门槛时，剩下两道粗横笔：左右对齐、一上一下隔着符头中心。"""
+    spacing = staff.spacing
+    x0, x1 = max(0, int(x - 3.0 * spacing)), max(0, int(x - 0.45 * spacing))
+    y0, y1 = max(0, int(y - 2.5 * spacing)), int(y + 2.5 * spacing)
+    ink = (255 - image[y0:y1, x0:x1]) >= 110
+    if ink.size == 0:
+        return False
+    strokes = _without_staff_lines(ink, [line - y0 for line in staff.lines], spacing).astype(np.uint8)
+    strokes = cv2.morphologyEx(strokes, cv2.MORPH_CLOSE, np.ones((max(3, int(round(0.25 * spacing))), 1), np.uint8))
+    count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(strokes, connectivity=8)
+    bars = []
+    for index in range(1, count):
+        left, top, width, height = (int(value) for value in stats[index][:4])
+        middle, centre = x0 + left + width / 2.0, y0 + top + height / 2.0
+        if not (0.4 * spacing <= width <= 1.2 * spacing and 1.0 * spacing <= x - middle <= 2.2 * spacing):
+            continue
+        if 1.4 * spacing <= height <= 3.2 * spacing and abs(centre - y) <= 0.5 * spacing:
+            return True
+        if 0.25 * spacing <= height <= 0.6 * spacing:
+            bars.append((middle, centre))
+    return any(
+        abs(a[0] - b[0]) <= 0.2 * spacing and 0.6 * spacing <= b[1] - a[1] <= 1.2 * spacing and abs((a[1] + b[1]) / 2 - y) <= 0.3 * spacing
+        for a in bars for b in bars
+    )
+
 
 def fermatas(image: np.ndarray, staff: Staff5, bars: tuple[int, int]) -> list[float]:
     """五线谱上方的延长记号：一道拱形（宽 1.5~2.8、高 0.8~1.6 个线距、里面是空的）底下正中一个小圆点。返回横坐标。"""

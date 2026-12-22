@@ -25,7 +25,7 @@ from video2score.ocr import _FONT_DIRS
 from video2score.rhythm import BASE, Event, _runs
 from video2score.tab import Bank, Onset, TabStaff, _render, classify, tab_bank
 
-# 常见的拍号：分子一位数，分母 2、4、8。别的读数多半是背景干扰。
+# 常见的拍号：分子一位数（两位数的只认 12/8），分母 2、4、8。别的读数多半是背景干扰。
 _NUMERATORS = (2, 3, 4, 5, 6, 7, 9)
 _DENOMINATORS = (2, 4, 8)
 
@@ -385,30 +385,43 @@ def time_signature(
         # 这时两边紧挨着括号，读数字只放宽腐蚀掉的那一圈，不把括号读进来。
         found = _signature_span(cv2.morphologyEx(eroded, cv2.MORPH_OPEN, np.ones((size, 1), np.uint8)), staff, y0, middle, size, tall, parens=True)
         widen = (size, size)
-    if found is None:
+
+    def halves(left: int, right: int) -> tuple[np.ndarray, np.ndarray]:
+        columns = region[:, max(0, left - widen[0]) : min(region.shape[1], right + widen[1])].astype(bool)
+        # 弦线：只去掉上下都不连着笔画的那几个像素，数字的笔画穿过弦线的地方留着。
+        cleaned = columns.copy()
+        reach = max(2, int(round(0.12 * spacing)))
+        for line in staff.lines:
+            row = int(round(line - y0))
+            for r in range(max(0, row - 1), min(columns.shape[0], row + 2)):
+                above = columns[max(0, row - reach - 1)]
+                below = columns[min(columns.shape[0] - 1, row + reach + 1)]
+                cleaned[r] &= above | below
+        return cleaned[: int(middle)], cleaned[int(middle) :]
+
+    def span(left: int, right: int) -> tuple[int, int]:
+        return x0 + max(0, left - size), x0 + min(region.shape[1], right + size)
+
+    # 视野（reach）的右边正好切在数字中间：剩下半边会认成别的数（12/8 切成 4/4），当没看到，调用方会放远一些再读。
+    if found is not None and found[1] >= region.shape[1] - 1 and x1 < ink.shape[1]:
         return None, None
-    left, right = found
-    span = (x0 + max(0, left - size), x0 + min(region.shape[1], right + size))
-    left = max(0, left - widen[0])
-    right = min(region.shape[1], right + widen[1])
-    columns = region[:, left:right].astype(bool)
-    # 弦线：只去掉上下都不连着笔画的那几个像素，数字的笔画穿过弦线的地方留着。
-    cleaned = columns.copy()
-    reach = max(2, int(round(0.12 * spacing)))
-    for line in staff.lines:
-        row = int(round(line - y0))
-        for r in range(max(0, row - 1), min(columns.shape[0], row + 2)):
-            above = columns[max(0, row - reach - 1)]
-            below = columns[min(columns.shape[0] - 1, row + reach + 1)]
-            cleaned[r] &= above | below
-    numbers = [_read_number(cleaned[: int(middle)], _NUMERATORS), _read_number(cleaned[int(middle) :], _DENOMINATORS)]
-    if numbers[0] is None or numbers[1] is None:
-        return None, span
-    return Meter(numbers[0], numbers[1]), span
+    if found is not None:
+        upper, lower = halves(*found)
+        beats, beat_type = _read_number(upper, _NUMERATORS), _read_number(lower, _DENOMINATORS)
+        if beats is not None and beat_type is not None:
+            return Meter(beats, beat_type), span(*found)
+    twelve = _signature_span(eroded, staff, y0, middle, size, tall, wide=True)
+    if twelve is not None:
+        upper, lower = halves(*twelve)
+        # 分子比分母宽，它的底脚会沾在下半边最上面几行：让开再认分母。
+        if _is_twelve(upper[max(0, int(staff.lines[0]) - y0) :]) and _read_number(lower[size:], _DENOMINATORS) == 8:
+            return Meter(12, 8), span(*twelve)
+    return None, span(*found) if found is not None else None
 
 
-def _signature_span(bold: np.ndarray, staff, y0: int, middle: float, size: int, tall: float, parens: bool = False) -> tuple[int, int] | None:
-    """腐蚀后的图里找拍号那一簇，返回它在图里的横向范围。parens：拍号两边可能有括号（第二遍），括号那一簇不要。"""
+def _signature_span(bold: np.ndarray, staff, y0: int, middle: float, size: int, tall: float, parens: bool = False, wide: bool = False) -> tuple[int, int] | None:
+    """腐蚀后的图里找拍号那一簇，返回它在图里的横向范围。parens：拍号两边可能有括号（第二遍），括号那一簇不要。
+    wide：只找分子是两位数的，比一位数的宽。"""
     spacing = staff.spacing
     bold = bold.copy()
     # 分子、分母在中线处切开：紧挨着粗的双小节线时，两个数字会和它粘成一整块。
@@ -433,7 +446,8 @@ def _signature_span(bold: np.ndarray, staff, y0: int, middle: float, size: int, 
         upper = [item for item in cluster if (item[1] + item[3]) / 2.0 < middle]
         lower = [item for item in cluster if (item[1] + item[3]) / 2.0 >= middle]
         # 太窄的是断成几截的小节线（腐蚀后只剩一两列），拍号数字没这么细。
-        if not upper or not lower or right - left > 2.2 * spacing or right - left < 0.3 * spacing:
+        narrowest, widest = (1.2, 3.4) if wide else (0.3, 2.2)
+        if not upper or not lower or not narrowest * spacing <= right - left <= widest * spacing:
             continue
         height = min(
             max(item[3] for item in half) - min(item[1] for item in half) for half in (upper, lower)
@@ -524,6 +538,20 @@ def _read_number(mask: np.ndarray, allowed) -> int | None:
     if best is None or best[1] < 0.4:
         return None
     return int(best[0])
+
+
+def _is_twelve(mask: np.ndarray) -> bool:
+    """分子那半边（从第一条谱线往下）是并排的粗体 1 和 2。按列分开再认：2 顶上的细笔画和谱线重合，抹线后会断成几块。
+    两位数的分子实际只有 10、11、12、13、15，第二位在这几个数字里挑。"""
+    columns = mask.sum(axis=0) > 1
+    edges = np.flatnonzero(np.diff(np.concatenate(([0], columns.astype(np.int8), [0]))))
+    # 一个数字的墨至少占半高，更少的是谱线残段、旁边的碎块。
+    spans = [(a, b) for a, b in zip(edges[::2], edges[1::2]) if mask[:, a:b].any(axis=1).sum() >= 0.5 * mask.shape[0]]
+    if len(spans) != 2:
+        return False
+    bank = tuple(item for item in _signature_bank() if item[0] in "01235")
+    first, second = (_best_digit(mask[:, a:b], bank) for a, b in spans)
+    return first is not None and second is not None and first[0] == "1" and second[0] == "2" and min(first[1], second[1]) >= 0.35
 
 
 def _best_digit(mask: np.ndarray, bank) -> tuple[str, float] | None:

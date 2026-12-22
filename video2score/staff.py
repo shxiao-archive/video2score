@@ -8,6 +8,10 @@ import cv2
 import numpy as np
 
 
+# 五线谱最下一条线到它下面 TAB（线距更大的那组）最上一条线，最远这么多个五线谱线距：横向滚动谱常把 TAB 放得很远。
+_TAB_APART = 12.0
+
+
 @dataclass(frozen=True)
 class Staff:
     """一组等距谱线。lines 是每条线的 y，按从上到下。"""
@@ -90,10 +94,12 @@ def find_staves(gray: np.ndarray, cover: float = 0.40) -> list[Staff]:
     centers = line_centers(gray, cover, thin)
     if len(centers) < 4:
         return []
-    used = [False] * len(centers)
-    found: list[tuple[float, ...]] = []
     # 每条线这一行（上下各多看一行）里细横线占多少、最长的一段有多长。
     extents = [_row_extent(thin, y) for y in centers]
+    kept = [index for index in range(len(centers)) if not _wedged(centers, extents, index)]
+    centers, extents = [centers[index] for index in kept], [extents[index] for index in kept]
+    used = [False] * len(centers)
+    found: list[tuple[float, ...]] = []
 
     def accept(count: int) -> None:
         candidates: list[tuple[bool, float, int]] = []
@@ -109,17 +115,17 @@ def find_staves(gray: np.ndarray, cover: float = 0.40) -> list[Staff]:
                 continue
             # 一头是一排加线的：六条的不要（会把五线谱吃掉，当成六弦 TAB），五条、四条的排到后面，
             # 让错开一条、不带这排加线的那组先挑（真的弦线被品位数字截得很碎时，没有别的组和它抢，照样收）。
-            ledger = _ledger_end(extents[start : start + count], median)
-            if ledger and count == 6:
-                continue
-            # 门槛放低时（整页视图），五线谱下面一排高度一样的符杠也能凑成一"条线"，刚好离第五线一个线距。
-            # 它比别的线稀得多（不到中间几条的四成）：六条的不要，让五线谱自己成组。
-            if count == 6 and min(extents[start][0], extents[start + count - 1][0]) < 0.4 * float(np.median([extent[0] for extent in extents[start + 1 : start + count - 1]])):
+            # 门槛放低时（整页视图），五线谱上下一排高度一样的符杠也能凑成一"条线"，刚好离它一个线距，
+            # 比别的线稀得多（不到中间几条的四成）：同样处理，不然和真的五条一样匀，平手时会选错开一条的。
+            group_extents = extents[start : start + count]
+            middle = float(np.median([fraction for fraction, _longest in group_extents[1:-1]]))
+            doubtful = _ledger_end(group_extents, median) or min(group_extents[0][0], group_extents[-1][0]) < 0.4 * middle
+            if doubtful and count == 6:
                 continue
             tightness = sum((gap - median) ** 2 for gap in gaps)
-            candidates.append((ledger, tightness, start))
+            candidates.append((doubtful, tightness, start))
         candidates.sort()
-        for _ledger, _tightness, start in candidates:
+        for _doubtful, _tightness, start in candidates:
             if any(used[start : start + count]):
                 continue
             for index in range(start, start + count):
@@ -158,6 +164,28 @@ def find_staves(gray: np.ndarray, cover: float = 0.40) -> list[Staff]:
             used[index] = True
         found.append(tuple(lines))
     found.sort(key=lambda lines: lines[0])
+    for index, (upper, lower) in enumerate(zip(found, found[1:])):
+        spacing = (upper[-1] - upper[0]) / (len(upper) - 1)
+        if len(upper) != 4 or lower[0] - upper[-1] > _TAB_APART * spacing or (lower[-1] - lower[0]) / (len(lower) - 1) < 1.15 * spacing:
+            continue
+        # 下面紧挨着线距更大的 TAB，上面只能是五线谱：最上或最下那条被延音弧、音符压得稍低于 cover（横向滚动谱滚到结尾，
+        # 谱线只剩画面宽的四成时常见），放低门槛在两头找回来。加线比真谱线稀得多，不算。
+        if faint is None:
+            faint = line_centers(gray, cover * 0.75, thin)
+        dense = 0.75 * float(np.median([_row_extent(thin, y)[0] for y in upper]))
+        ends = [
+            (_row_extent(thin, y)[0], y)
+            for y in faint
+            if min(abs(y - (upper[0] - spacing)), abs(y - (upper[-1] + spacing))) <= max(2.0, 0.2 * spacing) and _row_extent(thin, y)[0] >= dense
+        ]
+        if ends:
+            found[index] = tuple(sorted(upper + (max(ends)[1],)))
+    for index, (upper, lower) in enumerate(zip(found, found[1:])):
+        # 下面紧挨着一组线距明显更大的（TAB，尺度同 _mark_five_string_tab），上面这组只能是五线谱：
+        # 六条里有一头是离它正好一个线距的一排符杠，去掉稀的那一头。
+        spacing = (upper[-1] - upper[0]) / (len(upper) - 1)
+        if len(upper) == 6 and lower[0] - upper[-1] <= _TAB_APART * spacing and (lower[-1] - lower[0]) / (len(lower) - 1) >= 1.15 * spacing:
+            found[index] = upper[1:] if _row_extent(thin, upper[0])[0] < _row_extent(thin, upper[-1])[0] else upper[:-1]
     staves: list[Staff] = []
     for lines in found:
         spacing = (lines[-1] - lines[0]) / (len(lines) - 1)
@@ -174,6 +202,21 @@ def _row_extent(thin: np.ndarray, y: float) -> tuple[float, int]:
     edges = np.diff(np.concatenate(([0], line.astype(np.int8), [0])))
     lengths = np.flatnonzero(edges == -1) - np.flatnonzero(edges == 1)
     return float(line.mean()), int(lengths.max()) if lengths.size else 0
+
+
+def _wedged(centers: list[float], extents: list[tuple[float, int]], index: int) -> bool:
+    """夹在两条谱线之间的假线（一排同高的符杠）：比上下两条都稀，而且不算它时，跨过它前后至少四条线等距。
+    留着它，等距的一组就被隔断，五线谱只剩四条。"""
+    if not 0 < index < len(centers) - 1 or extents[index][0] >= min(extents[index - 1][0], extents[index + 1][0]):
+        return False
+    gap = centers[index + 1] - centers[index - 1]
+    count = 2
+    for step in (-1, 1):
+        near = index + step
+        while 0 <= near + step < len(centers) and abs(abs(centers[near + step] - centers[near]) - gap) <= max(2.0, 0.2 * gap):
+            near += step
+            count += 1
+    return count >= 4
 
 
 def _ledger_end(cover: list[tuple[float, int]], spacing: float) -> bool:
@@ -336,7 +379,7 @@ def _mark_five_string_tab(staves: list[Staff]) -> list[Staff]:
         a, b = marked[upper], marked[lower]
         if a.count != 5 or b.count != 5 or a.tab_hint:
             continue
-        close = b.top - a.bottom <= 8.0 * a.spacing
+        close = b.top - a.bottom <= _TAB_APART * a.spacing
         if close and b.spacing >= 1.15 * a.spacing:
             marked[lower] = replace(b, tab_hint=True)
     return marked
@@ -599,8 +642,7 @@ def _system_groups(staves: list[Staff], bars: list[list[int]]) -> list[list[int]
             distance = max(0.0, max(staff.top, candidate.top) - min(staff.bottom, candidate.bottom))
             limit = max((staff.bottom - staff.top) * 2.2, staff.spacing * 8.0)
             if candidate.spacing >= 1.15 * staff.spacing and candidate.top > staff.bottom:
-                # 下面线距更大的 TAB（GP 的 TAB 线距比五线谱大一半）：横向滚动谱常把它放得很远。
-                limit = max(limit, staff.spacing * 12.0)
+                limit = max(limit, staff.spacing * _TAB_APART)
             if distance <= limit and (best_distance is None or distance < best_distance):
                 best = other
                 best_distance = distance

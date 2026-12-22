@@ -24,14 +24,14 @@ from video2score.tab_glyph import (  # noqa: F401
     adapted_tab_bank, classify, tab_bank,
 )
 from video2score.tab_segment import (  # noqa: F401
-    _MAX_SPLITS, _arc_side, _below_arc, _crop, _even_split, _largest_part, _looks_like_rest,
+    _MAX_SPLITS, _arc_side, _below_arc, _crop, _even_split, _join_slash, _largest_part, _looks_like_rest,
     _looks_like_x, _narrow, _paren_side, _read_glyph, _segment_note, _segments, _single_stroke,
     _slash_direction, _slash_prefix, _split_count, _split_run, _split_slash, _top_bar,
-    _trim_sparse_edges,
+    _trim_sparse_edges, _without_tails,
 )
 from video2score.tab_marks import (  # noqa: F401
     _arcs, _attach_slashes, _attack_letter, _between_slide, _cut_arc, _dot_pair, _exit_slide,
-    _flat_slash, _joined_sl, _legato_text, _lone_slash, _period, _runs, bass_attacks, bends,
+    _flat_slash, _joined_sl, _legato_text, _lone_slash, _period, _runs, bass_attacks, bends, legato_letters,
     mark_arcs, repeat_signs, staccato_dots, vibratos,
 )
 
@@ -50,6 +50,18 @@ def tab_staff(record: dict) -> TabStaff | None:
         if is_tab and count >= 4:
             return TabStaff(lines=tuple(group), spacing=(group[-1] - group[0]) / (count - 1))
     return None
+
+
+def _digit_height(found: list[int], spacing: float) -> float:
+    """这一小节的字高。只看够高的块：被弦线切成两半的斜线、碎块很多时，全体的中位数会被拉低。"""
+    heights = np.array(found, float)
+    heights = heights[heights >= 0.6 * np.percentile(heights, 90)]
+    # 半截斜线能到七成字高，数字少的小节里会把中位数拉低，正常的 1 显得偏高、当成括号：够八成的占一半以上、
+    # 又一样高（是数字，不是一两个背景高块），就只看它们。
+    full = heights[heights >= 0.8 * np.percentile(heights, 90)]
+    if 2 <= full.size < heights.size <= 2 * full.size and full.max() <= min(1.15 * full.min(), 1.25 * spacing):
+        heights = full
+    return float(np.median(heights))
 
 
 def read_frets(
@@ -72,16 +84,17 @@ def read_frets(
         glyphs = [
             glyph
             for glyph in glyphs
-            if not any(glyph.x0 - reach <= bar <= glyph.x1 + reach for bar in bars)
+            # 紧贴着小节线的斜线（滑入小节头一个音）留着。
+            if not any(glyph.x0 - reach <= bar <= glyph.x1 + reach for bar in bars) or (glyph.width >= 0.3 * spacing and _single_stroke(glyph) and _slash_direction(glyph))
         ]
     if not glyphs:
         return []
-    # 字高：只看够高的块。被弦线切成两半的斜线、碎块很多时，全体的中位数会被拉低。
-    heights = np.array([glyph.height for glyph in glyphs], float)
-    typical = float(np.median(heights[heights >= 0.6 * np.percentile(heights, 90)]))
+    # 断成两截的斜线先拼回去再量字高：音少的小节里几截斜线会把字高拉低一截。
+    tall = float(np.percentile([glyph.height for glyph in glyphs], 90))
+    rows = [_join_slash(sorted((glyph for glyph in glyphs if glyph.string == string), key=lambda glyph: glyph.x0), tall) for string in range(staff.strings)]
+    typical = _digit_height([glyph.height for glyph in glyphs if not 0 <= glyph.string < staff.strings] + [glyph.height for row in rows for glyph in row], spacing)
     notes: list[FretNote] = []
-    for string in range(staff.strings):
-        row = sorted((glyph for glyph in glyphs if glyph.string == string), key=lambda glyph: glyph.x0)
+    for string, row in enumerate(rows):
         found: list[FretNote] = []
         lone: list[tuple[_Glyph, str]] = []
         for group in _groups(row, typical):
@@ -102,8 +115,11 @@ def read_frets(
                 # 斜线和后一个数字分在了一组（只看间距，和前一个数字隔得稍远一点就这样）：夹在两个挨着的音中间，是两音之间的。
                 first.slide, first.slide_x, first.slide_next = second.slide_in, (first.right + second.left) / 2.0, True
                 second.slide_in = None
-            elif first.slide is None and second.slide_in is None:
+            elif not first.slide_next:
+                # 前一个音已经挂了斜线也看：很平的长斜线只截到左边一截，会被当成滑出；只截到右边一截，会被当成后一个音滑入。
                 _between_slide(image, staff, first, second)
+                if first.slide_next:
+                    second.slide_in = None
         # 这根弦上最后一个音后面一直伸到小节线的斜线：连奏滑音连到下一小节（斜线贴着弦线，找字块时被当成弦线抹掉了）。
         if ordered and bars is not None and ordered[-1].slide is None:
             _exit_slide(image, staff, ordered[-1], bars[-1])
@@ -138,6 +154,7 @@ def _read_group(
     read: list[tuple[_Glyph, str | None, float, np.ndarray]] = []
     # 搭着弧线的数字：弧线往右伸是 "start"（从它开始击弦、勾弦），往左伸是 "stop"。
     arcs: dict[int, str] = {}
+    joined: set[float] = set()  # 夹在两个数字中间的斜线（中心横坐标）
     for glyph in group:
         # 一两像素宽的细条（斜线、弦线抹剩的边）不是字，也不能把 "11" 隔成两个 "1"。
         if typical and glyph.width < 0.15 * typical:
@@ -149,7 +166,9 @@ def _read_group(
         ):
             continue
         # 夹在两个数字中间、比数字矮一大截的短斜线是滑音（GP 画得很短，常被认成 7）。
-        slash = _slash_direction(glyph) if typical and glyph.height < 0.7 * typical and glyph.width < 1.6 * typical else None
+        # 隔得远的两个音之间的斜线又长又平：宽过高的一笔，不管多长都不是数字。
+        flat = typical and 0.4 * typical <= glyph.height < min(typical, glyph.width / 1.3) and _single_stroke(glyph)
+        slash = _slash_direction(glyph) if typical and (flat or (glyph.height < 0.7 * typical and glyph.width < 1.6 * typical)) else None
         if slash is not None:
             read.append((glyph, slash, 0.0, np.zeros((20, 12), np.float32)))
             continue
@@ -163,6 +182,15 @@ def _read_group(
             if slash is not None:
                 read.append((glyph, slash, 0.0, np.zeros((20, 12), np.float32)))
                 continue
+        # 斜线和旁边的数字粘成了一块（"6\\"、"/1"）：整块看也像一道斜线，先看切不切得出一个完整的数字，不然这一位就丢了。
+        if typical and glyph.width > 0.7 * typical and glyph.height <= 1.2 * typical and (label is None or score < 0.7) and not _looks_like_x(glyph):
+            pair = _split_slash(glyph, region, bank, 0.85 * typical)
+            if pair is not None:
+                # 斜线贴着后面的数字、前面紧挨着又有一个数字（"6/10"）：两音之间的滑音，不是前一个音滑出。
+                if pair[0][1] in ("/", "\\") and read and (read[-1][1] or "").isdigit():
+                    joined.add((pair[0][0].x0 + pair[0][0].x1) / 2.0)
+                read.extend(pair)
+                continue
         # 滑出的斜线（数字后面拖着的"\\"、"/"）和数字差不多高。认不成有把握的数字、又像斜线，就是它。
         # 闷音的 X 也是斜笔，认成 X 的不算。
         if typical and glyph.height < 1.15 * typical and glyph.width < 1.6 * typical and label not in ("x", "X") and (label is None or score < 0.7):
@@ -170,7 +198,7 @@ def _read_group(
             if slash is not None:
                 read.append((glyph, slash, 0.0, np.zeros((20, 12), np.float32)))
                 continue
-        if label is None and glyph.trimmed is not None and glyph.trimmed is not glyph:
+        if label is None and glyph.trimmed is not None and glyph.trimmed is not glyph and glyph.trimmed.height >= 0.5 * typical:
             label, score, canvas = _read_glyph(glyph.trimmed, region, bank)
         if label is None and typical and glyph.height > 1.25 * typical:
             # 击勾弦的弧线从上面搭在数字上，连成一个高块：只留下面一个字高再认。
@@ -180,6 +208,13 @@ def _read_group(
                 if cut_label is not None and cut_label.isdigit():
                     arcs[id(cut)] = _arc_side(glyph, cut)
                     glyph, label, score, canvas = cut, cut_label, cut_score, cut_canvas
+        if label in ("(", ")", "1") and typical and glyph.height >= 1.15 * typical:
+            # 两位数的 1 压着下面那根弦的斜线，隔一两行空白拼成了一个高块，会被当成括号：最大的一块墨自己就是很准的数字，用它。
+            main = _largest_part(glyph)
+            if main is not None and 0.85 * typical <= main.height < 0.85 * glyph.height:
+                main_label, main_score, main_canvas = _read_glyph(main, region, bank)
+                if main_label is not None and main_label.isdigit() and main_score >= 0.85:
+                    glyph, label, score, canvas = main, main_label, main_score, main_canvas
         if label in ("(", ")", "1") and typical and glyph.height > 1.5 * typical:
             # 括号只比数字高三成左右。高出一半以上的是 "1" 和挂在下面的弧线（延音、sl.）、弦线残段连成的一块，
             # 模板认成括号或 1（后面又会被当成淡的括号）：只留上面一个字高再认，认成有把握的数字才换。
@@ -202,15 +237,22 @@ def _read_group(
                 read.append(prefix)
                 read.append((glyph, None, score, canvas))
                 continue
+        body = _without_tails(glyph, typical) if label is None and typical and glyph.width > 0.9 * typical else None
+        if body is not None and body.height >= 0.85 * typical:
+            body_label, body_score, body_canvas = _read_glyph(body, region, bank)
+            if body_label is not None and body_label.isdigit() and body_score >= 0.7:
+                glyph, label, score, canvas = body, body_label, body_score, body_canvas
         if label is None and _looks_like_x(glyph):
             # 闷音的 X 被弦线穿过、笔画粗细不一，模板对不上，看形状：两道斜笔交叉。
             label, score = "X", 0.6
         if label is None:
             # 数字和旁边拖出去的滑音线、弦线残段拼成了一块：只取最大的一块连通墨再认。
+            # 不到半个字高的不是数字（右括号被弦线切成两半，剩下的一小截像个 1，"(2)" 会读成 21）。
             main = _largest_part(glyph)
-            if main is not None:
+            if main is not None and main.height >= 0.5 * typical:
                 main_label, main_score, main_canvas = _read_glyph(main, region, bank)
-                if main_label is not None and main_label.isdigit():
+                # 不够高的 "1" 是斜线的半截。
+                if main_label is not None and main_label.isdigit() and not (main_label == "1" and main.height < 0.85 * typical):
                     glyph, label, score, canvas = main, main_label, main_score, main_canvas
         if label is None and bank is not tab_bank():
             # 整首自适应的模板里有和它很像的类、分不开时，退回通用模板再认一次（只出现一两次的字形）。
@@ -221,8 +263,12 @@ def _read_group(
     # 淡的括号常被认成 1：比一般数字高出一截、又紧挨着数字的 "1"，在数字左边是 "("，右边是 ")"。
     # 模板也常把左右括号认反：笔画看得出弯向的，按弯向定左右。
     if typical:
+        brackets = [glyph.height for glyph, label, _score, _canvas in read if label in ("(", ")")]
         for index, (glyph, label, score, canvas) in enumerate(read):
-            tall_one = label == "1" and glyph.height >= 1.15 * typical
+            digits = [read[other][0].height for other in (index - 1, index + 1) if 0 <= other < len(read) and (read[other][1] or "").isdigit()]
+            # 整小节只有一个 "(5)" 时字高是从括号来的：和已认出的那半边括号一样高、又高过旁边的数字，也算。
+            pair = bool(brackets and digits) and glyph.height >= max(0.9 * max(brackets), 1.15 * max(digits))
+            tall_one = label == "1" and (glyph.height >= 1.15 * typical or pair)
             if label not in ("(", ")") and not tall_one:
                 continue
             after = read[index + 1][1] if index + 1 < len(read) else None
@@ -244,6 +290,13 @@ def _read_group(
                 digit, digit_score, _margin = classify(canvas, bank, narrow=_narrow(glyph))
                 if digit is not None and digit.isdigit() and digit_score >= 0.5:
                     read[index] = (glyph, digit, digit_score, canvas)
+    # 一个数里的数字一样高：比后面那个数字矮两成以上的 "1" 是陡的滑音斜线（装饰音后面的 "4/6"）。
+    for index, (glyph, label, score, canvas) in enumerate(read[:-1]):
+        following = read[index + 1]
+        if label == "1" and (following[1] or "").isdigit() and glyph.height < 0.8 * following[0].height:
+            slash = _slash_direction(glyph)
+            if slash is not None:
+                read[index] = (glyph, slash, 0.0, canvas)
     segments, slides, leading = _segments(read)
     split_segments: list[list[tuple[_Glyph, str | None, float, np.ndarray]]] = []
     split_slides: list[tuple[str, float] | None] = []
@@ -260,16 +313,19 @@ def _read_group(
         # 斜线在这个音后面：后面还有音就是从它滑到下一个音，没有就是滑出。
         if slides[index] is not None:
             note.slide, note.slide_x = slides[index]
+            note.legato = note.slide_x in joined
         note.arc = next((arcs[id(item[0])] for item in segment if id(item[0]) in arcs), None)
         digits = [item[0] for item in segment if item[1] is not None and item[1].isdigit()]
         # 括号里的延音不算（括号比数字高，把字高拉高了）；一两个像素宽的细竖条是小节线、弦线的碎段，也不算。
-        # 小一号的字是整个按比例缩小的，高宽比不变（1.4 以上）；被弦线、光标削掉一截的普通数字只是变矮，宽度不变。
+        # 小一号的字是整个按比例缩小的，高宽比不变（1.4 以上，粗体的 4 只有 1.2：看宽度也缩到六成以下）；
+        # 被弦线、光标削掉一截的普通数字只是变矮，宽度不变。
         note.small = bool(
             typical
             and digits
             and not note.paren
             and all(
-                glyph.height < 0.8 * typical and glyph.width >= max(3, 0.2 * typical) and glyph.height >= 1.3 * glyph.width for glyph in digits
+                glyph.height < 0.8 * typical and glyph.width >= max(3, 0.2 * typical) and (glyph.height >= 1.3 * glyph.width or 1.15 * glyph.width <= glyph.height and glyph.width < 0.6 * typical)
+                for glyph in digits
             )
         )
         if not notes:

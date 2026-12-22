@@ -161,7 +161,8 @@ def _link_slides(measures: list[ScoreMeasure]) -> None:
     notes = [note for measure in measures for note in measure.notes if not note.rest and note.frets]
     for index, note in enumerate(notes):
         for fret in note.frets:
-            if fret.slide_in:
+            # 前一个音滑过来的斜线，靠近后一个数字的那半截会另外认成滑入：同一道斜线，只算一次。
+            if fret.slide_in and "slide-stop" not in note.marks:
                 note.marks.add("scoop" if fret.slide_in == "/" else "plop")
             if not fret.slide:
                 continue
@@ -274,7 +275,7 @@ def _link_ties(measures: list[ScoreMeasure]) -> None:
                     # 五线谱上两个音之间看得到、却没有延音弧线：是同一个音再弹一次，TAB 上的数字没读出来。
                     note.tie_from_previous = False
                     note.frets = [
-                        replace(fret, paren=False, slide=None, slide_next=False, slide_x=None, arc=None, arc_next=False, slur_next=False, legato=False)
+                        replace(fret, paren=False, slide=None, slide_next=False, slide_in=None, slide_x=None, arc=None, arc_next=False, slur_next=False, legato=False)
                         for fret in previous.frets
                     ]
                     measure.issues.append("TAB 没读到、五线谱上没有延音弧线：按前一个音补成重复音")
@@ -282,7 +283,7 @@ def _link_ties(measures: list[ScoreMeasure]) -> None:
                     if not note.frets:
                         # TAB 上没印数字的延音：前一个音后面的斜线、弧线是前一个音的，不抄过来。
                         note.frets = [
-                            replace(fret, paren=True, slide=None, slide_next=False, slide_x=None, arc=None, arc_next=False, slur_next=False, legato=False)
+                            replace(fret, paren=True, slide=None, slide_next=False, slide_in=None, slide_x=None, arc=None, arc_next=False, slur_next=False, legato=False)
                             for fret in previous.frets
                         ]
                     elif not {(f.string, f.fret) for f in note.frets if f.paren} <= {(f.string, f.fret) for f in previous.frets}:
@@ -377,7 +378,8 @@ def _pair(
 
 def _slide_owners(image: np.ndarray, staff, notes: list[ScoreNote]) -> None:
     """TAB 上两个音之间的一道斜线，GP 画滑出（前一个音）和滑入（后一个音）都一样；五线谱上分得开：
-    滑出的斜笔从前一个符头的高度出发，滑入的斜笔落到后一个符头的高度（"/" 看下端和上端，"\\" 反过来）。"""
+    斜笔的中点和它那个音的符头一样高（粗体字的谱里滑出从符头往外走、滑入走到符头为止，差半个线距），
+    横向离它也总是一样远：滑出的左端在符头中心右边约 1.05 个线距，滑入的右端在符头中心左边约 0.87 个。"""
     spacing = staff.spacing
     ink = (image < 128).astype(np.uint8)
     length = max(9, int(round(1.5 * spacing)))
@@ -414,17 +416,15 @@ def _slide_owners(image: np.ndarray, staff, notes: list[ScoreNote]) -> None:
             if (fret.slide == "/") != (slope < -0.5) or abs(slope) < 0.5:
                 continue
             if best is None or area > best[0]:
-                best = (area, y0 + y, y0 + y + h)
+                best = (area, x0 + x, x0 + x + w, y0 + y + h / 2.0)
         if best is None:
             continue
-        _area, top, bottom = best
-        if fret.slide == "/":
-            from_first, into_second = abs(bottom - ay), abs(top - by)
-        else:
-            from_first, into_second = abs(top - ay), abs(bottom - by)
-        # 两个符头只差一个线距左右时，斜笔两头离两个符头都差不多近：拿不准时按滑出算（9 首答案里滑出 62 个、滑入 15 个），
-        # 落到后一个符头上要明显更准（差半个线距以上）才算滑入。
-        first.slide_owner = "in" if into_second + 0.6 * spacing < from_first else "out"
+        _area, left, right, middle = best
+        sign = 1.0 if fret.slide == "/" else -1.0
+        beyond, short = sign * (ay - middle) / spacing, sign * (middle - by) / spacing
+        leaving = min(abs(beyond), abs(beyond - 0.5)) + abs((left - first.x) / spacing - 1.05)
+        arriving = min(abs(short), abs(short - 0.5)) + abs((second.x - right) / spacing - 0.87)
+        first.slide_owner = "in" if arriving < leaving else "out"
 
 
 def _tie_arcs(images: list[np.ndarray], staff, notes: list[ScoreNote]) -> None:

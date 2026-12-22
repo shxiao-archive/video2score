@@ -293,6 +293,7 @@ def key_signature(image: np.ndarray, lines: list[float], spacing: float, x0: int
     只认按调号次序、落在规定高度上的一串升号或降号：
     - 升号是两道挨着（不到 0.6 个线距）、上端差不多齐的竖笔，上下两端的中点是它的位置；还原号的两道竖笔一高一低，不算；
     - 降号是一道竖笔，下端往上 0.8 个线距是它的位置（圆肚的中间），右下方要有圆肚；
+    - 一串还原号是取消旧调号，返回 0 个升降号；后面又跟着新调号的不认；
     - 最后一个后面空出半个线距以上（小节里临时升降号后面紧挨着音符）；谱线残留的一两行墨不算。
     同一道竖笔被谱线断成上下两截的，先接回一根。
     """
@@ -325,17 +326,20 @@ def key_signature(image: np.ndarray, lines: list[float], spacing: float, x0: int
             merged.append(item)
     found = merged
     clef = _clef_end(image, lines, spacing, x0, x1)
+    ink_full = image[top:bottom, x0:x1] < 200
+    if clef is not None and found and found[0][0] - start <= 1.5 * spacing:
+        # 小节线后面（或者谱号被裁在画面外时画面边上）的一串升降号、还原号挨得近，会连成又宽又高的一块，看着像谱号。
+        chain = _chain(found, spacing)
+        accidentals = (_sharps(chain, spacing, bass), _flats(chain, ink_full=ink_full, top=top, lines=lines, spacing=spacing, bass=bass))
+        if _naturals(chain, spacing, bass) is not None or any(item and item[0] >= 2 for item in accidentals):
+            clef = None
     if clef is not None:
         start = max(start, float(clef - x0))
         found = [item for item in found if item[0] >= start]
     # 谱号后面第一个升降号可以离得远些（有的谱空出近两个线距）；小节线后面紧挨着的才算，免得把音符当调号。
     if not found or found[0][0] - start > (2.5 if clef is not None else 1.5) * spacing:
         return None
-    chain = [found[0]]
-    for item in found[1:]:
-        if item[0] - chain[-1][0] > 1.1 * spacing:
-            break
-        chain.append(item)
+    chain = _chain(found, spacing)
     ink = (image[int(lines[0]) : int(lines[-1]) + 1, x0:x1] < 128).astype(np.uint8)
     ink = cv2.subtract(ink, cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, max(5, int(round(1.5 * spacing)))), np.uint8)))
 
@@ -349,12 +353,25 @@ def key_signature(image: np.ndarray, lines: list[float], spacing: float, x0: int
         count_sharps, right = sharps
         if clear_after(right):
             return count_sharps, x0 + right
-    flats = _flats(chain, ink_full=(image[top:bottom, x0:x1] < 200), top=top, lines=lines, spacing=spacing, bass=bass)
+    flats = _flats(chain, ink_full=ink_full, top=top, lines=lines, spacing=spacing, bass=bass)
     if flats:
         count_flats, right = flats
         if clear_after(right):
             return -count_flats, x0 + right
+    cancelled = _naturals(chain, spacing, bass)
+    if cancelled is not None and clear_after(cancelled):
+        return 0, x0 + cancelled
     return None
+
+
+def _chain(found: list[tuple[int, float, float]], spacing: float) -> list[tuple[int, float, float]]:
+    """从第一道竖笔起，一道挨一道（不超过 1.1 个线距）的那一串。"""
+    chain = [found[0]]
+    for item in found[1:]:
+        if item[0] - chain[-1][0] > 1.1 * spacing:
+            break
+        chain.append(item)
+    return chain
 
 
 def _sharps(chain: list[tuple[int, float, float]], spacing: float, bass: bool) -> tuple[int, int] | None:
@@ -387,6 +404,24 @@ def _flats(chain: list[tuple[int, float, float]], ink_full: np.ndarray, top: int
         count += 1
         right = x + int(round(0.9 * spacing))  # 圆肚宽到 0.85 个线距（放大后的画面边缘发虚）
     return (count, right) if count else None
+
+
+def _naturals(chain: list[tuple[int, float, float]], spacing: float, bass: bool) -> int | None:
+    """一串还原号（按原来升号或降号的次序排）的右端：取消旧调号，改成没有升降号。左竖笔高、右竖笔低大半个线距。
+    只有一个的可能是音符的临时还原号，不算。"""
+    for steps in (_SHARP_STEPS[bass], _FLAT_STEPS[bass]):
+        count = 0
+        right = 0
+        for (xa, ta, ba), (xb, tb, bb) in zip(chain[::2], chain[1::2]):
+            if count >= len(steps) or xb - xa > 0.8 * spacing or not (0.4 < tb - ta < 1.1 and 0.4 < bb - ba < 1.1):
+                break
+            if abs((ta + bb) / 2 - steps[count]) > 0.3:
+                break
+            count += 1
+            right = xb + int(round(0.3 * spacing))
+        if count >= 2:
+            return right
+    return None
 
 
 def _clef_end(image: np.ndarray, lines: list[float], spacing: float, x0: int, x1: int) -> int | None:

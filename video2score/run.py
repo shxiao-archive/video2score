@@ -267,10 +267,11 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
     if not slots:
         raise RuntimeError("没有找到完整的小节。请确认画面里有谱线和小节线，或用 --crop-* 指定谱面区域。")
     say("读小节号……")
-    slots, numbering = arrange(slots)
+    opening = slots[0]
+    slots, numbering = arrange(slots, tracker.rows)
     # 号断了档的地方，到只出现过一两帧的碎片里找回来。
     late_ids = {slot.id for slot in late}
-    slots, rescued = rescue(slots, [slot for slot in fragments(tracker) if slot.id not in late_ids] + joined)
+    slots, rescued = rescue(slots, [slot for slot in fragments(tracker) if slot.id not in late_ids] + joined, opening)
     manifest["numbers"] = {
         "read": numbering.read,
         "total": numbering.total,

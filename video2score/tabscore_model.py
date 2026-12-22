@@ -54,6 +54,8 @@ class ScoreNote:
     slide_owner: str | None = None
     # 和前一个音之间，五线谱上有没有延音弧线（同一小节里才看；看不了是 None）。
     tie_arc: bool | None = None
+    # 闷音的 X 左边印着临时升降号。
+    altered: bool = False
 
 
 @dataclass

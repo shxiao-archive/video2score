@@ -26,7 +26,8 @@ def _noteheads(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int) -
     count, _labels, stats, centroids = cv2.connectedComponentsWithStats(solid, connectivity=8)
     for index in range(1, count):
         x, y, width, height, area = (int(value) for value in stats[index])
-        if not 0.8 * spacing <= width <= 1.7 * spacing or not 0.5 * spacing <= height <= 1.2 * spacing:
+        # 谱外的符头紧挨着加线时连着那一道加线，高出一道线的粗细。
+        if not 0.8 * spacing <= width <= 1.7 * spacing or not 0.5 * spacing <= height <= 1.3 * spacing:
             continue
         cx, cy = float(centroids[index][0]), float(centroids[index][1])
         if cx <= left_bar + 0.5 * spacing or cx >= right_bar - 0.3 * spacing:
@@ -353,6 +354,39 @@ def _touching_dot(patch: np.ndarray, head_x: float, spacing: float) -> int:
         # 竖笔可能就压在圆块右半边上（开运算后圆块连着一截竖笔），从圆块中间往右看。
         columns = ink[:, x + width // 2 : x + width + reach]
         if columns.size and max(_longest_true_run(column) for column in columns.T) >= 1.0 * spacing:
+            return 1
+    return 0
+
+
+def _slashed_dot(no_lines: np.ndarray, head_x: float, head_y: float, spacing: float) -> int:
+    """附点和滑音斜线挨着（"7.\\"），连成一块，按孤立的圆点数不到。no_lines 是抹掉谱线的图：用比斜线粗的圆核开运算，
+    剩下附点大小的实心圆块；整块去掉它以后，只剩一道斜的细笔。"""
+    x0, x1 = max(0, int(round(head_x + 0.75 * spacing))), max(0, int(round(head_x + 3.0 * spacing)))
+    y0, y1 = max(0, int(round(head_y - 1.3 * spacing))), max(0, int(round(head_y + 1.8 * spacing)))
+    patch = no_lines[y0:y1, x0:x1].astype(np.uint8)
+    if patch.size == 0:
+        return 0
+    size = max(3, 2 * int(round(0.13 * spacing)) + 1)
+    opened = cv2.morphologyEx(patch, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size)))
+    # 斜线被谱线切断的地方接回去（断口两边是斜着错开的）。
+    gap = max(3, int(round(0.3 * spacing)))
+    _count, labels = cv2.connectedComponents(cv2.dilate(patch, np.ones((gap, gap), np.uint8)), connectivity=8)
+    count, _labels, stats, centroids = cv2.connectedComponentsWithStats(opened, connectivity=8)
+    for index in range(1, count):
+        x, y, width, height, area = (int(value) for value in stats[index])
+        # 圆块左边要有一列是干净的（开运算会把圆块削小一圈），不是符头或符干上掉下来的一块。
+        if no_lines[y0 + y : y0 + y + height, max(0, x0 + x - 4) : x0 + x].any(axis=0).all():
+            continue
+        if not 0.9 * spacing <= centroids[index][0] + x0 - head_x <= 1.7 * spacing or not -0.95 * spacing <= centroids[index][1] + y0 - head_y <= 0.4 * spacing:
+            continue
+        if not (0.2 * spacing <= max(width, height) <= 0.65 * spacing and 0.6 <= width / height <= 1.6 and area >= 0.6 * width * height):
+            continue
+        rows, columns = np.nonzero((labels == labels[y + height // 2, x + width // 2]) & (patch > 0))
+        rest = (columns < x - 1) | (columns > x + width) | (rows < y - 1) | (rows > y + height)
+        if rest.sum() < 4:
+            continue
+        span = int(columns[rest].max() - columns[rest].min()) + 1
+        if span >= 0.6 * spacing and rest.sum() <= 0.4 * spacing * span and abs(np.corrcoef(columns[rest], rows[rest])[0, 1]) >= 0.85:
             return 1
     return 0
 

@@ -174,8 +174,11 @@ def _settle_meters(measures: list[ScoreMeasure]) -> None:
                 at -= 1
                 while at > 0 and measure.notes[at - 1].grace:
                     at -= 1
+            lone = len(measure.notes) == 1 and last.rest and not last.placeholder
             measure.notes[at:at] = _rest_notes(current - total)
-            measure.issues.append(f"时值不足 {total}，补了休止")
+            # 整小节只有一个休止符：就是整小节休止（有的谱在复拍子里画成二分休止的样子），不是漏了音。
+            if not lone:
+                measure.issues.append(f"时值不足 {total}，补了休止")
         elif total > current:
             measure.issues.append(f"时值超出：{total} > {current}")
         if not measure.notes:

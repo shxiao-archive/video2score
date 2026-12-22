@@ -72,7 +72,12 @@ def _settle_dead_frets(measures: list[ScoreMeasure], tuning: tuple[int, ...], ke
                         for item in other.frets
                         if item.string == fret.string and not item.dead
                     ]
-                    guess = same[0] if same else _fret_from_head(note.staff_y, fret.string, tuning, fifths, bass)
+                    # 临时升降号管到小节末：前面一样高的 X 印过的也算。
+                    natural = any(
+                        other.altered and other.staff_y is not None and abs(other.staff_y - note.staff_y) < 0.3
+                        for other in measure.notes[: index + 1]
+                    )
+                    guess = same[0] if same else _fret_from_head(note.staff_y, fret.string, tuning, fifths, bass, dead=True, natural=natural)
                 if guess is None:
                     order = sorted(range(len(measure.notes)), key=lambda other: (abs(other - index), other > index))
                     nearby = [
@@ -93,9 +98,14 @@ _SHARP_ORDER = "FCGDAEB"
 _TUNE_SAMPLES = 20
 
 
-def _fret_from_head(staff_y: float, string: int, tuning: tuple[int, ...], fifths: int, bass: bool) -> int | None:
-    """符头在五线谱上的位置（从第一线往下数几个线距）→ 记谱音高 → 实际音高（低八度）→ 这根弦上的品位。"""
-    fret = _written_from_head(staff_y, fifths, bass) - 12 - tuning[min(string, len(tuning)) - 1]
+def _fret_from_head(staff_y: float, string: int, tuning: tuple[int, ...], fifths: int, bass: bool, dead: bool = False, natural: bool = False) -> int | None:
+    """符头在五线谱上的位置（从第一线往下数几个线距）→ 记谱音高 → 实际音高（低八度）→ 这根弦上的品位。
+    natural：左边印着临时升降号；调号给这个音升降过时它是还原号，按还原后的音高算。
+    dead（闷音）：GP 的 X 大多画在空弦的音高上，比空弦还低的不可能：低一两个半音是还原号没认出来，或者
+    X 和还原号粘在一起、量低了半格，就是空弦。"""
+    fret = _written_from_head(staff_y, 0 if natural else fifths, bass) - 12 - tuning[min(string, len(tuning)) - 1]
+    if dead and -2 <= fret < 0:
+        return 0
     return fret if 0 <= fret <= 24 else None
 
 

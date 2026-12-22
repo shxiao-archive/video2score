@@ -181,19 +181,31 @@ def _glyphs(region: np.ndarray, lines: list[float], spacing: float) -> list[_Gly
         if width > (1.6 if circle_like else 1.3) * spacing and height <= 1.8 * spacing:
             # 圈起来的数字后面拖着一条长延音弧（⑤⌣⌣(5)），抹线后下半圈和弧连成一长条：
             # 截下最左边一截留着（圈在左边），能和上半圈拼回去；右边的弧不要。
+            # 滑音斜线把两边的数字连成一长条时，右端也有一个字那么高（弧和斜线的末端没有）：右边一截也留着；
+            # 左端不到一个字高的（斜线从那头起），只留右边。
             keep = int(round(1.25 * spacing))
-            part = labels[y : y + height, x : x + keep] == index
-            rows = np.flatnonzero(part.any(axis=1))
-            if rows.size:
-                part = part[rows[0] : rows[-1] + 1]
-                pieces.append(_Glyph(x, y + int(rows[0]), x + keep, y + int(rows[-1]) + 1, part))
+            block = labels[y : y + height, x : x + width] == index
+            digit = int(round(0.6 * spacing))
+            left_tall, right_tall = (np.count_nonzero(end.any(axis=1)) >= 0.7 * spacing for end in (block[:, :digit], block[:, -digit:]))
+            spans = [(0, keep)] if left_tall or not right_tall else []
+            if right_tall:
+                spans.append((max(keep if left_tall else 0, width - keep), width))
+            for start, end in spans:
+                part = block[:, start:end]
+                rows = np.flatnonzero(part.any(axis=1))
+                if rows.size:
+                    pieces.append(_Glyph(x + start, y + int(rows[0]), x + end, y + int(rows[-1]) + 1, part[rows[0] : rows[-1] + 1]))
             continue
         if area < 2 or width > (1.6 if circle_like else 1.3) * spacing or height > 1.8 * spacing:
             continue
         pieces.append(_Glyph(x, y, x + width, y + height, labels[y : y + height, x : x + width] == index))
     glyphs = [part for glyph in _rejoin(pieces, ink, reach, spacing, band, 1.3 * spacing) for part in _open_circle(glyph, spacing, ink)]
     glyphs = _distinct([glyph for glyph in glyphs if int(glyph.mask.sum()) >= 4])
-    glyphs = [_through_line(glyph, ink, band) for glyph in glyphs]
+    # 已经端正压在一根弦上的括号是完整的：再往外够，弦距窄时会把旁边那根弦的一截接上来，变得有两个字高。
+    glyphs = [
+        glyph if glyph.width < 0.45 * glyph.height and _on_string(glyph, lines, spacing) is not None else _through_line(glyph, ink, band)
+        for glyph in glyphs
+    ]
     kept: list[_Glyph] = []
     for glyph in glyphs:
         # 太宽的块多半是数字的底边连上了旁边的弦线（12 的 2），先剪掉两端只在线上的部分。

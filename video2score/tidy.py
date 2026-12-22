@@ -235,22 +235,38 @@ def _drop_residue(ink: np.ndarray, geo: Geometry) -> np.ndarray:
     return cleaned
 
 
+def rest_bar(dark: np.ndarray, top: int, bottom: int, need: float, thick: float, spacing: float) -> bool:
+    """dark（布尔墨迹图，只含这一小节）的 [top, bottom) 行里有没有一道合并休止的粗横杠：墨连成 need 像素以上的行不少于 thick 行。
+    谱表中间一道平的连音横杠也够粗够长：它的符干只朝一边伸（十六分音符靠里那道横杠，另一边也只伸到外面那道），休止横杠两头的短竖上下对称（或者没有）。"""
+    longest: list[tuple[int, int, int]] = []
+    for row in range(max(0, top), min(dark.shape[0], bottom)):
+        edges = np.flatnonzero(np.diff(np.concatenate(([0], dark[row].astype(np.int8), [0]))))
+        runs = edges[1::2] - edges[::2]
+        if runs.size and runs.max() >= need:
+            index = int(runs.argmax())
+            longest.append((row, int(edges[2 * index]), int(edges[2 * index + 1])))
+    if len(longest) < thick:
+        return False
+    _row, start, end = longest[len(longest) // 2]
+    # 从横杠往外，两头这几列里的墨连着伸出去多远。
+    side = max(2, int(round(0.3 * spacing)))
+    ends = np.concatenate((dark[:, max(0, start - 1) : start + side], dark[:, end - side : end + 1]), axis=1).any(axis=1)
+
+    def reach(rows: range) -> int:
+        return next((step for step, row in enumerate(rows) if not ends[row]), len(rows))
+
+    above, below = reach(range(longest[0][0] - 1, -1, -1)), reach(range(longest[-1][0] + 1, dark.shape[0]))
+    return not (max(above, below) >= 1.2 * spacing and min(above, below) <= 0.5 * max(above, below))
+
+
 def has_multirest(ink: np.ndarray, geo: Geometry) -> bool:
     """五线谱中线上一道粗横杠（合并休止）：中线上下 0.4 个线距里，有好几行墨连成小节宽度的四分之一以上。"""
     ys, _is_tab = geo.groups[0]
     middle = int(round((ys[0] + ys[-1]) / 2))
     reach = int(round(0.4 * geo.spacing))
-    band = ink[max(0, middle - reach) : middle + reach + 1, geo.left : geo.right + 1] >= 0.5
-    need = 0.25 * (geo.right - geo.left)
-    long_rows = 0
-    for row in band:
-        padded = np.concatenate(([0], row.astype(np.int8), [0]))
-        edges = np.flatnonzero(np.diff(padded))
-        runs = edges[1::2] - edges[::2]
-        if runs.size and runs.max() >= need:
-            long_rows += 1
     # 谱线本身占一两行；粗横杠要比它厚得多。
-    return long_rows >= max(4, int(round(0.35 * geo.spacing)))
+    thick = max(4, int(round(0.35 * geo.spacing)))
+    return rest_bar(ink[:, geo.left : geo.right + 1] >= 0.5, middle - reach, middle + reach + 1, 0.25 * (geo.right - geo.left), thick, geo.spacing)
 
 
 def simile_mark(ink: np.ndarray, geo: Geometry) -> int:
