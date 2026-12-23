@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -96,3 +97,15 @@ def _glyph_corr(left: np.ndarray, right: np.ndarray) -> float:
     if denom < 1e-6:
         return 0.0
     return float(np.dot(aa.ravel(), bb.ravel()) / denom)
+
+
+# 字形里有几个圈，可能是哪些数字（圈可能没封口，没有圈的不限）。
+_HOLES = {1: "04689", 2: "8"}
+
+
+def _holes(piece: np.ndarray) -> int:
+    """字形里围住的空白有几块（不和外边相连的背景连通块）。"""
+    padded = np.pad(~piece, 1, constant_values=True).astype(np.uint8)
+    count, labels = cv2.connectedComponents(padded, connectivity=4)
+    outside = labels[0, 0]
+    return sum(1 for index in range(1, count) if index != outside and (labels == index).sum() >= 2)

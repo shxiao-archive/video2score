@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+from collections import Counter
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -31,6 +32,10 @@ MAX_OBSERVATIONS = 6
 _TAIL = 48
 # 对不上时往前找几帧。
 _HISTORY = 8
+# 盖着固定谱头的视图，不是同一屏的最多往前找这么多帧（闪过一两帧坏画面时用）。
+_PANEL_HISTORY = 2
+# 钉在画面上的号（“#29”）两次读数之间最多往后走这么多小节。
+_PINNED_STEP = 40
 # 小节号读得这么有把握时，号不同就一定不是同一个小节。
 _SURE = 0.75
 
@@ -46,6 +51,8 @@ class Slot:
     number_score: float = 0.0
     # 画面全是滚动中途补看来的（Tracker.add 的 glimpse）。
     glimpsed: bool = False
+    # 按画面上钉住的“#29”（FrameMeasures.pinned）数出来的“第几小节”，每帧一票。
+    ordinals: Counter = field(default_factory=Counter)
 
     def absorb(self, other: "Slot") -> None:
         """把收重了的另一格并进来。只有滚动中途拖影画面的那一格不给这一格画面；这一格只有拖影画面时换成对方的。"""
@@ -121,6 +128,12 @@ class Tracker:
         self.transitions: list[Transition] = []
         # 最近几帧，带着它比前一帧挪了多少（只记翻页途中补看的帧，别的记 None）。和上一帧对不上时（转场、闪过一帧放大画面），再往前找。
         self._history: list[tuple[FrameMeasures, list[Slot], tuple[float, float] | None]] = []
+        # 近几帧各自的累计位移（和 _history 一一对应）；接不上位移的一帧（翻页、转场）换一个段号重新从 0 算。
+        self._places: list[tuple[int, float, float]] = []
+        # 上一次读到的钉住的号。
+        self._pinned: int | None = None
+        # 色框停在没收到的一格上（露了一半）的那些帧的时刻，见 unseen_bars。
+        self._unseen: list[float] = []
         self._spacings: list[float] = []
         self._next_id = 0
         # 每帧每行里左右紧挨着的几格（槽位 id，从左到右），一样的只记一次。号一格加一，order 拿它给读不出号的格定号。
@@ -139,6 +152,14 @@ class Tracker:
             self.transitions.append(Transition(current.frame.seconds, "zoom"))
             return []
         measures = current.measures
+        # 钉住的号只会往后走，一次不会走很远；别的是读错了，不用。
+        if current.pinned is not None:
+            if self._pinned is not None and not self._pinned <= current.pinned <= self._pinned + _PINNED_STEP:
+                current.pinned = None
+            else:
+                self._pinned = current.pinned
+        if current.beat is not None and not glimpse and not any(measure.left <= current.beat < measure.right for measure in measures):
+            self._unseen.append(current.frame.seconds)
         for measure in measures:
             reading = self._read(measure)
             if reading is not None:
@@ -148,29 +169,46 @@ class Tracker:
         offset = (0.0, 0.0)
         # 往前找时，跳过的那几帧已经挪了多少。只算翻页途中补看的帧：连续滚动的视频在普通帧之间也会往回跳（反复）。
         travelled: tuple[float, float] | None = (0.0, 0.0)
-        for previous, previous_slots, step in reversed(self._history):
-            motion = _match_motion(previous, previous_slots, current, travelled, glimpse)
+        place = (len(self.transitions), 0.0, 0.0)
+        # 盖着固定谱头的横向视图翻屏时把正在弹的那一小节挪到最左边，只往后走，一屏常常只有一小节：
+        # 隔了几帧又露出来的同一个样子，是后面一模一样的另一小节。只往回找到这一屏开头（和上一帧有同一格的帧），再早的不找。
+        latest = {slot.id for slot in self._history[-1][1]} if self._history else set()
+        # 弹到哪儿了（色框），按累计位移换算，一段里取走得最远的。钉着号的谱不用它，有反复时号靠得住。
+        played: dict[int, float] = {}
+        for (previous, _slots, _step), before in zip(self._history, self._places):
+            if previous.beat is not None and self._pinned is None:
+                played[before[0]] = max(played.get(before[0], -np.inf), previous.beat - before[1])
+        for back, ((previous, previous_slots, step), before) in enumerate(zip(reversed(self._history), reversed(self._places))):
+            if current.panel and back >= _PANEL_HISTORY and latest.isdisjoint(slot.id for slot in previous_slots):
+                break
+            beat = played[before[0]] + before[1] if before[0] in played else None
+            motion = _match_motion(previous, previous_slots, current, travelled, glimpse, beat)
             if motion is not None:
                 offset, assigned = motion
+                place = (before[0], before[1] + offset[0], before[2] + offset[1])
                 kind = "motion"
                 break
             if travelled is not None:
                 travelled = None if step is None else (travelled[0] + step[0], travelled[1] + step[1])
         if kind == "new" and self.slots:
-            tail = self._match_tail(measures)
+            tail = self._match_tail(measures, not current.panel)
             if tail is not None:
                 assigned = tail
                 kind = "tail"
-        if kind == "motion" and abs(offset[0]) + abs(offset[1]) < 1.0:
-            self._match_earlier(measures, assigned)
+        if kind == "motion":
+            self._match_earlier(measures, assigned, place)
         matched = sum(1 for slot in assigned if slot is not None)
-        added = self._place(measures, assigned)
+        added = self._place(measures, assigned, place)
         self.transitions.append(
             Transition(current.frame.seconds, kind, offset, matched, added)
         )
         final = [slot for slot in assigned if slot is not None]
         if not glimpse:
             self.rows.update(_touching(measures, final))
+        if current.pinned is not None:
+            # 号是最左边露了半截的那一小节的，第一整格是下一个。
+            for ordinal, slot in enumerate(final, start=current.pinned + 1):
+                slot.ordinals[ordinal] += 1
         for measure, slot in zip(measures, final):
             if glimpse and slot.seen and not slot.glimpsed:
                 slot.seen += 1
@@ -180,7 +218,8 @@ class Tracker:
             slot.glimpsed = glimpse
             slot.observe(measure)
         self._history.append((current, final, offset if kind == "motion" and glimpse else None))
-        del self._history[:-_HISTORY]
+        self._places.append(place)
+        del self._history[:-_HISTORY], self._places[:-_HISTORY]
         return final
 
     def trial(self) -> Tracker:
@@ -219,9 +258,25 @@ class Tracker:
         self._spacings.append(float(np.median([measure.spacing for measure in kept])))
         return False
 
-    def _place(self, measures: list[Measure], assigned: list[Slot | None]) -> int:
-        """没对上的小节开新槽位，插在本帧里它前面那个已知小节之后。"""
+    def _place(self, measures: list[Measure], assigned: list[Slot | None], place: tuple[int, float, float]) -> int:
+        """没对上的小节开新槽位，插在本帧里它前面那个已知小节之后。那后面还有本帧没认出来的已知小节
+        （滚动中少一根小节线，两格连成了一格），按前几帧的位置排在它左边的，也要越过去。"""
         added = 0
+        # 前几帧里的小节按累计位移换算到本帧的 (top, left)。
+        known: dict[int, tuple[float, float]] = {}
+        for (previous, previous_slots, _step), before in zip(self._history, self._places):
+            if before[0] == place[0]:
+                for old, slot in zip(previous.measures, previous_slots):
+                    known[slot.id] = (old.top + place[2] - before[2], old.left + place[1] - before[1])
+
+        def skip(position: int, measure: Measure) -> int:
+            tol = 0.5 * measure.spacing
+            while position < len(self.slots) and (at := known.get(self.slots[position].id)) is not None:
+                if at[0] > measure.top + tol or (abs(at[0] - measure.top) <= tol and at[1] >= measure.left - tol):
+                    break
+                position += 1
+            return position
+
         anchor: Slot | None = None
         pending: list[int] = []
         for index, slot in enumerate(assigned):
@@ -240,30 +295,36 @@ class Tracker:
             pending.append(index)
         if pending:
             position = len(self.slots) if anchor is None else self.slots.index(anchor) + 1
-            for offset, item in enumerate(pending):
+            for item in pending:
+                if anchor is not None:
+                    position = skip(position, measures[item])
                 new = self._new_slot()
-                self.slots.insert(position + offset, new)
+                self.slots.insert(position, new)
                 assigned[item] = new
+                position += 1
                 added += 1
         return added
 
-    def _match_earlier(self, measures: list[Measure], assigned: list[Slot | None]) -> None:
-        """谱面没动，却有小节对不上上一帧：上一帧里它被播放光标切成了两半、或者被遮住了。
-        往前几帧找同一位置、长相一样的小节，接到它的槽位上。"""
+    def _match_earlier(self, measures: list[Measure], assigned: list[Slot | None], place: tuple[int, float, float]) -> None:
+        """整体位移对上了，却有小节对不上上一帧：上一帧里它被播放光标切成了两半、被遮住了，或者滚动中途拖影少了一根
+        小节线、和旁边一格连成了一格。按累计位移往前几帧找同一位置、长相一样的小节，接到它的槽位上。"""
         taken = {id(slot) for slot in assigned if slot is not None}
         for index, measure in enumerate(measures):
             if assigned[index] is not None:
                 continue
             tol = max(6.0, 0.4 * measure.spacing)
-            for previous, previous_slots, _step in reversed(self._history):
+            for (previous, previous_slots, _step), before in zip(reversed(self._history), reversed(self._places)):
+                if before[0] != place[0]:
+                    continue
+                dx, dy = place[1] - before[1], place[2] - before[2]
                 found = next(
                     (
                         slot
                         for old, slot in zip(previous.measures, previous_slots)
                         if id(slot) not in taken
-                        and abs(old.left - measure.left) <= tol
-                        and abs(old.right - measure.right) <= tol
-                        and abs(old.top - measure.top) <= tol
+                        and abs(old.left + dx - measure.left) <= tol
+                        and abs(old.right + dx - measure.right) <= tol
+                        and abs(old.top + dy - measure.top) <= tol
                         and loosely_same(old, measure)
                         and not numbers_conflict(old, measure)
                         and not slot_conflict(slot, measure)
@@ -280,10 +341,10 @@ class Tracker:
         self._next_id += 1
         return slot
 
-    def _match_tail(self, measures: list[Measure]) -> list[Slot | None] | None:
+    def _match_tail(self, measures: list[Measure], single: bool = True) -> list[Slot | None] | None:
         """翻页后，本帧开头若接着已收序列的末尾，重叠的部分对上已有槽位。
 
-        至少要连着对上两个小节。只对上一个时，多半是新页恰好以一样的小节开头。
+        至少要连着对上两个小节。只对上一个时，多半是新页恰好以一样的小节开头。single：整帧只有一个小节时，对上一个也算。
         """
         tail = self.slots[-_TAIL:]
         best: tuple[int, int] | None = None
@@ -300,7 +361,7 @@ class Tracker:
             ):
                 if best is None or span > best[1]:
                     best = (start, span)
-        if best is None and len(measures) == 1:
+        if best is None and single and len(measures) == 1:
             # 整帧只有一个小节（片头、淡入淡出以后）：和末尾某个槽位位置一样、长相一样，就是它又出现了。
             only = measures[0]
             tol = max(6.0, 0.4 * only.spacing)
@@ -345,11 +406,13 @@ def _match_motion(
     current: FrameMeasures,
     travelled: tuple[float, float] | None = (0.0, 0.0),
     glimpse: bool = False,
+    beat: float | None = None,
 ) -> tuple[tuple[float, float], list[Slot | None]] | None:
     """求两帧之间的整体位移，按位移把本帧小节对到上一帧的槽位。对不上返回 None。
 
     travelled：previous 之后、本帧之前跳过的那几帧已经挪了多少（None 是不知道）。
-    glimpse：本帧是滚动中途补看的，有拖影。"""
+    glimpse：本帧是滚动中途补看的，有拖影。
+    beat：到 previous 为止弹到了哪一列（previous 的坐标），不知道是 None。"""
     old = previous.measures
     new = current.measures
     spacing = current.spacing
@@ -375,9 +438,13 @@ def _match_motion(
     # 滚动中途有拖影，号常读错（125 读成 121、把握 0.64）：拿号去否位移时只认读得很准的。
     read = _SURE if glimpse else _READ
     ahead = travelled if travelled is not None and abs(travelled[0]) + abs(travelled[1]) > tol_x + tol_y else None
-    best: tuple[tuple[bool, int, int, float], tuple[float, float]] | None = None
+    best: tuple[tuple[bool, int, int, int, float], tuple[float, float]] | None = None
     for dx, dy in offsets:
         if ahead is not None and dx * ahead[0] + dy * ahead[1] < 0.5 * (ahead[0] ** 2 + ahead[1] ** 2):
+            continue
+        # 翻屏把下一小节挪到最左边，它和这一屏里的某一小节一模一样时，长相分不出挪了几格：按错的位移算，弹奏位置会倒退。
+        # shortcut: 不认同一屏里往回跳的反复，见到这种视图又带反复记号、没有号的视频时再看反复线。
+        if beat is not None and current.beat is not None and current.beat < beat + dx - 2.0 * spacing:
             continue
         still = abs(dx) <= tol_x and abs(dy) <= tol_y
         support = 0
@@ -387,13 +454,14 @@ def _match_motion(
         agree = disagree = 0
         # 位置、长相都对上，号却读得很准又不一样（numbers_conflict）的配对：不算进 support，单独数。
         refuted = 0
+        # 钉着“#29”时，最左边配上的那一对，两边数出来的“第几小节”差多少。只看最左边的：少认一根小节线，它后面的都差一格。
+        slip = 0
         used: set[int] = set()
         for j, b in enumerate(new):
             left = b.left - dx
             top = b.top - dy
-            if not _was_visible(previous, left, left + b.width, top, tol_y):
-                continue
-            expected += 1
+            # 贴着画面边的那一格，上一帧里不一定收得到；真收到了的照样拿来比，只是不强求。
+            expected += _was_visible(previous, left, left + b.width, top, tol_y)
             for position, a in enumerate(old):
                 if position in used:
                     continue
@@ -409,6 +477,8 @@ def _match_motion(
                 ):
                     used.add(position)
                     support += 1
+                    if support == 1 and current.pinned is not None and previous_slots[position].ordinals:
+                        slip = abs(previous_slots[position].ordinals.most_common(1)[0][0] - (current.pinned + 1 + j))
                     if _numbers_differ(a, b) or (not labels_agree(a, b) and not _numbers_same(a, b)):
                         conflicts += 1
                     if a.number is not None and b.number is not None and min(a.number_score, b.number_score) >= read:
@@ -417,6 +487,9 @@ def _match_motion(
                         disagree += not same
                     break
         if support == 0 or support < 0.6 * expected:
+            continue
+        # 两小节一循环的段落、一长串空小节，长相分不出错开了几格。
+        if slip >= 2:
             continue
         # 往回走的位移只靠一个长得一样的小节撑着：反复段里两种小节交替出现（A B A B），翻页时很容易碰巧对上一个，不算。
         forward = dx <= tol_x and dy <= tol_y
@@ -442,7 +515,7 @@ def _match_motion(
         # 谱是往左、往上走的。往回走的位移只在没有别的解释时才用。
         # 然后对上的越多越好，小节号冲突的越少越好（音符一样的相邻小节靠它分开）；
         # 再一样时位移越小越好（取帧够密时，真位移不到半个小节）。
-        rank = (forward, support - conflicts, -conflicts, -(abs(dx) + abs(dy)))
+        rank = (forward, -slip, support - conflicts, -conflicts, -(abs(dx) + abs(dy)))
         if best is None or rank > best[0]:
             best = (rank, (dx, dy))
     if best is None:
@@ -529,6 +602,18 @@ def _was_visible(previous: FrameMeasures, left: float, right: float, top: float,
     if left < x0 + margin or right > x1 - margin:
         return False
     return any(abs(row - top) <= tol_y for row in previous.rows)
+
+
+def unseen_bars(tracker: Tracker) -> list[float]:
+    """正在弹、画面里却始终没露全的小节：各在视频第几秒。小节比一屏还宽时，前半在这一屏、后半在下一屏，收不到整格。
+    连着三帧以上才算，翻屏那一两帧不算。"""
+    runs: list[list[float]] = []
+    for seconds in tracker._unseen:
+        if runs and seconds - runs[-1][-1] <= 0.7:
+            runs[-1].append(seconds)
+        else:
+            runs.append([seconds])
+    return [round(run[0], 1) for run in runs if len(run) >= 3]
 
 
 def ordered_slots(tracker: Tracker, min_seen: int = 3) -> list[Slot]:

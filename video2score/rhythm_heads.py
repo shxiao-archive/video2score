@@ -85,11 +85,14 @@ def _line_rows(height: int, lines: list[float], spacing: float) -> np.ndarray:
     """谱线和上下各四条加线所在的那几行（量空心符头时，环里被线穿过的地方不算墨）。"""
     rows = np.zeros(height, bool)
     reach = max(1, int(round(0.1 * spacing)))
-    positions = list(lines) + [lines[0] - k * spacing for k in range(1, 5)] + [lines[-1] + k * spacing for k in range(1, 5)]
-    for line in positions:
+    positions = [(line, reach) for line in lines]
+    for k in range(1, 5):
+        # 加线的位置是按线距往外推的，推到第三条起会差出一行。
+        positions += [(line, reach + (k >= 3)) for line in (lines[0] - k * spacing, lines[-1] + k * spacing)]
+    for line, around in positions:
         row = int(round(line))
         if 0 <= row < height:
-            rows[max(0, row - reach) : row + reach + 1] = True
+            rows[max(0, row - around) : row + around + 1] = True
     return rows
 
 
@@ -273,7 +276,8 @@ def _staccato(ink: np.ndarray, head_x: float, head_y: float, stem_up: bool, spac
         y0, y1 = int(head_y - 2.0 * spacing), int(head_y - 0.5 * spacing)
     # 往外多看半个线距：小点连着的连线尖头、背景图碎块在大一圈的框里就不再是孤立的小点。
     margin = int(round(0.5 * spacing))
-    if x0 - margin < 0 or y0 - margin < 0 or x1 + margin > ink.shape[1] or y1 + margin > ink.shape[0]:
+    # 下加线音离 TAB 近，框会伸出读图范围：伸出去的那截不看，碰着边的仍不算。
+    if x0 - margin < 0 or y0 - margin < 0 or x1 + margin > ink.shape[1]:
         return False
     patch = ink[y0 - margin : y1 + margin, x0 - margin : x1 + margin].astype(np.uint8)
     count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(patch, connectivity=8)
@@ -409,8 +413,8 @@ def _x_head_center(no_lines: np.ndarray, stem_x: int, end: int, stem_up: bool, s
     rows = np.flatnonzero(no_lines[y0:y1, left:right].any(axis=1))
     if not len(rows):
         return None
-    # 只要离末端最近的那段连续的墨（谱线抹掉留下的一两行空隙不算断开）。
-    gap = max(2, int(round(0.2 * spacing)))
+    # 只要离末端最近的那段连续的墨（谱线、加线抹掉留下的一两行空隙不算断开）。
+    gap = max(3, int(round(0.2 * spacing)))
     runs = np.split(rows, np.flatnonzero(np.diff(rows) > gap) + 1)
     run = min(runs, key=lambda r: 0 if r[0] <= end - y0 <= r[-1] else min(abs(r[0] - (end - y0)), abs(r[-1] - (end - y0))))
     height = run[-1] - run[0] + 1

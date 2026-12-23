@@ -20,7 +20,7 @@ import numpy as np
 from video2score.images import read_gray
 from video2score.header import key_signature
 from video2score.inkcheck import tab_digit_ink
-from video2score.measures import ABOVE_EXTRA
+from video2score.measures import ABOVE_OVERLAP
 from video2score.rhythm import BASE, Event, dashed_stem_event, fermatas, has_accidental, read_staff_rhythm, staff5, stem_event, whole_event
 from video2score.tab import (
     Bank,
@@ -30,6 +30,8 @@ from video2score.tab import (
     bass_attacks,
     legato_letters,
     bends,
+    drop_ghost_slides,
+    ending_bracket,
     fill_frets,
     mark_arcs,
     onsets,
@@ -40,7 +42,7 @@ from video2score.tab import (
     vibratos,
     vote_frets,
 )
-from video2score.tabrhythm import multirest_digits, read_multirest, read_tab_rhythm, time_signature
+from video2score.tabrhythm import multirest_digits, read_multirest, read_tab_rhythm, rest_digits_cut, time_signature
 from video2score.tidy import geometry, has_multirest, simile_mark
 
 # 下面这些名字搬到了子模块；这里照样导出，原来的导入路径都还能用。
@@ -50,7 +52,7 @@ from video2score.tabscore_model import (  # noqa: F401
 )
 from video2score.tabscore_tuning import (  # noqa: F401
     _KEY_REFERENCE, _LETTERS, _SHARP_ORDER, _TUNE_SAMPLES, _check_key_changes, _fret_from_head,
-    _HEAD_GAP, _check_heads, _settle_dead_frets, _written_from_head, tuning_from_heads,
+    _HEAD_GAP, _check_heads, _settle_dead_frets, _settle_split_votes, _written_from_head, tuning_from_heads,
 )
 from video2score.tabscore_meter import (  # noqa: F401
     _METERS, _base, _choose, _copy_similes, _drop_held_tail, _expand_multirests, _fit_meter,
@@ -58,12 +60,12 @@ from video2score.tabscore_meter import (  # noqa: F401
     _with_base,
 )
 from video2score.tabscore_link import (  # noqa: F401
-    _from_reserve, _link_arcs, _link_bends, _link_slides, _link_ties, _link_vibrato, _merge_slurs,
+    _from_reserve, _link_across_bars, _link_arcs, _link_bends, _link_slides, _link_ties, _link_vibrato, _merge_slurs,
     _PAIRS, _pair, _repair_pairs, _score_note, _slide_owners, _tie_arcs,
 )
 from video2score.tabscore_xml import (  # noqa: F401
     _LEVELS, _articulations_xml, _attributes, _beams, _mark_xml, _note_xml, _ornaments_xml, _spell,
-    _stems, _technical_xml, write_musicxml,
+    _stems, _technical_xml, write_musicxml, written_numbers,
 )
 
 
@@ -134,13 +136,27 @@ def score_marks(job_dir: Path) -> Marks:
     top = float(first["staff_top"]) + float(first["lines"][0])
     paths = [first["image"], first.get("raw"), *(first.get("raws") or [])]
     images = [read_gray(job_dir / path) for path in paths if path]
-    tempos = [found for image in images if image is not None and (found := read_tempo(image, top, float(first["spacing"]), tuple(first["bars"][:2]))) is not None]
+    spacing = float(first["spacing"])
+    tempos = [found for image in images if image is not None and (found := read_tempo(image, top, spacing, tuple(first["bars"][:2]))) is not None]
     above_path = job_dir / "measures" / "tempo.png"
     if not tempos and above_path.is_file():
-        # 速度印得高、小节图上沿把它截断了：读横跨上沿另截的那一条（旧作业没有这张图）。
+        # 速度印得高、小节图上沿把它截断了：读横跨上沿另截的那一条（旧作业没有这张图）。条的下沿在小节图上沿往下 ABOVE_OVERLAP 个线距。
         above = read_gray(above_path)
-        found = read_tempo(above, top + round(ABOVE_EXTRA * float(first["spacing"])), float(first["spacing"]), tuple(first["bars"][:2])) if above is not None else None
+        extra = above.shape[0] - round(ABOVE_OVERLAP * spacing) if above is not None else 0
+        found = read_tempo(above, top + extra, spacing, tuple(first["bars"][:2]), reach=above.shape[0] / spacing + 6.0) if above is not None else None
         tempos = [found] if found is not None else []
+    if not tempos and len(library) > 1:
+        # “Moderate ♩ = 181” 比第一小节宽，伸进了第二小节：两格在小节线处拼起来再读。
+        second = library[1]
+        right = [read_gray(job_dir / path) for path in (second["image"], second.get("raw"), *(second.get("raws") or [])) if path]
+        shift = round(float(second["staff_top"]) + float(second["lines"][0]) - top)
+        for image, other in zip(images, right):
+            if image is None or other is None or shift:
+                continue
+            height = min(image.shape[0], other.shape[0])
+            joined = np.hstack([image[:height, : int(first["bars"][1])], other[:height, int(second["bars"][0]) :]])
+            found = read_tempo(joined, top, spacing, (int(first["bars"][0]), joined.shape[1]))
+            tempos += [found] if found is not None else []
     marks.tempo = Counter(tempos).most_common(1)[0][0] if tempos else None
     return marks
 
@@ -156,11 +172,17 @@ def _prefix_meter(job_dir: Path, record: dict) -> Fraction | None:
 
 
 def _staff_start(image: np.ndarray, lines: list[float], spacing: float) -> int | None:
-    """五线谱上下各一个线距里第一列有墨的地方（行首的竖线或谱号）；没有墨返回 None。"""
+    """五线谱上下各一个线距里第一列有墨的地方（行首的竖线或谱号）；没有墨返回 None。
+    最左边是连着五线谱和 TAB 的大括号时，从它右边两个半线距内的行首竖线算起。"""
     y0 = max(0, int(lines[0] - spacing))
     y1 = min(image.shape[0], int(lines[-1] + spacing) + 1)
     columns = np.flatnonzero((image[y0:y1] < 128).any(axis=0)) if y1 > y0 else np.array([])
-    return int(columns[0]) if columns.size else None
+    if not columns.size:
+        return None
+    first = int(columns[0])
+    near = image[int(lines[0]) : int(lines[-1]) + 1, first : first + int(round(2.5 * spacing))] < 128
+    whole = np.flatnonzero(near.mean(axis=0) >= 0.95)
+    return first + int(whole[0]) if whole.size else first
 
 
 def read_job(job_dir: Path, progress: Callable[[str], None] | None = None, marks: Marks | None = None) -> list[ScoreMeasure]:
@@ -206,14 +228,26 @@ def read_job(job_dir: Path, progress: Callable[[str], None] | None = None, marks
         image = clean if clean is not None else (images[0] if images else None)
         measure.repeat_start, end = repeat_signs(image, staves, tuple(record["bars"])) if image is not None else (False, False)
         measure.repeat_times = 2 if end else 0
+        if image is not None and staff is not None and ending_bracket(image, staff.lines[0], staff.spacing, tuple(record["bars"])):
+            measure.issues.append("上方印着房子记号（1.、2. 各走各的结尾），没写进谱里，请核对")
         later = loaded[index + 1] if index + 1 < len(loaded) else None
         if end and later is not None and images and later[1]:
             from video2score.marks import read_repeat_times
 
-            # 没印“Nx”就是两遍。
-            times = read_repeat_times(images[0], later[1][0], (float(record["staff_top"]), float(later[0]["staff_top"])), float(record["spacing"]), (int(record["bars"][1]), int(later[0]["bars"][0])))
-            measure.repeat_times = times or 2
+            # 几帧各读一遍取最多的。没印“Nx”就是两遍。
+            tops = (float(record["staff_top"]), float(later[0]["staff_top"]))
+            seam = (int(record["bars"][1]), int(later[0]["bars"][0]))
+            found = [read_repeat_times(left, right, tops, float(record["spacing"]), seam) for left in images for right in later[1]]
+            read = [value for value in found if value is not None]
+            if 2 * len(read) > len(found):
+                times = Counter(value for value, _sure in read if value).most_common(1)
+                measure.repeat_times = times[0][0] if times else 2
+                if len({value for value, _sure in read}) > 1 or not all(sure for _value, sure in read):
+                    measure.issues.append(f"反复线上方印的遍数看不清，先按 {measure.repeat_times} 遍写，请核对")
+            else:
+                measure.repeat_times = 2
     _link_ties(measures)
+    _link_across_bars(measures)
     _link_slides(measures)
     _link_arcs(measures)
     _merge_slurs(measures)
@@ -226,11 +260,13 @@ def read_job(job_dir: Path, progress: Callable[[str], None] | None = None, marks
     _check_key_changes(measures, marks.key or 0, bass, marks.tuning)
     if marks.tuning is None:
         marks.tuning = tuning_from_heads(measures, marks)
+    _settle_split_votes(measures, marks)
     _notes_from_heads(measures, marks)
     digits: list[list[np.ndarray]] = []
     rests: list[bool] = []
     similes: list[int] = []
-    for measure, record, start in zip(measures, library, starts):
+    cut: list[bool] = []
+    for measure, (record, images, *_rest), start in zip(measures, loaded, starts):
         clean = read_gray(job_dir / record["image"])
         spacing = float(record["spacing"])
         top = float(record["staff_top"]) + float(record["lines"][0])
@@ -239,16 +275,22 @@ def read_job(job_dir: Path, progress: Callable[[str], None] | None = None, marks
             digits.append([])
             rests.append(False)
             similes.append(0)
+            cut.append(False)
             continue
         digits.append(multirest_digits(clean, top, spacing, bars))
+        cut.append(rest_digits_cut(clean, images, top, spacing, bars))
         geo = geometry(record["staff_top"], tuple(record["lines"]), record["layout"], record["kind"], spacing, bars[0], bars[1])
         ink = (255.0 - clean.astype(np.float32)) / 255.0
         rests.append(has_multirest(ink, geo))
         similes.append(simile_mark(ink, geo))
+        if measure.signature and (tab := tab_staff(record)) is not None:
+            # 有的软件在 TAB 上也印拍号，它的两个数字不是漏了的音。
+            span = time_signature((255 - clean >= 110).astype(np.uint8), tab, bars, start=start)[1]
+            start = span[1] if span is not None else start
         if not rests[-1] and not similes[-1] and all(note.rest or not note.frets for note in measure.notes) and tab_digit_ink(clean, geo, start, (measure.repeat_start, bool(measure.repeat_times))):
             measure.issues.append("整小节写成休止，但 TAB 上有像数字的墨迹：可能漏了音，请核对")
     _copy_similes(measures, similes)
-    _expand_multirests(measures, library, digits, rests)
+    _expand_multirests(measures, library, digits, rests, cut)
     measures = _drop_held_tail(measures)
     # 揉弦配到下一个发声的音：放在抄单小节反复、按符头补音、去掉结尾延音小节之后，“下一个音”才是最后写出去的那个。
     _link_vibrato(measures)
@@ -385,6 +427,7 @@ def _read_measure(
     if clean is not None and clean.shape == image.shape:
         readings.append(read_frets(clean, tab, bank, bars=bars))
         frets = fill_frets(frets, readings[-1], tab.spacing)
+        drop_ghost_slides(clean, tab, frets, (bars[0], bars[-1]))
     # 没过投票的零星读数留着：五线谱上有音、投票结果里这儿没数字时拿来用（播放高亮盖住了大半帧）。
     reserve = [note for reading in readings for note in reading]
     mark_arcs(image, tab, frets, bars=(bars[0], bars[-1]))

@@ -18,21 +18,21 @@ from video2score.ocr import _font_paths, fit_gray
 # 下面这些名字搬到了子模块；这里照样导出，原来的导入路径都还能用。
 from video2score.tab_glyph import (  # noqa: F401
     _CLEAR_MARGIN, _EXTRA, _TWIN, MIN_MARGIN, MIN_SCORE, _Glyph, Bank, FretNote, Onset, TabStaff,
-    _chamfer_decide, _circle_digit, _claim, _cluster, _columns, _digit_scores, _distinct, _glyphs,
+    _chamfer_decide, _circle_digit, _claim, _cluster, _columns, _digit_scores, _distinct, _glyphs, _keep_brackets,
     _longest_run, _on_string, _open_circle, _ranked, _rejoin, _render, _shifted_corr,
     _tab_bank_from_fonts, _through_line, _trim_line_stubs, _union, _unit_rows, _widen,
     adapted_tab_bank, classify, tab_bank,
 )
 from video2score.tab_segment import (  # noqa: F401
     _MAX_SPLITS, _arc_side, _below_arc, _crop, _even_split, _join_slash, _largest_part, _looks_like_rest,
-    _looks_like_x, _narrow, _paren_side, _read_glyph, _segment_note, _segments, _single_stroke,
+    _cut_digit, _looks_like_x, _narrow, _paren_side, _read_glyph, _segment_note, _segments, _single_stroke,
     _slash_direction, _slash_prefix, _split_count, _split_run, _split_slash, _top_bar,
-    _trim_sparse_edges, _without_tails,
+    _trim_sparse_edges, _without_tails, _x_beside,
 )
 from video2score.tab_marks import (  # noqa: F401
-    _arcs, _attach_slashes, _attack_letter, _between_slide, _cut_arc, _dot_pair, _exit_slide,
+    _arc_ends, _arcs, _attach_slashes, _attack_letter, _between_slide, _cut_arc, _deepest, _dot_pair, _exit_slide,
     _flat_slash, _joined_sl, _legato_text, _lone_slash, _period, _runs, bass_attacks, bends, legato_letters,
-    mark_arcs, repeat_signs, staccato_dots, vibratos,
+    drop_ghost_slides, ending_bracket, mark_arcs, repeat_signs, staccato_dots, vibratos,
 )
 
 
@@ -208,12 +208,14 @@ def _read_group(
                 if cut_label is not None and cut_label.isdigit():
                     arcs[id(cut)] = _arc_side(glyph, cut)
                     glyph, label, score, canvas = cut, cut_label, cut_score, cut_canvas
-        if label in ("(", ")", "1") and typical and glyph.height >= 1.15 * typical:
+        # 整块有半个高那么宽：括号和 1 都没这么宽（弧线的一头断开挂在 4 的脚下，整块会认成 1）。
+        wide = glyph.width > 0.5 * glyph.height
+        if label in ("(", ")", "1") and typical and (wide or glyph.height >= 1.15 * typical):
             # 两位数的 1 压着下面那根弦的斜线，隔一两行空白拼成了一个高块，会被当成括号：最大的一块墨自己就是很准的数字，用它。
             main = _largest_part(glyph)
-            if main is not None and 0.85 * typical <= main.height < 0.85 * glyph.height:
+            if main is not None and (0.7 if wide else 0.85) * typical <= main.height < 0.85 * glyph.height:
                 main_label, main_score, main_canvas = _read_glyph(main, region, bank)
-                if main_label is not None and main_label.isdigit() and main_score >= 0.85:
+                if main_label is not None and main_label.isdigit() and main_score >= (0.7 if wide and main_label != "1" else 0.85):
                     glyph, label, score, canvas = main, main_label, main_score, main_canvas
         if label in ("(", ")", "1") and typical and glyph.height > 1.5 * typical:
             # 括号只比数字高三成左右。高出一半以上的是 "1" 和挂在下面的弧线（延音、sl.）、弦线残段连成的一块，
@@ -228,6 +230,10 @@ def _read_group(
             pair = _split_slash(glyph, region, bank)
             if pair is not None:
                 read.extend(pair)
+                continue
+            cut_digit = _cut_digit(glyph, region, bank, typical)
+            if cut_digit is not None:
+                read.append(cut_digit)
                 continue
             # 斜线斜穿过后面那个数字（"(5)\2"）：切不出认得的数字，但紧跟在一个音后面、左半截是完整的一道斜线，
             # 斜线记到前一个音上；剩下的当认不出的块（五线谱上有音时按符头补）。
@@ -245,6 +251,10 @@ def _read_group(
         if label is None and _looks_like_x(glyph):
             # 闷音的 X 被弦线穿过、笔画粗细不一，模板对不上，看形状：两道斜笔交叉。
             label, score = "X", 0.6
+        if label is None and typical and glyph.width > 1.1 * typical:
+            crossed = _x_beside(glyph, region, bank, typical)
+            if crossed is not None:
+                glyph, label, score, canvas = crossed
         if label is None:
             # 数字和旁边拖出去的滑音线、弦线残段拼成了一块：只取最大的一块连通墨再认。
             # 不到半个字高的不是数字（右括号被弦线切成两半，剩下的一小截像个 1，"(2)" 会读成 21）。
@@ -416,6 +426,7 @@ def vote_frets(readings: list[list[FretNote]], spacing: float) -> list[FretNote]
                 legato=sum(note.legato for _f, note in cluster) * 2 > len(cluster),
                 slur_next=sum(note.slur_next for _f, note in cluster) * 2 > len(cluster),
                 canvases=best.canvases,
+                others=tuple(value for value in weights if value != fret),
                 weak=len(frames) * 2 == len(readings),
                 slide_weak=slide is not None and len(slides) * 2 == len(cluster),
             )

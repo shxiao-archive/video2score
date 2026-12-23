@@ -121,8 +121,10 @@ def tab_digit_ink(clean: np.ndarray, geo, start: int | None = None, repeats: tup
     # 谱线穿过数字会把它切成上下两截，竖着合一下。
     ink = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((max(3, int(round(0.25 * spacing))), 1), np.uint8))
     count, _labels, stats, _centers = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    # 有的软件在 TAB 上也画一个全休止：实心的扁方块，不是数字。
     return sum(
         1
         for _x, _y, w, h, area in stats[1:count]
-        if 0.45 * spacing <= h <= 1.6 * spacing and 0.15 * spacing <= w <= 1.6 * spacing and area >= (0.25 * spacing) ** 2
+        if not (w >= 1.4 * h and area >= 0.85 * w * h)
+        and 0.45 * spacing <= h <= 1.6 * spacing and 0.15 * spacing <= w <= 1.6 * spacing and area >= (0.25 * spacing) ** 2
     )

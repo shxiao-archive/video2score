@@ -190,6 +190,24 @@ def _link_slides(measures: list[ScoreMeasure]) -> None:
             note.marks.add("doit" if fret.slide == "/" else "falloff")
 
 
+def _link_across_bars(measures: list[ScoreMeasure]) -> None:
+    """跨过小节线的弧线，两格各看得到靠着音的一截。带 "sl." 的滑音两头都有：连奏滑音另画了弧线。
+    MuseScore 的延音跨小节后照样印数字（GP 印成带括号的）：小节最后一个音的弧线往右伸出去，
+    下一小节头一个音左边有弧线伸进来（或前一道弧线认得全、一直到小节线），两个音同弦同品，才算延音。"""
+    for measure, following in zip(measures, measures[1:]):
+        if not measure.notes or not following.notes:
+            continue
+        last, first = measure.notes[-1], following.notes[0]
+        for fret in last.frets:
+            if fret.slide and fret.legato and fret.arc_out and any(item.string == fret.string and item.arc_in for item in first.frets):
+                fret.slur_next = True
+        same = [(fret.string, fret.fret, fret.dead) for fret in last.frets] == [(fret.string, fret.fret, fret.dead) for fret in first.frets]
+        if last.rest or first.rest or last.grace or first.grace or not last.frets or not same or first.tie_from_previous:
+            continue
+        if all(a.arc_next or (a.arc_out and b.arc_in) for a, b in zip(last.frets, first.frets)):
+            last.tie_to_next, first.tie_from_previous = True, True
+
+
 def _link_arcs(measures: list[ScoreMeasure]) -> None:
     """TAB 数字上搭着的弧线变成击弦、勾弦：从弧线起头的音，沿同一根弦往后走到弧线收尾的音（最多 4 个音）；
     每两个相邻的音，后一个品位高是击弦（hammer-on），低是勾弦（pull-off）。没找到收尾的，只连到下一个音。"""
@@ -424,6 +442,9 @@ def _slide_owners(image: np.ndarray, staff, notes: list[ScoreNote]) -> None:
         beyond, short = sign * (ay - middle) / spacing, sign * (middle - by) / spacing
         leaving = min(abs(beyond), abs(beyond - 0.5)) + abs((left - first.x) / spacing - 1.05)
         arriving = min(abs(short), abs(short - 0.5)) + abs((second.x - right) / spacing - 0.87)
+        if abs(ay - by) < 0.1 * spacing:
+            # 前后同一个音，高低帮不上忙，两边的间距又差不多时算滑入：滑出去再弹同一个音的谱上基本见不到。
+            arriving -= 0.15
         first.slide_owner = "in" if arriving < leaving else "out"
 
 

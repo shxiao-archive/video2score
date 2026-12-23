@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import cv2
 import numpy as np
@@ -16,8 +16,8 @@ from video2score.staff import Staff, System, chroma, find_systems
 # 小节上下各留几个线距：上面是小节号、高音和演奏记号，下面是 TAB 下方的节奏符干。
 PAD_ABOVE = 6.0
 # 行首格另截的速度条：从小节图上沿再往上 ABOVE_EXTRA 个线距，截到上沿往下 ABOVE_OVERLAP 个线距
-# （速度记号有时印到谱表上方 7 个线距，横跨小节图上沿，这一条里是完整的）。
-ABOVE_EXTRA = 2.0
+# （速度记号有时印到谱表上方 9 个线距，横跨或高出小节图上沿，这一条里是完整的）。
+ABOVE_EXTRA = 4.0
 ABOVE_OVERLAP = 2.0
 PAD_BELOW = 4.5
 # 小节号所在的一块：小节线左边、右边、上面各几个线距。
@@ -31,6 +31,8 @@ HEAD_LABEL_LEFT = 1.0
 HEAD_LABEL_RIGHT = 4.5
 # 整页模式下，一行里细横线占纸宽这么多就算谱线。
 _PAGE_COVER = 0.2
+# 最后一行常只剩一两小节，谱线占不到上面那么多：只在已认出的最后一行下面用这个门槛再找（见 _short_last_row）。
+_SHORT_ROW_COVER = 0.1
 # 签名图的线距。要能分出 TAB 上的 3 和 5、符头差半个线距；再细就会被压缩噪点拖累。
 _SIGNATURE_SPACING = 8.0
 # 翻页前后两截的重叠里，字对不上的比例在这以内才拼（和 same_measure 同一个口径）。
@@ -58,6 +60,8 @@ class Measure:
     head: np.ndarray | None = field(repr=False, default=None)
     label: np.ndarray | None = field(repr=False, default=None)
     label_valid: np.ndarray | None = field(repr=False, default=None)
+    # 比较号区的笔画时，哪些像素算数：在画面里（label_valid）、又没被播放位置的色框罩住（_beat_box）。
+    head_valid: np.ndarray | None = field(repr=False, default=None)
     # 谱行第一小节才有：谱号、调号、拍号后面那一块。行首小节的号印在这儿，不在小节线上方。
     head_label: np.ndarray | None = field(repr=False, default=None)
     head_label_valid: np.ndarray | None = field(repr=False, default=None)
@@ -102,6 +106,12 @@ class FrameMeasures:
     rows: list[float]
     spacing: float
     measures: list[Measure]
+    # 钉在谱头上方的“#29”（ocr.read_pinned）：画面最左边露着的那一小节的号。没有是 None。
+    pinned: int | None = None
+    # 左边盖着一块固定的谱头（_panel_edge）。
+    panel: bool = False
+    # 盖着固定谱头、没有别的行时，罩住正在弹的那个音的色框（_beat_box）左边在哪一列。没有是 None。
+    beat: float | None = None
 
 
 def frame_measures(
@@ -137,22 +147,38 @@ def frame_measures(
         systems = systems[whole[0] : whole[-1] + 1]
     if not systems:
         return None
+    if page:
+        systems += _short_last_row(crop, gray, color, systems[-1])
     darkness, tinted = darkness_map(crop, with_tinted=True, gray=gray, color=color)
     measures: list[Measure] = []
+    panels = [_panel_edge(gray, system) for system in systems]
     for row, system in enumerate(systems):
         upper = (systems[row - 1].bottom + system.top) / 2.0 if row > 0 else 0.0
         lower = (system.bottom + systems[row + 1].top) / 2.0 if row + 1 < len(systems) else float(y1 - y0)
         upper, lower = _band_edges(gray, system, upper, lower)
         measures.extend(
-            _system_measures(frame, system, box, upper + y0, lower + y0, darkness, row, tinted)
+            _system_measures(frame, system, box, upper + y0, lower + y0, darkness, row, tinted, scale, panels[row])
         )
     spacing = float(np.median([system.spacing for system in systems]))
+    pinned = beat = None
+    if len(systems) == 1 and panels[0] is not None and (veil := _beat_box(tinted, systems[0])) is not None:
+        beat = float(np.flatnonzero(veil)[0] + box[0])
+    if len(systems) == 1:
+        from video2score.ocr import read_pinned
+
+        top = systems[0].top
+        rows = slice(max(0, int(top - 6.5 * spacing)), max(0, int(top - 2.4 * spacing)))
+        if rows.stop - rows.start >= 2 * spacing:
+            pinned = read_pinned(darkness[rows, : int(round(8 * spacing))], spacing)
     return FrameMeasures(
         frame=frame,
         box=box,
         rows=[system.top + y0 for system in systems],
         spacing=spacing,
         measures=measures,
+        pinned=pinned,
+        panel=any(edge is not None for edge in panels),
+        beat=beat,
     )
 
 
@@ -273,6 +299,23 @@ def _glyph_mask(rgb: np.ndarray, spacing: float) -> np.ndarray:
     return (ink > 0) & (lines == 0)
 
 
+def _short_last_row(crop: np.ndarray, gray: np.ndarray, color: np.ndarray, last: System) -> list[System]:
+    """整页视图里 last 下面那行没排满的谱（全曲结尾只剩一两小节）。和 last 结构、线距、左边都一样才算。
+    不能整张图放低门槛：满行上下的符杠也会凑成线，把真的谱行挤掉。"""
+    top = int(last.bottom + last.spacing)
+    if gray.shape[0] - top < last.bottom - last.top:
+        return []
+    found = find_systems(crop[top:], _SHORT_ROW_COVER, gray[top:], color[top:])
+    return [
+        replace(system, staves=tuple(replace(staff, lines=tuple(y + top for y in staff.lines)) for staff in system.staves))
+        for system in found
+        if len(system.bars) >= 2
+        and abs(system.left - last.left) <= last.spacing
+        and [staff.count for staff in system.staves] == [staff.count for staff in last.staves]
+        and all(abs(a.spacing - b.spacing) <= 0.1 * b.spacing for a, b in zip(system.staves, last.staves))
+    ]
+
+
 def _band_edges(gray: np.ndarray, system: System, upper: float, lower: float) -> tuple[float, float]:
     """谱带的上下沿：谱线外侧第一条横贯画面的明暗分界。小节图不越过它。
 
@@ -306,6 +349,31 @@ def _band_edges(gray: np.ndarray, system: System, upper: float, lower: float) ->
     return upper, lower
 
 
+def _panel_edge(gray: np.ndarray, system: System) -> int | None:
+    """横向滚动的打谱软件把谱头（乐器名、谱号、调号、拍号）钉在画面左边，盖住滚过去的谱，右沿有一道阴影：
+    从谱线上方到下方，七成以上的行（露出半截的音会盖住几行）都在同一列突然变暗，再往右一点点亮回纸色。返回这一列（谱面框里的 x），没有返回 None。
+    小节线、符干、光标右边两三个像素就回到纸色，不是。"""
+    spacing = system.spacing
+    lines = np.concatenate([np.asarray(staff.lines, float) for staff in system.staves])
+    rows = np.arange(max(0, int(system.top - spacing)), min(gray.shape[0], int(system.bottom + 0.5 * spacing)))
+    rows = rows[np.abs(rows[:, None] - lines[None, :]).min(axis=1) > 2]
+    start, width = max(0, int(system.left + 4 * spacing)), int(round(1.5 * spacing))
+    stop = min(int(system.left + 30 * spacing), gray.shape[1] - width - 2)
+    if not rows.size or stop <= start:
+        return None
+    band = gray[rows, start : stop + width + 2].astype(np.int16)
+    drop = band[:, :-2] - band[:, 2:]
+    near = max(4, int(round(0.2 * spacing)))
+    for x in np.flatnonzero(((drop >= 30) & (drop <= 140)).mean(axis=0) >= 0.7):
+        profile = np.median(band[:, x : x + 2 + width], axis=0)
+        # 左边一刀切：再往左几列还是纸色。两边都慢慢变暗的是画面自带的暗纹；左边更黑的是小节线，右边挨着的是光标。
+        if x < 4 or abs(np.median(band[:, x - 4]) - profile[0]) > 6:
+            continue
+        if len(profile) == 2 + width and profile[2 + near] < profile[0] - 20 and profile[-1] >= profile[0] - 10 and (np.diff(profile[3:]) >= -4).all():
+            return start + int(x)
+    return None
+
+
 def _system_measures(
     frame: Frame,
     system: System,
@@ -315,8 +383,10 @@ def _system_measures(
     darkness: np.ndarray,
     row: int,
     tinted: np.ndarray | None = None,
+    scale: float = 1.0,
+    panel: int | None = None,
 ) -> list[Measure]:
-    """darkness 只覆盖谱面框 box，坐标要减去框的左上角。"""
+    """darkness 只覆盖谱面框 box，坐标要减去框的左上角。panel 见 _panel_edge。"""
     dx, dy, box_right, box_bottom = box
     spacing = system.spacing
     min_width = max(48, int(round(spacing * 4.0)))
@@ -330,6 +400,10 @@ def _system_measures(
     label_ink = _label_ink(darkness, tinted, system)
     labels: list = []
     for left, right in zip(bars, bars[1:]):
+        if panel is not None and left < panel:
+            # 固定的谱头和它右边露出来的半格：只当谱头，并进第一小节左边的前缀图。
+            head_left = left if head_left is None else head_left
+            continue
         if right - left < min_width:
             continue
         measure = Measure(
@@ -364,7 +438,7 @@ def _system_measures(
             # 谱行第一小节（开头那段谱线太短、不算小节时，是第二段）左边：乐器名、调弦字母（和只有谱头的那一段）。
             reach = PREFIX_WIDTH if head_left is not None or _lines_start_at(darkness, measure, box) else PREFIX_WIDTH_CUT
             measure.prefix = _prefix_patch(darkness, box, (ox, oy), (lo, hi), height, spacing, head_left, reach)
-            measure.above = _above_patch(darkness, box, (ox, oy), upper, (cx0, cx1), width, spacing)
+            measure.above = _above_patch(darkness, box, (ox, oy), upper, (cx0, cx1), width, spacing, frame.rgb if scale == 1.0 else None)
         colored = None if tinted is None else tinted[lo - dy : hi - dy, cx0 - dx : cx1 - dx]
         # 一点彩色都没有就不存（合成时 None 和全 0 一样）：多数小节省下一块和 darkness 一样大的图，追踪时攒的观测里全是它。
         if colored is not None and colored.any():
@@ -387,9 +461,29 @@ def _system_measures(
                     labels.append((measure, "head_label", _label_patch(darkness, measure, box, span), _label_patch(label_ink, measure, box, span)))
         found.append(measure)
     _pick_labels(labels)
+    veil = _beat_box(tinted, system)
     for measure in found:
         measure.head = _head(measure)
+        measure.head_valid = measure.label_valid
+        if veil is not None and measure.label_valid is not None:
+            left = int(round(measure.left - LABEL_LEFT * spacing)) - dx
+            columns = np.clip(np.arange(left, left + measure.label_valid.shape[1]), 0, len(veil) - 1)
+            measure.head_valid = measure.label_valid & ~veil[columns]
     return found
+
+
+def _beat_box(tinted: np.ndarray | None, system: System) -> np.ndarray | None:
+    """罩住正在弹的那个音的半透明色框占哪些列（连描边）：竖着贯穿谱线的彩色，宽一到四个线距。没有返回 None。
+    描边不够彩，会在号区里留下一圈细线，像是号不一样。再宽的是整小节的高亮，更窄的是光标，都不算。"""
+    if tinted is None or not tinted.any():
+        return None
+    rows = (tinted[int(system.top) : int(np.ceil(system.bottom)) + 1] > 0).mean(axis=0) >= 0.5
+    edges = np.flatnonzero(np.diff(np.concatenate([[0], rows.astype(np.int8), [0]])))
+    veil = np.zeros(len(rows), bool)
+    for start, stop in zip(edges[::2], edges[1::2]):
+        if system.spacing <= stop - start <= 4.0 * system.spacing:
+            veil[max(0, start - 3) : stop + 3] = True
+    return veil if veil.any() else None
 
 
 def _pick_labels(labels: list) -> None:
@@ -493,19 +587,30 @@ def _above_patch(
     columns: tuple[int, int],
     width: int,
     spacing: float,
+    rgb: np.ndarray | None = None,
 ) -> np.ndarray | None:
-    """小节图上沿（整帧坐标 origin 的 y）往上 ABOVE_EXTRA、往下 ABOVE_OVERLAP 个线距的一条，不伸进上一行、不出谱面框。
-    上沿以上一行也截不到返回 None。"""
+    """小节图上沿（整帧坐标 origin 的 y）往上 ABOVE_EXTRA、往下 ABOVE_OVERLAP 个线距的一条，不伸进上一行。
+    谱面框的上沿只留到谱线上方 7 个线距，常从速度数字中间切过去：rgb 是整帧画面，框上面还是白底的那几行从这里补。
+    （框放大过的不补，rgb 给 None。）上沿以上一行也截不到返回 None。"""
     dx, dy = box[0], box[1]
     ox, oy = origin
     extra = int(round(ABOVE_EXTRA * spacing))
     bottom = min(oy + int(round(ABOVE_OVERLAP * spacing)), box[3])
     lo = max(oy - extra, int(np.ceil(upper)), dy)
-    if lo >= oy:
-        return None
-    patch = np.zeros((bottom - (oy - extra), width), np.uint8)
     cx0, cx1 = columns
+    white = lo
+    if rgb is not None and lo == dy:
+        while white > max(0, oy - extra) and np.median(rgb[white - 1]) >= 190:
+            white -= 1
+    if white >= oy:
+        return None
+    lo = min(lo, bottom)  # 框的上沿比这一条的下沿还低：整条都在框外面
+    patch = np.zeros((bottom - (oy - extra), width), np.uint8)
     patch[lo - (oy - extra) :, cx0 - ox : cx1 - ox] = darkness[lo - dy : bottom - dy, cx0 - dx : cx1 - dx]
+    if white < lo:
+        # 多带几行一起算深浅：局部的纸色要够大一片才准。
+        outside = darkness_map(np.ascontiguousarray(rgb[white:bottom, cx0:cx1]))
+        patch[white - (oy - extra) : lo - (oy - extra), cx0 - ox : cx1 - ox] = outside[: lo - white]
     return patch
 
 
@@ -758,13 +863,13 @@ def _heads_distance(
 ) -> tuple[float, int, int] | None:
     """(对不上的比例, 两边笔画总数, 对不上的像素)，取左右挪动后最好的一次。没法比时返回 None。"""
     a, b = left.head, right.head
-    if a is None or b is None or left.label_valid is None or right.label_valid is None:
+    if a is None or b is None or left.head_valid is None or right.head_valid is None:
         return None
     # 线距差零点几像素时两块会差一行一列，裁成一样大。
     height = min(a.shape[0], b.shape[0])
     width = min(a.shape[1], b.shape[1])
-    valid_a = left.label_valid[:height, :width]
-    valid_b = right.label_valid[:height, :width]
+    valid_a = left.head_valid[:height, :width]
+    valid_b = right.head_valid[:height, :width]
     a = a[:height, :width]
     b = b[:height, :width]
     # 小节线偶尔会差几像素（动画、双线），号也跟着错开。左右挪一挪取最好的。

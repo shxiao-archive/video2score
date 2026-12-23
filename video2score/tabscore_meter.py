@@ -269,6 +269,7 @@ def _expand_multirests(
     library: list[dict],
     digits: list[list[np.ndarray]] | None = None,
     rests: list[bool] | None = None,
+    cut: list[bool] | None = None,
 ) -> None:
     """一格合并休止印的号是 n，下一格是 m，这一格就代表 m-n 个小节的休止。
 
@@ -276,8 +277,10 @@ def _expand_multirests(
     最后一格、或者下一格的号没有旁证时，读谱表上方印的粗体小节数（digits：每格的数字字形）。
     前后号推得出小节数的合并休止，它们的字形先学成这首曲子的模板。
     rests 标出图上有合并休止粗横杠的格：开头那格带谱号、拍号时，那些符号可能被读成了音，照样当休止。
+    cut 标出粗体小节数上半截被切掉的格：只剩它可看时照读，但要提醒。
     """
     digits = digits or [[] for _ in measures]
+    cut = cut or [False] * len(measures)
     for measure, bar in zip(measures, rests or []):
         if bar:
             measure.notes = [note for note in measure.notes if note.rest] or [ScoreNote(measure.meter, rest=True)]
@@ -332,11 +335,17 @@ def _expand_multirests(
             unresolved.append(last)
     learned = _learn_rest_digits(measures, digits)
     for index in unresolved:
-        count = read_multirest(digits[index], learned) if index < len(digits) else None
+        count = read_multirest(digits[index], learned, cut[index]) if index < len(digits) else None
         if count is not None:
             measures[index].rests_after = count - 1
+            if cut[index]:
+                measures[index].issues.append(f"合并休止印的小节数上半截被切掉了，先按 {count} 小节写，请核对")
         else:
             measures[index].issues.append("合并休止没有展开：下一格的号没有旁证，印的小节数也没读出来")
+    for index, measure in enumerate(measures):
+        # 印的小节数和按号推的一样：确实是合并休止，把粗横杠、大号数字误读成音符时留下的提醒不要。
+        if measure.rests_after and measure.issues and index < len(digits) and read_multirest(digits[index], learned, cut[index]) == measure.rests_after + 1:
+            measure.issues = [issue for issue in measure.issues if issue.startswith("合并休止")]
 
 
 def _copy_similes(measures: list[ScoreMeasure], similes: list[int]) -> None:

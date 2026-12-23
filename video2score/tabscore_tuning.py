@@ -92,6 +92,22 @@ def _settle_dead_frets(measures: list[ScoreMeasure], tuning: tuple[int, ...], ke
                     fret.fret = guess
 
 
+def _settle_split_votes(measures: list[ScoreMeasure], marks: Marks) -> None:
+    """几帧把同一个数字读成两样（背景盖住一笔，9 像 7）、按把握投票选出的那个和五线谱符头对不上，
+    而另一样照符头和调号算正好相等：用对得上的。只差一个半音的不动，多半是临时升降号（不认）。"""
+    if not marks.tuning:
+        return
+    bass = marks.bass if marks.bass is not None else min(marks.tuning) < 36
+    for measure, fifths in zip(measures, _measure_keys(measures, marks.key or 0)):
+        for note in measure.notes:
+            if note.rest or note.grace or note.staff_y is None or len(note.frets) != 1 or note.frets[0].dead:
+                continue
+            fret = note.frets[0]
+            printed = _fret_from_head(note.staff_y, fret.string, marks.tuning, fifths, bass)
+            if printed is not None and abs(printed - fret.fret) >= 2 and printed in fret.others:
+                fret.fret = printed
+
+
 _LETTERS = "CDEFGAB"
 _SHARP_ORDER = "FCGDAEB"
 # 一根弦至少有这么多单音，才拿来核对调弦。

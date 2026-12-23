@@ -18,7 +18,7 @@ def _flat_slash(image: np.ndarray, staff: TabStaff, string: int, x0: int, x1: in
     弦线上下 0.6 个线距内（弦线那几行除外）的墨横跨了大半段，每列墨的平均高度随横坐标一路升或一路降。"""
     spacing = staff.spacing
     y = staff.lines[string - 1]
-    if x1 - x0 < 0.8 * spacing:
+    if x1 - x0 < 0.7 * spacing:
         return None
     ink = (255 - image) >= 110
     reach = max(2, int(round(0.1 * spacing)))
@@ -55,6 +55,36 @@ def _between_slide(image: np.ndarray, staff: TabStaff, first: FretNote, second: 
     first.slide_x = (first.right + second.left) / 2.0
     first.slide_next = True
     first.legato = True
+
+
+def drop_ghost_slides(clean: np.ndarray, staff: TabStaff, notes: list[FretNote], bars: tuple[int, int]) -> None:
+    """各帧投票投出来的滑音，清洗图（逐像素投票、去过背景）上同一段空着的去掉：背景插画的线条、压在谱上的歌词
+    在每一帧里都像一道斜线，清洗以后不剩墨，或者只剩淡淡的灰。弦线那几行不算墨。
+    很平的真斜线也会跟着弦线一起被洗掉：上方印着 "sl." 的留着。"""
+    spacing = staff.spacing
+    letters = ((255 - clean) >= 110).astype(np.uint8)
+    ink = clean < 100
+    reach = max(1, int(round(0.07 * spacing)))
+    for line in staff.lines:
+        row = int(round(line))
+        ink[max(0, row - reach) : row + reach + 1] = False
+
+    def empty(note: FretNote, x0: float, x1: float) -> bool:
+        y = staff.lines[note.string - 1]
+        window = ink[max(0, int(y - 0.6 * spacing)) : int(y + 0.6 * spacing) + 1, max(0, int(x0)) : max(0, int(x1))]
+        # 两个数字挨得紧，中间只剩一条窄缝：斜线本来就没几个像素露在弦线外面，按缝宽算。
+        return window.size > 0 and int(window.sum()) < 0.3 * min(spacing, window.shape[1])
+
+    for note in notes:
+        row = [other for other in notes if other.string == note.string]
+        if note.slide and note.slide_x is not None:
+            end = min((other.left for other in row if other.left > note.right), default=bars[1])
+            if empty(note, note.right + 2, min(end - 2, max(note.slide_x + spacing, note.right + 2 * spacing))) and not _legato_text(letters, staff, (note.x, end)):
+                note.slide, note.slide_next, note.slide_x, note.legato, note.slur_next = None, False, None, False, False
+        if note.slide_in:
+            start = max((other.right for other in row if other.right < note.left), default=bars[0])
+            if empty(note, max(start + 2, note.left - 2 * spacing), note.left - 2):
+                note.slide_in = None
 
 
 def _exit_slide(image: np.ndarray, staff: TabStaff, note: FretNote, right_bar: int) -> None:
@@ -133,14 +163,19 @@ def mark_arcs(image: np.ndarray, staff: TabStaff, notes: list[FretNote], bars: t
     for line in staff.lines:
         row = int(round(line))
         band[max(0, row - reach) : row + reach + 1] = 1
-    cleaned = cv2.subtract(ink, long_runs & band)
+    left, right = bars if bars is not None else (0, ink.shape[1])
+    # 弦线只有一两行粗，带子宽一些。弧线最弯的那一截贴着弦线、又平又长，跟着抹会断成两半：整行大半没墨的不是弦线，不抹。
+    # 紧贴弦线上下的那一行除外：弦线糊开的影子也只有一截。
+    strings = long_runs & band
+    solid = strings[:, left:right].mean(axis=1) >= 0.35
+    strings[np.convolve(solid, (1, 1, 1), "same") == 0] = 0
+    cleaned = cv2.subtract(ink, strings)
     # 弧线最低处常压在下一根弦线上，抹线后断成两半：上下都有墨、中间只隔着弦线那几行的地方竖着接回去。
     # 只补弦线那几行：别处补的话，弧线两头会和底下的数字接成一块。
     cleaned |= cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 2 * reach + 3))) & band
-    left, right = bars if bars is not None else (0, ink.shape[1])
     for string in range(1, staff.strings + 1):
         row = sorted((note for note in notes if note.string == string), key=lambda note: note.x)
-        if len(row) < 2:
+        if not row:
             continue
         y = staff.lines[string - 1]
         for side in (-1, 1):
@@ -149,7 +184,20 @@ def mark_arcs(image: np.ndarray, staff: TabStaff, notes: list[FretNote], bars: t
             if y1 - y0 < 3:
                 continue
             window = cleaned[y0:y1, left:right].astype(bool)
-            for x0, x1 in _arcs(window, side, spacing):
+            found = sorted(_arcs(window, side, spacing, min_width=0.8))
+            for first_arc, second_arc in zip(found, found[1:]):
+                # 一道长弧线最弯的那一段压着弦线，跟着弦线抹断了：断口两边都在各自最弯的地方（分开的两道弧线两头都是翘起来的），
+                # 断口夹着的两个音也连着。
+                if second_arc[0] - first_arc[1] > 1.5 * spacing or not (_deepest(window, side, first_arc, -1) and _deepest(window, side, second_arc, 0)):
+                    continue
+                centre = left + (first_arc[1] + second_arc[0]) / 2.0
+                gap = next(((a, b) for a, b in zip(row, row[1:]) if a.x < centre < b.x), None)
+                if gap is not None:
+                    if gap[0].slide_next:
+                        gap[0].slur_next = True
+                    else:
+                        gap[0].arc_next = True
+            for x0, x1 in found:
                 # 弧线两头常落在数字旁边、不压着数字中心：按数字的左右边算罩没罩住。
                 covered = [note for note in row if note.right >= left + x0 - 0.6 * spacing and note.left <= left + x1 + 0.6 * spacing]
                 # 一直伸到右边小节线的：连到下一小节同一根弦上的音（_link_arcs 跨小节往后找）。
@@ -163,6 +211,8 @@ def mark_arcs(image: np.ndarray, staff: TabStaff, notes: list[FretNote], bars: t
                         first.arc_next = True
             # 弧线中段被截掉，或者正好压在旁边那根弦上、跟着弦线抹掉了：只剩两头各一截往中间斜过去的细笔。一道弧线最多盖四个音。
             upright = window if side > 0 else window[::-1]
+            row[-1].arc_out |= bool(_arc_ends(upright, row[-1].x - left, spacing, 1))
+            row[0].arc_in |= bool(_arc_ends(upright, row[0].x - left, spacing, -1))
             for start, first in enumerate(row[:-1]):
                 for stop in range(start + 1, min(start + 4, len(row))):
                     if first.slur_next or first.arc_next or not _cut_arc(upright, first.x - left, row[stop].x - left, spacing):
@@ -172,6 +222,14 @@ def mark_arcs(image: np.ndarray, staff: TabStaff, notes: list[FretNote], bars: t
                             note.slur_next = True
                         else:
                             note.arc_next = True
+    # 两个数字挨得太紧，中间画不下斜线：弧线上方正对着这两个音中间印着 "sl."，是连奏滑音，不是击勾弦。
+    for string in range(1, staff.strings + 1):
+        row = sorted((note for note in notes if note.string == string), key=lambda note: note.x)
+        for first, second in zip(row, row[1:]):
+            if first.arc_next and first.slide is None and first.fret != second.fret and second.left - first.right < 0.8 * spacing and _legato_text(ink, staff, (first.x, second.x)):
+                first.slide = "/" if second.fret > first.fret else "\\"
+                first.slide_x, first.slide_next, first.legato = (first.right + second.left) / 2.0, True, True
+                first.slur_next, first.arc_next = True, False
     # 斜线上方 TAB 外面印着 "sl."：连奏滑音（GP 只写滑音；数字下面另画了弧线的才另写连线）。
     # 小节最后一个音的斜线（连到下一小节的音）也看。"sl." 印在斜线中段上方，斜线长（一直伸到小节线）时离中点可能有两三个线距：
     # 整段斜线（从这个音到同一根弦上的下一个音或小节线）上方都找。
@@ -182,14 +240,28 @@ def mark_arcs(image: np.ndarray, staff: TabStaff, notes: list[FretNote], bars: t
             note.legato = note.legato or _legato_text(ink, staff, span)
 
 
+def _deepest(window: np.ndarray, side: int, arc: tuple[int, int], end: int) -> bool:
+    """这截弧线的左端（end = 0）或右端（end = -1）是不是它最弯的地方（外沿离最远处不到两行）。"""
+    pick = (lambda rows: -int(rows.min())) if side < 0 else (lambda rows: int(rows.max()))
+    edge = [pick(rows) for rows in (np.flatnonzero(column) for column in window[:, arc[0] : arc[1]].T) if rows.size]
+    return edge[end] >= max(edge) - 1
+
+
 def _cut_arc(window: np.ndarray, xa: float, xb: float, spacing: float) -> bool:
     """被截掉中段的弧线（截图时那一块的有效范围到此为止，再往下是白的）：两个音之间只剩两截细笔，
     一截挨着前一个音、一截挨着后一个音，都往中间斜下去，底端齐平地断在同一行（差不到 0.12 个线距）。"""
-    if window.shape[0] < 3 or xb - xa < 0.8 * spacing:
+    if xb - xa < 0.8 * spacing:
         return False
+    lefts, rights = _arc_ends(window, xa, spacing, 1), _arc_ends(window, xb, spacing, -1)
+    return any(abs(a - b) <= max(1, 0.12 * spacing) for a in lefts for b in rights)
+
+
+def _arc_ends(window: np.ndarray, note_x: float, spacing: float, way: int) -> list[int]:
+    """挨着这个音、往右（way = 1）或往左（-1）斜下去的细笔，各自的底端在哪一行：弧线靠着音的那一头。"""
+    if window.shape[0] < 3:
+        return []
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(window.astype(np.uint8), connectivity=8)
-    lefts: list[int] = []
-    rights: list[int] = []
+    ends: list[int] = []
     for index in range(1, count):
         x, y, w, h, area = (int(value) for value in stats[index])
         if w < 0.3 * spacing or h < 0.25 * spacing or area > 0.3 * spacing * max(w, h):
@@ -197,12 +269,9 @@ def _cut_arc(window: np.ndarray, xa: float, xb: float, spacing: float) -> bool:
         mask = labels[y : y + h, x : x + w] == index
         top = np.flatnonzero(mask[: max(1, h // 3)].any(axis=0)).mean()
         low = np.flatnonzero(mask[-max(1, h // 3) :].any(axis=0)).mean()
-        centre = x + w / 2.0
-        if low > top and xa - 0.3 * spacing <= centre <= xa + 0.9 * spacing:
-            lefts.append(y + h)
-        elif low < top and xb - 0.9 * spacing <= centre <= xb + 0.3 * spacing:
-            rights.append(y + h)
-    return any(abs(a - b) <= max(1, 0.12 * spacing) for a in lefts for b in rights)
+        if way * (low - top) > 0 and -0.3 * spacing <= way * (x + w / 2.0 - note_x) <= 0.9 * spacing:
+            ends.append(y + h)
+    return ends
 
 
 def _legato_text(ink: np.ndarray, staff: TabStaff, span: tuple[float, float]) -> bool:
@@ -218,7 +287,8 @@ def _legato_text(ink: np.ndarray, staff: TabStaff, span: tuple[float, float]) ->
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(ink[y0:y1, x0:x1], connectivity=8)
     pieces = [tuple(int(value) for value in stats[index]) for index in range(1, count) if stats[index][4] >= 2]
     for index in range(1, count):
-        if _joined_sl(labels == index, tuple(int(value) for value in stats[index]), spacing):
+        # 顶着窗口上沿的是五线谱下方加线音的符头连着符干，上半截在窗口外面。
+        if stats[index][cv2.CC_STAT_TOP] > 0 and _joined_sl(labels == index, tuple(int(value) for value in stats[index]), spacing):
             return True
     for lx, ly, lw, lh, _area in pieces:
         if not (0.4 * spacing <= lh <= 1.0 * spacing and lw <= 0.3 * spacing):
@@ -228,7 +298,8 @@ def _legato_text(ink: np.ndarray, staff: TabStaff, span: tuple[float, float]) ->
             if px == lx and py == ly:
                 continue
             near_bottom = abs(py + ph - bottom) <= 0.2 * spacing
-            s_left = near_bottom and 0 < lx - (px + pw) <= 0.4 * spacing and 0.2 * spacing <= ph <= 0.6 * spacing
+            # 斜体的 l 下脚往左探，和 s 的外框可以贴着、略微重叠。
+            s_left = near_bottom and px < lx and -0.1 * spacing <= lx - (px + pw) <= 0.4 * spacing and 0.2 * spacing <= ph <= 0.6 * spacing
             dot_right = near_bottom and 0 <= px - (lx + lw) <= 0.4 * spacing and max(pw, ph) <= 0.25 * spacing
             if s_left or dot_right:
                 return True
@@ -237,7 +308,7 @@ def _legato_text(ink: np.ndarray, staff: TabStaff, span: tuple[float, float]) ->
 
 def _joined_sl(mask: np.ndarray, box: tuple[int, int, int, int, int], spacing: float) -> bool:
     """连成一块的 "sl."（谱面小、放大后 s、l、点粘在一起）：左边几列只有下半截有墨（s），右边有一道从顶到底的竖笔（l）。
-    H、P 左边那道竖笔也是从顶到底的，不算。"""
+    H、P 左边那道竖笔也是从顶到底的，不算；低音谱表下方加线音的滑音斜线 "/" 也是左低右高，但没有哪一列从顶到底都有墨。"""
     x, y, width, height, _area = box
     if not (0.5 * spacing <= height <= 1.1 * spacing and 0.35 * spacing <= width <= 0.9 * spacing):
         return False
@@ -245,7 +316,7 @@ def _joined_sl(mask: np.ndarray, box: tuple[int, int, int, int, int], spacing: f
     tops = np.array([np.flatnonzero(column)[0] if column.any() else height for column in part.T])
     low = tops >= 0.35 * height
     left = max(2, int(round(0.3 * width)))
-    return bool(low[:left].all() and (tops[left:] <= 0.15 * height).any())
+    return bool(low[:left].all() and (part[:, left:].sum(axis=0) >= 0.7 * height).any() and (tops[left:] <= 0.15 * height).any())
 
 
 def _arcs(window: np.ndarray, side: int, spacing: float, min_width: float = 1.0, along: bool = False) -> list[tuple[int, int]]:
@@ -305,6 +376,7 @@ def bass_attacks(image: np.ndarray, staff: TabStaff, bars: tuple[int, int] | Non
         return []
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(ink, connectivity=8)
     found: list[tuple[float, str]] = []
+    scrapes: list[float] = []
     boxes = [tuple(int(value) for value in stats[index, :4]) for index in range(1, count)]
     for index in range(1, count):
         x, y, w, h = boxes[index - 1]
@@ -317,12 +389,19 @@ def bass_attacks(image: np.ndarray, staff: TabStaff, bars: tuple[int, int] | Non
         if letter == "pop" and any(
             _period(box, x + w, y + h, spacing) for box in boxes
         ):
+            # 刮弦 "P.S."：句点后面是 S。两个字母都不是勾弦、拍弦、闷音。
+            after = next((k for k, box in enumerate(boxes) if 0 < box[0] - x - w <= 0.8 * spacing and abs(box[1] - y) <= 0.15 * spacing and abs(box[3] - h) <= 0.15 * spacing), None)
+            if after is not None:
+                ax, ay, aw, ah = boxes[after]
+                if _attack_letter(labels[ay : ay + ah, ax : ax + aw] == after + 1) == "slap":
+                    scrapes.append(x0 + ax + aw / 2.0)
+                    continue
             # 闷音 "P.M."：P 后面紧跟一个句点（单独的勾弦 P 没有）。M 常伸过小节线被切掉，位置按整个字约两个线距宽估。
             found.append((x0 + x + 1.0 * spacing, "palm"))
             continue
         if letter is not None:
             found.append((x0 + x + w / 2.0, letter))
-    return found
+    return [item for item in found if item[0] not in scrapes]
 
 
 def _attack_letter(mask: np.ndarray) -> str | None:
@@ -428,24 +507,52 @@ def repeat_signs(image: np.ndarray, staves: list[tuple[tuple[float, ...], float]
 
     反复线是粗细两道竖线加两个实心圆点，圆点在线间、上下对称地夹着谱表中线，和小节线隔不到 2.5 个线距
     （五线谱在第 2、3 间，四线 TAB 在第 1、3 间）。每组谱线上都找到这样一对点才算，跳音、附点只有一个点。
+    有的软件 TAB 上的点和五线谱上隔得一样近，正好压着第 2、3 弦：五线谱上已经有一对时，TAB 上的点压着线也算。
     """
     left = right = bool(staves)
-    for lines, spacing in staves:
-        left = left and _dot_pair(image, lines, spacing, bars[0], bars[0] + 2.5 * spacing)
-        right = right and _dot_pair(image, lines, spacing, bars[-1] - 2.5 * spacing, bars[-1] + 1)
+    for index, (lines, spacing) in enumerate(staves):
+        left = left and _dot_pair(image, lines, spacing, bars[0], bars[0] + 2.5 * spacing, index > 0)
+        right = right and _dot_pair(image, lines, spacing, bars[-1] - 2.5 * spacing, bars[-1] + 1, index > 0)
     return left, right
 
 
-def _dot_pair(image: np.ndarray, lines: tuple[float, ...], spacing: float, x0: float, x1: float) -> bool:
+def ending_bracket(image: np.ndarray, top: float, spacing: float, bars: tuple[int, ...]) -> bool:
+    """五线谱上方有没有房子记号（“1.”“2.”，反复时各走各的结尾）：一道横线从头一个音那儿盖过大半个小节，左端往下折一截竖笔。
+    top 是最上面那条谱线的 y。连音括号短得多、中间断开写数字；延音弧线是弯的。
+    shortcut: 只报有没有，不认第几遍、不写进 MusicXML 和 GP；要支持时再认数字。"""
+    y1 = int(top - 1.5 * spacing)
+    region = (image[: max(0, y1), max(0, bars[0]) : bars[-1]] < 128).astype(np.uint8)
+    width = bars[-1] - bars[0]
+    length = int(0.6 * width)
+    if region.shape[0] < 2 * spacing or length < 5 * spacing:
+        return False
+    lines = cv2.morphologyEx(region, cv2.MORPH_OPEN, np.ones((1, length), np.uint8))
+    count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(lines, connectivity=8)
+    for index in range(1, count):
+        x, y, _w, h, _area = (int(value) for value in stats[index])
+        if h > 0.3 * spacing:
+            continue
+        hook = region[y : y + int(round(1.5 * spacing)), max(0, x - 1) : x + max(3, int(round(0.3 * spacing)))]
+        if hook.shape[0] and (hook.sum(axis=0) >= 0.9 * 1.5 * spacing).any():
+            return True
+    return False
+
+
+def _dot_pair(image: np.ndarray, lines: tuple[float, ...], spacing: float, x0: float, x1: float, on_line: bool = False) -> bool:
     height, width = image.shape[:2]
     left, right = max(0, int(x0)), min(width, int(x1))
     top, bottom = max(0, int(lines[0])), min(height, int(lines[-1]) + 1)
     ink = (image[top:bottom, left:right] < 128).astype(np.uint8)
     if ink.size == 0:
         return False
+    whole = ink.copy()
     for y in lines:  # 抹掉谱线，线间的圆点才是单独一块
         row = int(round(y)) - top
         ink[max(0, row - 1) : row + 2] = 0
+        if on_line and 2 <= row < ink.shape[0] - 2:
+            # 上面或下面紧挨着有墨的那几列是压着线的圆点，线不抹。
+            columns = (whole[row - 2] | whole[row + 2]).astype(bool)
+            ink[row - 1 : row + 2, columns] = whole[row - 1 : row + 2, columns]
     count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(ink, connectivity=8)
     dots = []
     for index in range(1, count):
@@ -453,7 +560,7 @@ def _dot_pair(image: np.ndarray, lines: tuple[float, ...], spacing: float, x0: f
         if not (0.2 * spacing <= w <= 0.65 * spacing and 0.2 * spacing <= h <= 0.65 * spacing and 0.6 <= w / h <= 1.6):
             continue
         center = top + y + h / 2.0
-        if area >= 0.55 * w * h and min(abs(center - line) for line in lines) >= 0.25 * spacing:
+        if area >= 0.55 * w * h and (on_line or min(abs(center - line) for line in lines) >= 0.25 * spacing):
             dots.append((left + x + w / 2.0, center))
     middle = (lines[0] + lines[-1]) / 2.0
     return any(

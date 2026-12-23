@@ -24,11 +24,11 @@ from video2score.layout import layout_rows, paginate, write_pdf
 from video2score.measures import PAD_ABOVE, FrameMeasures, MeasureFinder, join_turn
 from video2score.paths import UPLOADS_DIR
 from video2score.order import arrange, gaps, rescue
-from video2score.tabscore import ScoreMeasure, estimate_tempo, read_job, score_marks, write_musicxml
+from video2score.tabscore import ScoreMeasure, estimate_tempo, read_job, score_marks, write_musicxml, written_numbers
 from video2score.tabscore import summary as tab_summary
 from video2score.source import classify_source, fetch_video
 from video2score.survey import survey
-from video2score.track import Slot, Tracker, fragments, ordered_slots, summary
+from video2score.track import Slot, Tracker, fragments, ordered_slots, summary, unseen_bars
 from video2score.videoinfo import VideoInfo, lookup
 
 # 取帧间隔。要让相邻两帧之间谱面的位移小于半个小节。
@@ -282,12 +282,14 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
         "rescued": rescued,
         "jumps": gaps(slots),
     }
+    manifest["unseen"] = unseen_bars(tracker)
     if options.debug:
         _write_debug(job_dir, tracker, slots)
     # 调试输出是最后一个用到追踪观测的：写完就放掉这些整帧大小的图，再到 _finish 里读 TAB。
     tracker.slots.clear()
     tracker.transitions.clear()
     tracker._history.clear()
+    tracker._places.clear()
     tracker._spacings.clear()
     _finish(job_dir, manifest, slots, options, say)
 
@@ -427,24 +429,27 @@ def write_tab_score(job_dir: Path, manifest: dict[str, Any], title: str | None =
         marks = score_marks(job_dir)
         measures = read_job(job_dir, progress, marks)
         if marks.tempo is None:
-            # 画面里没印速度：按每格出现在画面上的时间估一个。
+            # 没读到速度记号（多半是没印）：按每格出现在画面上的时间估一个。
             marks.tempo = estimate_tempo(measures)
             marks.tempo_estimated = marks.tempo is not None
         write_musicxml(path, measures, title=title or found, marks=marks, artist=artist, rights=credit)
-        tempo_text = [f"速度：画面里没印，按视频时间估成 {marks.tempo}"] if marks.tempo_estimated else []
+        tempo_text = [f"速度：没读到速度记号（可能没印），按视频时间估成 {marks.tempo}"] if marks.tempo_estimated else []
     tempo_text += self_check(path, measures)
+    # 没读到号的（有的谱根本没印），写它在 score.musicxml 里的号。
+    numbers = [number if measure.number is None else measure.number for number, measure in zip(written_numbers(measures), measures)]
     issues = [
-        f"第 {measure.number if measure.number is not None else '?'} 小节：{issue}"
-        for measure in measures
+        f"第 {number} 小节：{issue}"
+        for number, measure in zip(numbers, measures)
         for issue in measure.issues
     ]
     # 整首的提醒排在前面：没有对应的小节图。
     overall = tempo_text + [f"第 {first} 小节：{where}里没读到，谱里缺了这一小节，请对照{where}补上" if first == last else f"第 {first}~{last} 小节：{where}里没读到，谱里缺了这几小节，请对照{where}补上" for first, last in skipped_measures(measures)]
+    overall += [f"视频 {int(seconds) // 60} 分 {int(seconds) % 60} 秒弹的那一小节始终没露全，谱里缺了这一小节，请对照视频补上" for seconds in manifest.get("unseen", [])]
     (job_dir / "tab_issues.txt").write_text("\n".join(overall + issues) + "\n", encoding="utf-8")
     listed = [{"number": None, "image": None, "issues": [text]} for text in overall]
     listed += [
-        {"number": measure.number, "image": measure.image, "raw": measure.raw, "seconds": measure.seconds, "issues": measure.issues}
-        for measure in measures
+        {"number": number, "image": measure.image, "raw": measure.raw, "seconds": measure.seconds, "issues": measure.issues}
+        for number, measure in zip(numbers, measures)
         if measure.issues
     ]
     (job_dir / "tab_issues.json").write_text(json.dumps(listed, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")

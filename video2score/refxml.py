@@ -139,8 +139,9 @@ def expands_like(ours: Path, answer: Path) -> bool:
     ours_part, answer_part = parse_musicxml(ours).find("part"), parse_musicxml(answer).find("part")
     if ours_part is None or answer_part is None:
         return True
-    last = max((_number(measure.get("number"), []) for measure in ours_part.findall("measure")), default=0)
-    written, played = len(answer_part.findall("measure")), len(played_measures(answer_part))
+    # 原样的小节数看末小节号，不数个数：视频中间收起谱时答案会跳号。
+    last, written = (max((_number(measure.get("number"), []) for measure in part.findall("measure")), default=0) for part in (ours_part, answer_part))
+    played = len(played_measures(answer_part))
     return abs(played - last) <= abs(written - last)
 
 

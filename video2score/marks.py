@@ -12,7 +12,7 @@ from functools import lru_cache
 import cv2
 import numpy as np
 
-from video2score.numbers import _fit_glyph, _glyph_corr
+from video2score.numbers import _HOLES, _fit_glyph, _glyph_corr, _holes
 from video2score.tab import _font_paths, _render, tab_bank
 
 _LETTERS = "CDEFGAB"
@@ -131,10 +131,10 @@ def _accidental(piece: np.ndarray, letter_width: int) -> int:
     return 1 if groups >= 2 else -1
 
 
-def read_tempo(image: np.ndarray, staff_top: float, spacing: float, bars: tuple[int, int]) -> int | None:
-    """第一小节上方的"♩ = 数字"。找等号：两道一样长的短横上下叠着；读它右边、同一高度的几位数字。"""
-    # 有的谱面速度印得高，在谱表上方 6 个线距左右。
-    y0 = max(0, int(staff_top - 6.5 * spacing))
+def read_tempo(image: np.ndarray, staff_top: float, spacing: float, bars: tuple[int, int], reach: float = 6.5) -> int | None:
+    """第一小节上方的"♩ = 数字"。找等号：两道一样长的短横上下叠着；读它右边、同一高度的几位数字。
+    reach：往谱表上方看几个线距（有的谱面速度印得高，在谱表上方 6 个线距左右）。"""
+    y0 = max(0, int(staff_top - reach * spacing))
     y1 = max(y0, int(staff_top - 0.3 * spacing))
     region = (image[y0:y1, bars[0] : bars[1]] < 128).astype(np.uint8)
     if region.size == 0:
@@ -143,7 +143,7 @@ def read_tempo(image: np.ndarray, staff_top: float, spacing: float, bars: tuple[
     bars_found = [
         (int(x), int(y), int(w), int(h))
         for x, y, w, h, _area in stats[1:]
-        if 0.4 * spacing <= w <= 1.4 * spacing and h <= 0.25 * spacing + 2
+        if 0.4 * spacing <= w <= 1.6 * spacing and h <= 0.25 * spacing + 2
     ]
     equals = None
     for a in bars_found:
@@ -175,34 +175,67 @@ def read_tempo(image: np.ndarray, staff_top: float, spacing: float, bars: tuple[
             merged[-1].append(index)
         else:
             merged.append([x, end, index])
-    digits = []
+    # 几位数字一样高：矮一截的是断了笔的（5 上面那一横和下半截之间的细竖笔太淡），把这一格里同一高度的碎块都并回来；
+    # 并完还矮的认不准，不猜。
+    top = min(int(stats[index][cv2.CC_STAT_TOP]) for _x, _end, *indices in merged for index in indices)
+    bottom = max(int(stats[index][cv2.CC_STAT_TOP] + stats[index][cv2.CC_STAT_HEIGHT]) for _x, _end, *indices in merged for index in indices)
+    # 等号对着数字的中间（实测 0.41～0.56）；偏到上面去的（0.31～0.37），是数字的上半截被图的边沿切掉了。
+    if middle - top < 0.39 * (bottom - top):
+        return None
+    pieces = []
     for x, end, *indices in merged:
+        if sum(int(stats[index][cv2.CC_STAT_HEIGHT]) for index in indices) < 0.8 * (bottom - top):
+            for index in range(1, count):
+                left, y, w, h, _area = (int(value) for value in stats[index])
+                if index not in indices and left < end + 0.2 * spacing and left + w > x and y >= top - 1 and y + h <= bottom + 1:
+                    indices.append(index)
         mask = np.isin(labels, indices)
-        rows = np.flatnonzero(mask[:, x:end].any(axis=1))
-        digits.append((x, mask[rows[0] : rows[-1] + 1, x:end]))
-    text = _digit_text([piece for _x, piece in sorted(digits, key=lambda item: item[0])])
+        columns, rows = np.flatnonzero(mask.any(axis=0)), np.flatnonzero(mask.any(axis=1))
+        if rows[-1] + 1 - rows[0] < 0.8 * (bottom - top):
+            return None
+        pieces.append(mask[rows[0] : rows[-1] + 1, columns[0] : columns[-1] + 1])
+    text = _digit_text(pieces)
     if text is None:
         return None
     value = int(text)
     return value if 20 <= value <= 400 else None
 
 
-def read_repeat_times(left: np.ndarray, right: np.ndarray, tops: tuple[float, float], spacing: float, bars: tuple[int, int]) -> int | None:
-    """反复线正上方印的“3x”“17x”：几位粗体数字后面跟一个矮一截的 x。读不出返回 None。
+def read_repeat_times(left: np.ndarray, right: np.ndarray, tops: tuple[float, float], spacing: float, bars: tuple[int, int]) -> tuple[int, bool] | None:
+    """反复线正上方印的“3x”“17x”：几位粗体数字后面跟一个矮一截、差不多方的 x。返回（遍数，有没有把握），没印返回 None，
+    像是印了却读不出遍数是 0。最左边的数字正好从切口开始，多半被光标盖掉了一截，没把握。
 
     字骑在反复线上，被两格小节图从中间切开：left 是带这道反复线的那一格（线在 bars[0] 列），right 是下一格（左小节线在
-    bars[1] 列），各按自己的五线谱顶线 tops 取谱线上方那一条，在线处拼起来再读。
+    bars[1] 列），各按自己的五线谱顶线 tops 取谱线上方那一条，在线处拼起来再读。两格的图都多截了小节线外面几列，
+    重叠的这几列取深的那份：播放光标常年停在反复线跟前，left 上这几列常被一起抹掉。
     """
     reach = int(round(4 * spacing))
-    strips = []
-    for image, top, x0, x1 in ((left, tops[0], bars[0] - reach, bars[0]), (right, tops[1], bars[1], bars[1] + reach)):
-        y0, y1 = int(round(top - 4.5 * spacing)), int(round(top - 0.3 * spacing))
-        if y0 < 0 or x0 < 0 or y1 > image.shape[0] or x1 > image.shape[1]:
+    y0, y1 = int(round(-4.5 * spacing)), int(round(-0.3 * spacing))
+    region = np.full((y1 - y0, 2 * reach), 255, np.uint8)
+    for image, top, bar in ((left, tops[0], bars[0]), (right, tops[1], bars[1])):
+        upper = int(round(top))
+        # 开头那格可能很窄，够不到 4 个线距：有多少拼多少。
+        x0, x1 = max(0, bar - reach), min(image.shape[1], bar + reach)
+        if upper + y0 < 0 or upper + y1 > image.shape[0] or x1 <= x0:
             return None
-        strips.append(image[y0:y1, x0:x1])
-    region = (np.hstack(strips) < 128).astype(np.uint8)
+        if image is left:
+            x1 = min(x1, bar + _OVERLAP)
+        else:
+            x0 = max(x0, bar - _OVERLAP)
+        part = region[:, x0 - bar + reach : x1 - bar + reach]
+        np.minimum(part, image[upper + y0 : upper + y1, x0:x1], out=part)
+    region = (region < 128).astype(np.uint8)
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(region, connectivity=8)
-    pieces = [(int(x), int(x + w), int(y + h), int(h), index) for index, (x, y, w, h, _area) in enumerate(stats) if index and 0.4 * spacing <= h <= 2.2 * spacing]
+    pieces: list[list] = []  # [左, 右, 上, 下, 连通块号]
+    for x, y, w, h, index in sorted((int(x), int(y), int(w), int(h), index) for index, (x, y, w, h, area) in enumerate(stats) if index and area >= 3):
+        last = pieces[-1] if pieces else None
+        # 同一位断成上下两块的（上面一块被光标盖掉了边）并起来。
+        if last and x < last[1] - 0.5 * min(w, last[1] - last[0]) and max(y, last[2]) - min(y + h, last[3]) <= 0.3 * spacing:
+            last[:4] = [last[0], max(last[1], x + w), min(last[2], y), max(last[3], y + h)]
+            last[4].append(index)
+        else:
+            pieces.append([x, x + w, y, y + h, [index]])
+    pieces = [(x, x_end, bottom, bottom - upper, parts) for x, x_end, upper, bottom, parts in pieces if 0.4 * spacing <= bottom - upper <= 2.2 * spacing]
     if not pieces:
         return None
     # 以最高的那块（粗体数字）为准：底边对齐、彼此挨着的几块是一个记号。小节号字小、贴着谱线，底边对不上。
@@ -215,15 +248,17 @@ def read_repeat_times(left: np.ndarray, right: np.ndarray, tops: tuple[float, fl
     while end + 1 < len(row) and row[end + 1][0] - row[end][1] < spacing:
         end += 1
     row = row[start : end + 1]
-    if len(row) < 2 or row[-1][3] > 0.8 * tallest[3]:
+    cross = row[-1]
+    if len(row) < 2 or cross[3] > 0.8 * tallest[3] or not 0.6 * cross[3] <= cross[1] - cross[0] <= 1.5 * cross[3]:
         return None
     digits = []
-    for x, x_end, _bottom, _height, index in row[:-1]:
-        mask = labels[:, x:x_end] == index
+    for x, x_end, _bottom, _height, parts in row[:-1]:
+        mask = np.isin(labels[:, x:x_end], parts)
         rows = np.flatnonzero(mask.any(axis=1))
         digits.append(mask[rows[0] : rows[-1] + 1])
     text = _digit_text(digits)
-    return int(text) if text is not None and 2 <= int(text) <= 99 else None
+    times = int(text) if text is not None and 2 <= int(text) <= 99 else 0
+    return times, times > 0 and abs(row[0][0] - (reach - _OVERLAP)) > 1
 
 
 def _digit_text(pieces: list[np.ndarray]) -> str | None:
@@ -237,6 +272,9 @@ def _digit_text(pieces: list[np.ndarray]) -> str | None:
         canvas = _fit_glyph(piece)
         # 有圈的先按圈数挑候选：8 两个圈，0、4、6、9 一个（8 和 2 的相关值常常差不多）。圈可能没封口，没圈的不限。
         allowed = _HOLES.get(_holes(piece), "0123456789")
+        # 4 总比半个高宽，这么窄又没有圈的是 1（带字头的 1 和 4 的相关值常常一样）。
+        if 2 * piece.shape[1] < piece.shape[0]:
+            allowed = allowed.replace("4", "")
         label, score = max(
             ((label, _glyph_corr(canvas, template)) for label, template in bank if label in allowed), key=lambda item: item[1]
         )
@@ -246,12 +284,5 @@ def _digit_text(pieces: list[np.ndarray]) -> str | None:
     return text or None
 
 
-_HOLES = {1: "04689", 2: "8"}
-
-
-def _holes(piece: np.ndarray) -> int:
-    """字形里围住的空白有几块（不和外边相连的背景连通块）。"""
-    padded = np.pad(~piece, 1, constant_values=True).astype(np.uint8)
-    count, labels = cv2.connectedComponents(padded, connectivity=4)
-    outside = labels[0, 0]
-    return sum(1 for index in range(1, count) if index != outside and (labels == index).sum() >= 2)
+# 相邻两格的小节图在小节线两边各多截的列数（measures._MARGIN）。
+_OVERLAP = 3

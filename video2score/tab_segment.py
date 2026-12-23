@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import cv2
 import numpy as np
+from video2score.numbers import corr_all
 from video2score.ocr import fit_gray
 from video2score.tab_glyph import MIN_MARGIN, MIN_SCORE, _Glyph, Bank, FretNote, _longest_run, classify
 
@@ -114,6 +115,19 @@ def _looks_like_x(glyph: _Glyph) -> bool:
     return bool(main >= 0.85 and anti >= 0.85 and all(edge.mean() < 0.25 for edge in edges))
 
 
+def _x_beside(glyph: _Glyph, region: np.ndarray, bank: Bank, typical: float) -> tuple[_Glyph, str, float, np.ndarray] | None:
+    """波浪线（刮弦、揉弦）的一头粘着 X，连成比一个字宽的一块：左端或右端一个字宽的那截，形状和模板都像 X 才算。"""
+    for part in (0.8, 0.9):
+        width = int(round(part * typical))
+        for crop in (_crop(glyph, 0, width), _crop(glyph, glyph.width - width, glyph.width)):
+            if crop is None or crop.height < 0.85 * typical or not _looks_like_x(crop):
+                continue
+            label, score, canvas = _read_glyph(crop, region, bank)
+            if label in ("x", "X") and score >= 0.7:
+                return crop, "X", score, canvas
+    return None
+
+
 def _crop(glyph: _Glyph, x0: int, x1: int) -> _Glyph | None:
     """块里 [x0, x1) 这几列，收紧到有墨的范围。"""
     part = glyph.mask[:, x0:x1]
@@ -150,6 +164,39 @@ def _split_slash(glyph: _Glyph, region: np.ndarray, bank: Bank, tall: float = 0.
                 digit_item = (digit_part, label, score, canvas)
                 best = (score, [slash_item, digit_item] if slash_first else [digit_item, slash_item])
     return best[1] if best else None
+
+
+def _cut_digit(glyph: _Glyph, region: np.ndarray, bank: Bank, typical: float) -> tuple[_Glyph, str, float, np.ndarray] | None:
+    """数字的一边粘着滑音斜线的残段（被弦线切碎了，看不出是一笔）：在数字该有的宽度（0.5~0.8 个字高）上逐列试着切，
+    取最像的。残段要又矮又细（不到半个字高），数字要一个字高、相关值 0.78 以上而且比第二像的数字高出 0.05；
+    切偏一列 6 就会像 5，有圈的按圈数挑候选。
+    斜线不在这里认：切齐了数字的边，两音之间、到小节线之间那一段（_between_slide、_exit_slide）会再看。"""
+    from video2score.marks import _HOLES, _holes
+
+    best = None
+    for width in range(int(round(0.5 * typical)), min(int(round(0.8 * typical)), glyph.width - 1) + 1):
+        for digit, rest in (
+            (_crop(glyph, 0, width), _crop(glyph, width, glyph.width)),
+            (_crop(glyph, glyph.width - width, glyph.width), _crop(glyph, 0, glyph.width - width)),
+        ):
+            if digit is None or rest is None or not 0.85 * typical <= digit.height <= 1.15 * typical:
+                continue
+            if rest.height > 0.5 * typical or int(rest.mask.sum(axis=0).max()) > 0.35 * typical:
+                continue
+            canvas = fit_gray(np.where(digit.mask, region[digit.y0 : digit.y1, digit.x0 : digit.x1], 0))
+            allowed = _HOLES.get(_holes(digit.mask), "0123456789")
+            scores: dict[str, float] = {}
+            for (label, _template), score in zip(bank, corr_all(canvas, bank)):
+                if label in allowed or not label.isdigit():
+                    scores[label] = max(score, scores.get(label, -1.0))
+            label = max(scores, key=lambda item: scores[item])
+            second = max((score for other, score in scores.items() if other != label and other.isdigit()), default=-1.0)
+            # 1 太窄，切多宽都像：不在这里认。
+            if not label.isdigit() or label == "1" or scores[label] < 0.78 or scores[label] - second < 0.05:
+                continue
+            if best is None or scores[label] > best[2]:
+                best = (digit, label, scores[label], canvas)
+    return best
 
 
 def _slash_prefix(glyph: _Glyph, typical: float) -> tuple[_Glyph, str, float, np.ndarray] | None:

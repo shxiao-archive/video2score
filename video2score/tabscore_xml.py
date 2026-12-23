@@ -16,6 +16,16 @@ from video2score.tabscore_model import (
 from video2score.tabscore_tuning import _settle_dead_frets
 
 
+def written_numbers(measures: list[ScoreMeasure]) -> list[int]:
+    """每一格写进 MusicXML 的小节号：识别出的号（比已经写过的大才用），否则接着上一个号。"""
+    numbers: list[int] = []
+    last = 0
+    for measure in measures:
+        numbers.append(measure.number if measure.number is not None and measure.number > last else last + 1)
+        last = numbers[-1] + measure.rests_after
+    return numbers
+
+
 def write_musicxml(
     path: Path,
     measures: list[ScoreMeasure],
@@ -66,17 +76,11 @@ def write_musicxml(
     _settle_dead_frets(measures, tuning, keys, bass)
     written: tuple[int, int] | None = None
     written_key: int | None = None
-    number = 0
-    for measure, fifths in zip(measures, keys):
+    for measure, fifths, number in zip(measures, keys, written_numbers(measures)):
         time = _time(measure.meter)
         for repeat in range(1 + measure.rests_after):
-            # 小节号：识别出的号（比已经写过的大才用），否则接着上一个号。
-            if repeat == 0 and measure.number is not None and measure.number > number:
-                number = measure.number
-            else:
-                number += 1
             first = written is None
-            out.append(f'    <measure number="{number}">')
+            out.append(f'    <measure number="{number + repeat}">')
             if repeat == 0 and measure.repeat_start:
                 out.append('      <barline location="left"><bar-style>heavy-light</bar-style><repeat direction="forward"/></barline>')
             rest_group = measure.rests_after + 1 if repeat == 0 and measure.rests_after else 0

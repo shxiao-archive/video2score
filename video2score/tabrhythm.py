@@ -465,9 +465,15 @@ def _signature_span(bold: np.ndarray, staff, y0: int, middle: float, size: int, 
 
 
 def multirest_digits(image: np.ndarray, top: float, spacing: float, bars: tuple[int, int]) -> list[np.ndarray]:
-    """合并休止印在谱表上方的粗体小节数，一位一个字形（清洗后的小节图，白底黑字；top 是第一条谱线的 y）。
+    """合并休止印在谱表上方的粗体小节数，一位一个字形（清洗后的小节图，白底黑字；top 是第一条谱线的 y）。"""
+    return [_fit_glyph(mask) for mask in _rest_digit_masks(image, top, spacing, bars)]
+
+
+def _rest_digit_masks(image: np.ndarray, top: float, spacing: float, bars: tuple[int, int]) -> list[np.ndarray]:
+    """粗体小节数每一位的墨（裁到字的边）。
 
     谱表上方 0.3~6 个线距里，够高、不太宽、腐蚀掉细笔画后还剩三成以上墨的块是数字（细的小节号、速度记号剩不下）。
+    花体的 2、3 会断成两块（圆头和身子之间的细笔画没了）：左右叠着的块是同一个数字。
     """
     y0 = max(0, int(top - 6.0 * spacing))
     y1 = max(y0, int(top - 0.3 * spacing))
@@ -477,20 +483,54 @@ def multirest_digits(image: np.ndarray, top: float, spacing: float, bars: tuple[
     size = max(2, int(round(0.15 * spacing)))
     bold = cv2.erode(region, np.ones((size, size), np.uint8))
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(region, connectivity=8)
-    digits: list[tuple[int, np.ndarray]] = []
-    for index in range(1, count):
+    digits: list[tuple[int, int, list[int]]] = []
+    for index in sorted(range(1, count), key=lambda index: int(stats[index][cv2.CC_STAT_LEFT])):
         x, y, w, h, _area = (int(value) for value in stats[index])
         piece = labels[y : y + h, x : x + w] == index
         if h < 0.8 * spacing or w > 2.5 * spacing:
             continue
         if bold[y : y + h, x : x + w][piece].sum() < 0.3 * piece.sum():
             continue
-        digits.append((x, _fit_glyph(piece)))
-    return [canvas for _x, canvas in sorted(digits, key=lambda item: item[0])]
+        if digits and min(x + w, digits[-1][1]) - x >= 0.5 * min(w, digits[-1][1] - digits[-1][0]):
+            digits[-1] = (digits[-1][0], max(digits[-1][1], x + w), digits[-1][2] + [index])
+        else:
+            digits.append((x, x + w, [index]))
+    masks = []
+    for _x, _end, indices in digits:
+        mask = np.isin(labels, indices)
+        rows, columns = np.flatnonzero(mask.any(axis=1)), np.flatnonzero(mask.any(axis=0))
+        masks.append(mask[rows[0] : rows[-1] + 1, columns[0] : columns[-1] + 1])
+    return masks
 
 
-def read_multirest(canvases: list[np.ndarray], learned: dict[str, np.ndarray] | None = None) -> int | None:
-    """按字形读出合并休止的小节数。learned 是这首曲子里已知小节数的合并休止学来的字形（按数字取平均），优先用。"""
+def rest_digits_cut(clean: np.ndarray, images: list[np.ndarray], top: float, spacing: float, bars: tuple[int, int]) -> bool:
+    """粗体小节数的上半截是不是被谱面框的上沿切掉了：清洗图上的字不到 2.3 个线距高（完整的约 2.5），而且过半的帧原图
+    （框外是纯白的）里，头一行有东西的行就已经是一段黑墨（没切的数字头一行是淡的）。"""
+    if max((mask.shape[0] for mask in _rest_digit_masks(clean, top, spacing, bars)), default=9 * spacing) >= 2.3 * spacing:
+        return False
+    y1 = max(0, int(top - 0.3 * spacing))
+    hard = 0
+    for image in images:
+        region = image[:y1, bars[0] : bars[1]]
+        rows = np.flatnonzero((region < 250).any(axis=1))
+        hard += bool(rows.size and rows[0] > 0 and (region[rows[0]] < 128).sum() >= 0.5 * spacing)
+    return 2 * hard > len(images)
+
+
+@lru_cache(maxsize=1)
+def _cut_bank() -> Bank:
+    """粗体数字的模板各切掉上面 0~35%。"""
+    bank = []
+    for label, template in _signature_bank():
+        rows, columns = np.flatnonzero((template > 0).any(axis=1)), np.flatnonzero((template > 0).any(axis=0))
+        glyph = template[rows[0] : rows[-1] + 1, columns[0] : columns[-1] + 1] > 0
+        bank.extend((label, _fit_glyph(glyph[cut:])) for cut in range(int(0.35 * len(glyph)) + 1))
+    return tuple(bank)
+
+
+def read_multirest(canvases: list[np.ndarray], learned: dict[str, np.ndarray] | None = None, cut: bool = False) -> int | None:
+    """按字形读出合并休止的小节数。learned 是这首曲子里已知小节数的合并休止学来的字形（按数字取平均），优先用。
+    cut：数字的上半截被切掉了，圈数不作数，和同样切过的模板比。"""
     if not canvases:
         return None
     text = ""
@@ -498,12 +538,26 @@ def read_multirest(canvases: list[np.ndarray], learned: dict[str, np.ndarray] | 
         # 学来的字形只有这首曲子里出现过的几个数字：够像才用，不然别的数字会被硬认成它们。
         label, score = _best(canvas, list((learned or {}).items()))
         if score < 0.8:
-            label, score = _best(canvas, list(_signature_bank()))
+            allowed = _by_holes(canvas)
+            label, score = _best(canvas, list(_cut_bank()) if cut else [item for item in _signature_bank() if item[0] in allowed])
         if score < 0.4:
             return None
         text += label
     value = int(text)
     return value if 2 <= value <= 200 else None
+
+
+def _by_holes(canvas: np.ndarray) -> str:
+    """粗体数字按圈的个数和位置先挑候选：花体的 6、0、8、9 和模板的相关值只差一点，常认混，圈却分得很开。
+    两个圈是 8；一个圈：撑满大半高的是 0，在下半截是 6，在上半截是 9，在中间是 4；没有圈的不会是 0、6、8。"""
+    padded = np.pad(~(canvas[1:19] > 0), 1, constant_values=True).astype(np.uint8)
+    count, labels, stats, _centroids = cv2.connectedComponentsWithStats(padded, connectivity=4)
+    holes = [stats[index] for index in range(1, count) if index != labels[0, 0] and stats[index][cv2.CC_STAT_AREA] >= 10]
+    if len(holes) != 1:
+        return "8" if holes else "1234579"
+    tall = holes[0][cv2.CC_STAT_HEIGHT] / 18.0
+    middle = (holes[0][cv2.CC_STAT_TOP] - 1) / 18.0 + tall / 2.0
+    return "0" if tall > 0.6 else "6" if middle > 0.6 else "9" if middle < 0.4 else "4"
 
 
 def _best(canvas: np.ndarray, bank: list[tuple[str, np.ndarray]]) -> tuple[str, float]:

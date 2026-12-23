@@ -8,8 +8,9 @@ from __future__ import annotations
 import bisect
 import itertools
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 
 import numpy as np
 
@@ -51,7 +52,12 @@ def arrange(slots: list[Slot], rows: Iterable[tuple[int, ...]] = ()) -> tuple[li
     if samples:
         readings = _heed_right(slots, _read_all(slots, adapted_bank(samples)))
         _vote_all(slots, readings)
+    if _unnumbered(slots):
+        for slot in slots:
+            slot.number, slot.number_score = None, 0.0
+        readings = {key: [None] * len(found) for key, found in readings.items()}
     settled = _agree_in_rows(slots, rows)
+    proven = {slot.id: slot.number for slot in slots if slot.id in settled}
     slots, split = _split(slots, readings, settled)
     misread_first = _clear_late_first(slots) + _clear_twin_numbers(slots)
     # 先按号排好，追踪收重的两份才会挨在一起，再合并。
@@ -59,12 +65,19 @@ def arrange(slots: list[Slot], rows: Iterable[tuple[int, ...]] = ()) -> tuple[li
     slots, merged, cleared = _merge(slots)
     slots, absorbed = _absorb(slots, readings)
     slots, tucked = _tuck_tail(slots)
-    slots, dropped = _drop_redundant(slots)
+    slots, dropped = _drop_redundant(slots, proven)
     merged += absorbed + tucked + dropped
     _fill_from_neighbours(slots, readings)
     cleared += _clear_outliers(slots)
     read = sum(1 for slot in slots if slot.number is not None)
     return slots, Summary(read, len(slots), moved, merged, split, cleared + misread + misread_first)
+
+
+def _unnumbered(slots: list[Slot]) -> bool:
+    """谱上没印小节号：四格以上读出了号、八成以上是同一个号（小节开头还原号、升号的竖笔都读成 1）。
+    真的小节号一个号只在一小节上。"""
+    read = Counter(slot.number for slot in slots if slot.number is not None)
+    return read.total() >= 4 and max(read.values()) >= 0.8 * read.total()
 
 
 # 第 1 小节总在最开头出现；比最早的槽位晚这么多秒还读成 1 的，是截断的号（11、21 只剩 1）。
@@ -491,7 +504,7 @@ def _tuck_tail(slots: list[Slot]) -> tuple[list[Slot], int]:
     return result, len(slots) - len(result)
 
 
-def _drop_redundant(slots: list[Slot]) -> tuple[list[Slot], int]:
+def _drop_redundant(slots: list[Slot], proven: Mapping[int, int | None] = MappingProxyType({})) -> tuple[list[Slot], int]:
     """两个有号槽位 p、q 之间最多只能有 q-p-1 个小节；多出来的无号槽位是收重的，去掉。
 
     p 若是多小节休止（谱线中间一道粗横杠），它至少占两个号（p、p+1），中间最多只能有 q-p-2 个小节
@@ -519,6 +532,10 @@ def _drop_redundant(slots: list[Slot]) -> tuple[list[Slot], int]:
         )
         if replay is not None:
             drop.update(range(replay, len(slots)))
+        # 倒回开头后画面右边又被盖住一条，某一小节只剩半格，和原来那份长得不像，排序时号也清掉了：
+        # 按同一行左右邻格定准过它的号（proven），而这个号已经有了，就是重复的。
+        taken = {slots[index].number for index in numbered}
+        drop.update(index for index in range(numbered[-1] + 1, len(slots)) if proven.get(slots[index].id) in taken)
     for left, right in zip(numbered, numbered[1:]):
         run = list(range(left + 1, right))
         if not run:

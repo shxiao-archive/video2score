@@ -210,6 +210,9 @@ def _pick_blob(
         columns = np.flatnonzero(strokes.any(axis=0))
         if x + columns[0] <= first or x + columns[-1] >= last:
             continue
+        # 一根细竖笔一直伸到这一块的下沿：谱线里的音符干冒出来的一截，不是 1（号印在谱线上方，不挨着）。
+        if columns[-1] - columns[0] + 1 <= 0.3 * spacing and strokes[bottom - y - 2 :].any():
+            continue
         horizontal = 0.0 if x <= bar_x <= x + width else min(abs(x - bar_x), abs(x + width - bar_x))
         cost = horizontal + 0.5 * (bottom - (y + height))
         if best is None or cost < best[0]:
@@ -286,6 +289,30 @@ def read_measure(measure: Measure, bank: Bank | None = None) -> Reading | None:
     if reading is not None or measure.head_label is None:
         return reading
     return read_label(measure.head_label, measure.head_label_valid, measure.spacing, bank, bar_x=HEAD_LABEL_LEFT * measure.spacing)
+
+
+def read_pinned(patch: np.ndarray, spacing: float) -> int | None:
+    """横向滚动的打谱软件钉在谱头上方的“#29”：画面左边露着的那一小节的号。patch 是谱头上方那一块。
+    一个 # 后面紧跟一到三位数字，几个字一样高；# 不像任何数字。读不出、不是这种写法返回 None。"""
+    mask = stroke_mask(patch, None, spacing)
+    count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+    boxes = sorted(tuple(int(value) for value in stats[index][:4]) for index in range(1, count) if spacing <= stats[index][3] <= 2.2 * spacing)
+    if not 2 <= len(boxes) <= 4 or boxes[0][2] < 0.6 * boxes[0][3]:
+        return None
+    digits: list[int] = []
+    for (x0, y0, w0, h0), (x1, y1, _w1, h1) in zip(boxes, boxes[1:]):
+        if x1 - x0 - w0 > 0.6 * spacing or abs(y1 - y0) > 0.3 * spacing or abs(h1 - h0) > 0.3 * spacing:
+            return None
+    for index, (x, y, width, height) in enumerate(boxes):
+        digit, score, _margin = classify(fit_gray(patch[y : y + height, x : x + width]), generic_bank())
+        if index == 0:
+            if score >= MIN_SCORE:
+                return None
+        elif digit is None or score < 0.65:
+            return None
+        else:
+            digits.append(digit)
+    return int("".join(str(digit) for digit in digits)) if digits[0] else None
 
 
 def adapted_bank(samples: dict[int, list[np.ndarray]], minimum: int = 3) -> Bank:

@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 import cv2
 import numpy as np
-from video2score.numbers import _DIGIT_BANKS, _fit_glyph, _glyph_corr, corr_all
+from video2score.numbers import _DIGIT_BANKS, _HOLES, _fit_glyph, _glyph_corr, _holes, corr_all
 from video2score.ocr import _font_paths, fit_gray
 
 
@@ -71,12 +71,17 @@ class FretNote:
     arc: str | None = None
     # 和下一个音（同一根弦）之间有一道分开画的弧线（数字上方或下方）。
     arc_next: bool = False
+    # 弧线从这个音往右伸出去、从左边伸进来（只看得到靠着音的一截）。
+    arc_out: bool = False
+    arc_in: bool = False
     # 比一般的数字小一号：装饰音。
     small: bool = False
     # 投票时正好一半的帧读到它（两帧里只有一帧）：要清洗图也读得出来才留。
     weak: bool = field(default=False, repr=False)
     # 斜线是一半对一半投出来的（两帧里只有一帧看到）：清洗图上同一个音没有斜线就去掉。
     slide_weak: bool = field(default=False, repr=False)
+    # 几帧里有的读成了别的品位：那些读法，留给五线谱符头定（tabscore_tuning._settle_split_votes）。
+    others: tuple[int, ...] = field(default=(), repr=False)
     canvases: list[np.ndarray] = field(repr=False, default_factory=list)
 
 
@@ -160,8 +165,6 @@ def _glyphs(region: np.ndarray, lines: list[float], spacing: float) -> list[_Gly
     # 要在抹弦线之前做：这时符干还是穿过弦线的一整条；弦线抹掉后它断成几小截，就抹不干净了。
     tall = max(9, int(round(1.1 * spacing)))
     stems = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, tall)))
-    # 竖线穿过弦线的那一点也属于弦线，留着，免得把弦线切断。
-    without_stems = cv2.subtract(ink, stems)
     # 只在弦线那几行里抹掉长横线。数字的横笔若和弦线连成一片，也只丢这两三行，下面再拼回去。
     length = max(9, int(round(1.2 * spacing)))
     long_runs = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (length, 1)))
@@ -170,6 +173,9 @@ def _glyphs(region: np.ndarray, lines: list[float], spacing: float) -> list[_Gly
     for line in lines:
         row = int(round(line))
         band[max(0, row - reach) : row + reach + 1] = 1
+    _keep_brackets(stems, cv2.subtract(ink, long_runs & band), spacing)
+    # 竖线穿过弦线的那一点也属于弦线，留着，免得把弦线切断。
+    without_stems = cv2.subtract(ink, stems)
     cleaned = cv2.subtract(without_stems, long_runs & band)
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(cleaned, connectivity=8)
     pieces: list[_Glyph] = []
@@ -222,6 +228,17 @@ def _glyphs(region: np.ndarray, lines: list[float], spacing: float) -> list[_Gly
         glyph.string = string
         kept.append(glyph)
     return kept
+
+
+def _keep_brackets(stems: np.ndarray, ink: np.ndarray, spacing: float) -> None:
+    """字体的括号高、中段又直，那一段会被当成符干抹掉，只剩两条边：单独一块、高 1.1～1.4 个线距、比自己的笔画宽一倍左右的弯笔不抹。"""
+    if not stems.any():
+        return
+    count, labels, stats, _centroids = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    for index in range(1, count):
+        x, y, width, height, area = (int(value) for value in stats[index])
+        if 1.1 * spacing <= height <= 1.4 * spacing and 1.8 * area / height <= width <= 0.5 * spacing:
+            stems[y : y + height, x : x + width][labels[y : y + height, x : x + width] == index] = 0
 
 
 def _distinct(glyphs: list[_Glyph]) -> list[_Glyph]:
@@ -614,6 +631,11 @@ def adapted_tab_bank(
         }
         _label, top, margin = _ranked(scores)
         centroid = labelled[best][0]
+        if margin < 0.02:
+            # 前两名分不出（粗体的 8 和 6 只差 0.002）：数圈，8 两个，0、4、6、9 一个，在差不多像的几个里挑圈数对的。
+            allowed = _HOLES.get(_holes(centroid >= 0.5 * float(centroid.max())), "")
+            scores = {digit: score for digit, score in scores.items() if digit in allowed and top - score < _CLEAR_MARGIN} or scores
+            _label, top, margin = _ranked(scores)
         chosen = _claim(centroid, top, margin, claimed, scores)
         if chosen is None:
             continue

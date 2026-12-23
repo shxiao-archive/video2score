@@ -301,27 +301,62 @@ def find_systems(
             found.sort()
         if found:
             # 播放光标从上到下贯穿整条谱带，小节线只画在谱线之间：最上面一条线往上、最下面一条线往下都还连着的是光标。
-            found = [x for x in found if not _through_band(columns3, chosen, x)]
+            found = [x for x in found if not _through_band(columns3, gray, chosen, x)]
+            found = [bar for x in found if (bar := _beside_box(rgb, gray, chosen, x)) is not None]
         system = System(staves=tuple(chosen), bars=tuple(found))
         systems.append(_with_line_ends(system, gray, open_end))
     return systems
 
 
-def _through_band(thin: np.ndarray, staves: list[Staff], x: int) -> bool:
-    """x 处的竖线伸出谱线组上下各两个线距（上面是小节号那一带，下面是符干那一带）。伸到画面外的不下结论。"""
+def _through_band(thin: np.ndarray, gray: np.ndarray, staves: list[Staff], x: int) -> bool:
+    """x 处的竖线伸出谱线组上下各两个线距（上面是小节号那一带，下面是符干那一带）。
+    被画面边切掉一截的只看露出来的，露不到 0.9 个线距的不下结论。
+    谱线之间那段比伸在外面的黑得多：光标正压在小节线上，小节线还在；双小节线合并后 x 在两条线中间，所以看到左右 7 像素。
+    左右两边底色差得多的是谱面框、纸的边，不是光标。"""
     first = min(staves, key=lambda staff: staff.top)
     last = max(staves, key=lambda staff: staff.bottom)
     spans = (
         (first.top - 2.5 * first.spacing, first.top - 0.5 * first.spacing),
         (last.bottom + 0.5 * last.spacing, last.bottom + 2.5 * last.spacing),
     )
+    columns = slice(max(0, x - 7), x + 8)
+    outside = []
     for low, high in spans:
-        y0, y1 = int(round(low)), int(round(high))
-        if y0 < 0 or y1 > thin.shape[0]:
+        y0, y1 = max(0, int(round(low))), min(thin.shape[0], int(round(high)))
+        if y1 - y0 < 0.9 * first.spacing:
             return False
         if float(thin[y0:y1, max(0, x - 2) : x + 3].any(axis=1).mean()) < 0.8:
             return False
-    return True
+        left, right = gray[y0:y1, max(0, x - 12) : max(1, x - 5)], gray[y0:y1, x + 6 : x + 13]
+        if right.size and abs(float(np.median(left)) - float(np.median(right))) > 40:
+            return False
+        outside.append(gray[y0:y1, columns].min(axis=1))
+    rows = [row for staff in staves for row in range(int(staff.top) + 1, int(staff.bottom)) if all(abs(row - line) > 2 for line in staff.lines)]
+    return not rows or float(np.median(gray[rows, columns].min(axis=1))) >= float(np.median(np.concatenate(outside))) - 40
+
+
+def _beside_box(rgb: np.ndarray, gray: np.ndarray, staves: list[Staff], x: int) -> int | None:
+    """x 处的竖线去掉播放位置的半透明色框（罩住正在弹的那个音）的描边以后，小节线在哪；只是描边就返回 None。
+    描边：竖线一侧染了色、另一侧没有，竖线本身比谱线浅得多。罩住整小节的高亮，边上就是小节线，和染了色的那一侧的谱线一样黑。
+    描边紧挨着小节线时，两条会当成双小节线并在一起、取了中间：留下黑的那条。每组谱线上都是描边才算。"""
+    if x < 9 or x + 9 > gray.shape[1]:
+        return x
+    for staff in staves:
+        lines = [int(round(y)) for y in staff.lines]
+        rows = np.asarray([row for row in range(lines[0], lines[-1] + 1) if all(abs(row - line) > 2 for line in lines)])
+        if not rows.size:
+            return x
+        sides = (slice(x - 9, x - 5), slice(x + 6, x + 10))
+        left, right = (np.median(rgb[rows, side].reshape(-1, 3).astype(np.float32), axis=0) for side in sides)
+        if np.abs(_tint(left) - _tint(right)).max() < 30:
+            return x
+        tinted = sides[int(np.abs(_tint(right)).max() > np.abs(_tint(left)).max())]
+        line = float(np.median([gray[y - 1 : y + 2, tinted].min(axis=0) for y in lines]))
+        dark = np.flatnonzero(np.median(gray[rows, x - 8 : x + 9], axis=0) < line + 30)
+        if dark.size:
+            # x 自己就是黑线的不挪：旁边挨着的光标也可能够黑。
+            return x if np.abs(dark - 8).min() <= 1 else x - 8 + int(round((dark[0] + dark[-1]) / 2))
+    return None
 
 
 def _dashed_bars(gray: np.ndarray, staff: Staff, columns3: np.ndarray | None = None) -> list[int]:
@@ -546,7 +581,10 @@ def bar_ink(
     # 光标是一道细的彩色竖线，比左右两侧色重得多。
     color = chroma(rgb) if color is None else color
     around = cv2.morphologyEx(color, cv2.MORPH_OPEN, np.ones((1, 9), np.uint8))
-    ink = vertical & (gray < 140) & (cv2.subtract(color, around) < 60)
+    coloured = (cv2.subtract(color, around) >= 60).astype(np.uint8)
+    ink = vertical & (gray < 140) & (coloured == 0)
+    # 视频压缩把颜色抹开，彩色线最边上一列颜色淡、深浅却和线一样。真小节线黑得多，挨着光标也不会去掉。
+    ink &= (cv2.dilate(coloured, np.ones((1, 3), np.uint8)) == 0) | (gray < 100)
     for staff in staves:
         for y in staff.lines:
             row = int(round(y))

@@ -27,6 +27,8 @@ from video2score.rhythm_heads import (  # noqa: F401
     _noteheads, _ring_score, _runs, _slashed_dot, _staccato, _touching_dot, _wedge, _x_head_center,
 )
 
+from video2score.tidy import clusters
+
 # 很黑的墨（255 里的深度）：数符杠时只看它。
 _SOLID = 135
 BASE = {0: Fraction(1, 4), 1: Fraction(1, 8), 2: Fraction(1, 16), 3: Fraction(1, 32)}
@@ -185,6 +187,7 @@ def _read_window(
         if event.head_y is not None:
             event.head_y += top
     _apply_tuplets(no_lines, events, spacing, top, bars, lines)
+    _bracketed_tuplets(image, staff, events, bars, bottom)
     return events, stems
 
 
@@ -269,14 +272,31 @@ def _stems(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int) -> li
             cursor.update(column)
     stems = [stem for index, stem in enumerate(stems) if index not in cursor]
     # 升号、还原号：两根挨得很近（不到 0.6 个线距）、又不太长的竖线。都不是符干。
-    accidental: set[int] = set()
+    pairs: list[tuple[int, int]] = []
     for i in range(len(stems) - 1):
         (xa, ya0, ya1), (xb, yb0, yb1) = stems[i], stems[i + 1]
         if xb - xa < 0.6 * spacing and max(ya1 - ya0, yb1 - yb0) < 3.2 * spacing:
             overlap = min(ya1, yb1) - max(ya0, yb0)
             if overlap > 0.5 * min(ya1 - ya0, yb1 - yb0):
-                accidental.update((i, i + 1))
+                pairs.append((abs(ya0 - yb0) + abs(ya1 - yb1), i))
+    # 紧挨着升号的符干和升号的竖笔也只隔这么远：升号只有两根竖笔，上下两头最齐的一对先算；
+    # 左边那根太淡没认出来时，剩下的一根和符干两头错开得远（还原号两头合起来也只错开一个半线距）。
+    pairs = [pair for pair in pairs if pair[0] <= 2.0 * spacing]
+    accidental: set[int] = set()
+    for _apart, i in sorted(pairs):
+        if accidental.isdisjoint((i, i + 1)):
+            accidental.update((i, i + 1))
     return [stem for index, stem in enumerate(stems) if index not in accidental]
+
+
+def _beam_from(thick: np.ndarray, x: int, end: int, spacing: float) -> bool:
+    """从符干这一头起，往左或往右 0.3~1.6 个线距一直连着厚墨：长符杠。旁边音的符头隔着空、符尾没这么长，不算。"""
+    y0, y1 = max(0, int(end - 0.6 * spacing)), int(end + 0.6 * spacing) + 1
+    near, far = int(round(0.3 * spacing)), int(round(1.6 * spacing))
+    return any(
+        0 <= side.start and side.stop <= thick.shape[1] and bool(thick[y0:y1, side].any(axis=0).all())
+        for side in (slice(x + near, x + far), slice(x - far, x - near))
+    )
 
 
 def _drop_beam_heads(
@@ -307,7 +327,10 @@ def _drop_beam_heads(
         if max(ys) - min(ys) < 2.5 * spacing:
             continue
         for i in mine:
-            if on_beam(heads[i][0], heads[i][1]):
+            hx, hy, _hollow = heads[i]
+            # 符干朝下时半截的第二道符杠和符头在同一侧，紧挨着外面那道长的：看它靠着的那一头是不是符杠。
+            end = min((y0, y1), key=lambda y: abs(y - hy))
+            if on_beam(hx, hy) or (abs(end - hy) <= 1.5 * spacing and _beam_from(thick, x, end, spacing)):
                 drop.add(i)
         if len(drop & set(mine)) == len(mine):
             drop -= set(mine)
@@ -495,13 +518,17 @@ def _count_beams(
     head_y：符头中心。斜符杠底下的符干可以很短，只看到符头边上为止，别把符头也数成一道
     （不到 1.2 个线距的是被背景盖断的半截符干，不收窄）。
     """
-    span = int(round(1.8 * spacing))
+    # 细符尾有的字体画得长，第二道离自由端 1.9 个线距才从符干上长出来：已经有一道时多看一截。
+    span, flag_span = int(round(1.8 * spacing)), int(round(2.2 * spacing))
     if head_y is not None and abs(head_y - free_end) >= 1.2 * spacing:
-        span = min(span, int(abs(head_y - free_end) - 0.6 * spacing))
+        clear = int(abs(head_y - free_end) - 0.6 * spacing)
+        span, flag_span = min(span, clear), min(flag_span, clear)
     if stem_up:
         rows = slice(max(0, free_end - 2), min(ink.shape[0], free_end + span))
+        flag_rows = slice(rows.start, min(ink.shape[0], free_end + flag_span))
     else:
         rows = slice(max(0, free_end - span), min(ink.shape[0], free_end + 3))
+        flag_rows = slice(max(0, free_end - flag_span), rows.stop)
     offset = max(3, int(round(0.35 * spacing)))
     unit = 0.7 * spacing
     best = 0
@@ -522,11 +549,16 @@ def _count_beams(
     if best > 1:
         return best
     # 两道细符尾挨在一起时粗墨段只数得出一段：按连着符干的细笔段再数一遍，取多的。
-    flags = _flag_count(flags_ink if flags_ink is not None else ink, x, rows, offset, spacing)
+    fine = flags_ink if flags_ink is not None else ink
+    flags = _flag_count(fine, x, rows, offset, spacing, stem_up)
+    if flags == 1:
+        thick = cv2.erode(ink.astype(np.uint8), np.ones((max(2, int(round(0.3 * spacing))), 1), np.uint8))
+        if not _beam_from(thick, x, free_end, spacing):
+            flags = max(flags, _flag_count(fine, x, flag_rows, offset, spacing, stem_up))
     return max(best, flags) if best else flags
 
 
-def _flag_count(ink: np.ndarray, x: int, rows: slice, offset: int, spacing: float) -> int:
+def _flag_count(ink: np.ndarray, x: int, rows: slice, offset: int, spacing: float, stem_up: bool) -> int:
     # 单独一个音的符尾：细细的一道弯，挂在符干右边，三列同时有墨的行很少。只看右边一列，数有几段。
     # 符尾是从符干上长出来的；不连着符干的（旁边的滑音线、下一个音的升号）不算。
     # 符尾细，抗锯齿后偏灰：用普通门槛的墨（flags_ink）数。
@@ -538,7 +570,21 @@ def _flag_count(ink: np.ndarray, x: int, rows: slice, offset: int, spacing: floa
     stem = set(np.unique(labels[:, : min(3, labels.shape[1])])) - {0}
     attached = np.isin(labels[:, column - max(0, x - 1)], list(stem))
     runs = [length for length in _runs(attached) if length >= max(3, 0.2 * spacing)]
+    if stem_up and len(runs) >= 2 and _slash_from_tip(ink, column, rows.start + int(np.flatnonzero(attached)[0]), rows.start, spacing):
+        runs.pop()
     return min(len(runs), 3)
+
+
+def _slash_from_tip(ink: np.ndarray, column: int, row: int, tip: int, spacing: float) -> bool:
+    """朝上的符干顶上挨着一道往右上走的细斜线（后一个音的滑入）：从 (row, column) 起往右看半个线距，
+    墨的上沿一列列往上抬、最后高过符干顶 tip。符尾只往下弯，不会高过符干顶。"""
+    start = row
+    for x in range(column + 1, min(ink.shape[1], column + 1 + int(round(0.5 * spacing)))):
+        near = np.flatnonzero(ink[max(0, row - 2) : row + 1, x])
+        if not near.size:
+            return False
+        row = max(0, row - 2) + int(near[0])
+    return row < tip and start - row >= 0.3 * spacing
 
 
 def _rests(
@@ -593,12 +639,14 @@ def _rests(
             rests.append(_rest(free, x, y, width, height, spacing, centre_x, Fraction(1, 1) if whole else Fraction(1, 2)))
             continue
         # 十六分休止也有两个半线距高，但比四分休止宽（1.2 个线距以上）、矮一点、墨稀：按圆头数。
-        # 墨占外框三成多（谱面小、放大后笔画糊开一点能到 0.37），四分休止在 0.45 以上。
-        if 2.2 * spacing <= height < 2.85 * spacing and 1.2 * spacing <= width <= 1.5 * spacing and fill < 0.42:
+        # 墨占外框三成多（谱面小、放大后笔画糊开一点能到 0.37），四分休止在 0.45 以上。MuseScore 的字体大一圈（1.65 宽、3 高）。
+        if 2.2 * spacing <= height < 3.1 * spacing and 1.2 * spacing <= width <= 1.75 * spacing and fill < 0.42:
             knobs = _knobs(labels[y : y + height, x : x + width] == index, spacing)
-            duration = Fraction(1, 16) if knobs >= 2 else Fraction(1, 8)
-            rests.append(_rest(free, x, y, width, height, spacing, centre_x, duration))
-            continue
+            # 大一圈的又数不出两个圆头，是装饰音连着背景线条。
+            if knobs >= 2 or (height < 2.85 * spacing and width <= 1.5 * spacing):
+                duration = Fraction(1, 16) if knobs >= 2 else Fraction(1, 8)
+                rests.append(_rest(free, x, y, width, height, spacing, centre_x, duration))
+                continue
         if 2.2 * spacing <= height <= 3.4 * spacing and 0.5 * spacing <= width <= 1.3 * spacing:
             rests.append(_rest(free, x, y, width, height, spacing, centre_x, Fraction(1, 4)))
             continue
@@ -763,7 +811,7 @@ def _apply_tuplets(
             scores[label] = max(scores.get(label, -1.0), _glyph_corr(canvas, template))
         ranked = sorted(scores.items(), key=lambda item: -item[1])
         label, score = ranked[0]
-        span = _bracket(thin, x, x + width, y, height, spacing)
+        span = _bracket(mask, thin, x, x + width, y, height, spacing)
         clear = label in "356" and score >= 0.6 and score - ranked[1][1] >= 0.05
         if not clear and span is None:
             continue
@@ -778,15 +826,75 @@ def _apply_tuplets(
         group = [event for event in group if event.tuplet is None]
         if len(group) < 2:
             continue
-        normal = 1
-        while normal * 2 < number:
-            normal *= 2
-        ratio = Fraction(normal, number)
-        for event in group:
-            event.tuplet = ratio
-            event.duration *= ratio
-        group[0].tuplet_mark = "start"
-        group[-1].tuplet_mark = "stop"
+        _mark_tuplet(group, number)
+
+
+def _bracketed_tuplets(image: np.ndarray, staff: Staff5, events: list[Event], bars: tuple[int, int], bottom: int) -> None:
+    """带括号的连音再找一遍，补 _apply_tuplets 漏的：括号管着休止符时 GP 把它抬到谱表上方五六个线距（读图窗口只到 4 个）；
+    字号小时斜体数字的细笔画断成几截，按连通块凑不成一个数字。只认两头都有弯钩、钩子朝谱表的括号；已经算进连音的不动。"""
+    if len(events) < 2 or all(event.rest for event in events):
+        return
+    from video2score.numbers import _fit_glyph, _glyph_corr
+
+    spacing = staff.spacing
+    roof = max(0, int(staff.top - 6.5 * spacing))
+    ink = _without_shadows((255 - image[roof:bottom]).astype(np.int16), spacing)
+    lines = [line - roof for line in staff.lines]
+    mask = _without_staff_lines(ink, lines, spacing).astype(np.uint8)
+    thin = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(5, int(round(0.8 * spacing))), 1)))
+    count, labels, stats = clusters(mask, gap=max(1, int(round(0.07 * spacing))))
+    for index in range(1, count):
+        # clusters 的外框连膨胀的那一圈也算在内，量准要重新收紧。
+        x, y, width, height = (int(value) for value in stats[index][:4])
+        left, up, width, height = cv2.boundingRect((labels[y : y + height, x : x + width] == index).astype(np.uint8))
+        x, y = x + left, y + up
+        if not 0.6 * spacing <= height <= 1.7 * spacing or not 0.35 * spacing <= width <= min(1.2 * spacing, 0.9 * height):
+            continue
+        middle = y + height / 2.0
+        above = middle < lines[0] - 0.3 * spacing
+        if not above and middle < lines[-1] + 0.3 * spacing:
+            continue
+        span = _bracket(mask, thin, x, x + width, y, height, spacing)
+        if span is None or not bars[0] < span[0] < span[1] < bars[1] or not all(_hooked(mask, end, y, height, above, spacing) for end in span):
+            continue
+        # 右端对着最后一个音的符干：符干朝下时符头中心还要往右半个多线距。
+        group = [event for event in events if span[0] - 0.4 * spacing <= event.x <= span[1] + 0.7 * spacing]
+        if len(group) < 2 or all(event.rest for event in group) or any(event.tuplet for event in group):
+            continue
+        canvas = _fit_glyph(labels[y : y + height, x : x + width] == index)
+        scores: dict[str, float] = {}
+        for label, template in _tuplet_bank():
+            scores[label] = max(scores.get(label, -1.0), _glyph_corr(canvas, template))
+        (label, score), (second, runner) = sorted(scores.items(), key=lambda item: -item[1])[:2]
+        # 谱表上面的背景画、文字也凑得出两截横线加弯钩：数字要认得清；认不清（顶上被图边切掉一点）时，
+        # 3 排在前两名、括号底下的时值加起来又正好是三份，才当 3。
+        if label in "356" and score >= 0.6 and score - runner >= 0.05:
+            _mark_tuplet(group, int(label))
+        elif "3" in (label, second) and sum((event.duration for event in group), Fraction(0)).numerator == 3:
+            _mark_tuplet(group, 3)
+
+
+def _hooked(mask: np.ndarray, x: int, y: int, height: int, above: bool, spacing: float) -> bool:
+    """括号的这一头有没有朝谱表弯的短钩（0.3~1.2 个线距长）。"""
+    reach = max(1, int(round(0.15 * spacing)))
+    rows = slice(max(0, y - int(round(0.6 * spacing))), y + height + int(round(1.2 * spacing)))
+    if not above:
+        rows = slice(max(0, y - int(round(1.2 * spacing))), y + height + int(round(0.6 * spacing)))
+    columns = mask[rows, max(0, x - reach) : x + reach + 1]
+    longest = max((length for column in columns.T for length in _runs(column > 0)), default=0)
+    return 0.3 * spacing <= longest <= 1.2 * spacing
+
+
+def _mark_tuplet(group: list[Event], number: int) -> None:
+    normal = 1
+    while normal * 2 < number:
+        normal *= 2
+    ratio = Fraction(normal, number)
+    for event in group:
+        event.tuplet = ratio
+        event.duration *= ratio
+    group[0].tuplet_mark = "start"
+    group[-1].tuplet_mark = "stop"
 
 
 def _number_like(
@@ -811,8 +919,9 @@ def _stem_end(note: Event, top: int) -> tuple[float, bool]:
     return (y0 if note.stem_up else y1) + top, bool(note.stem_up)
 
 
-def _bracket(thin: np.ndarray, x0: int, x1: int, y: int, height: int, spacing: float) -> tuple[int, int] | None:
-    """数字左右同一高度上的细横线：连音括号。返回括号的左右端。"""
+def _bracket(mask: np.ndarray, thin: np.ndarray, x0: int, x1: int, y: int, height: int, spacing: float) -> tuple[int, int] | None:
+    """数字左右同一高度上的细横线：连音括号。返回括号的左右端。
+    音一个比一个高时括号画成斜的，每行只剩短短一截，thin（只留长横线的图）里断开：到头以后在 mask（原来的墨）上顺着细线接着走。"""
     rows = slice(max(0, y - int(round(0.3 * spacing))), min(thin.shape[0], y + height + int(round(0.3 * spacing))))
     band = thin[rows].any(axis=0)
     reach = int(round(1.0 * spacing))
@@ -826,7 +935,30 @@ def _bracket(thin: np.ndarray, x0: int, x1: int, y: int, height: int, spacing: f
     right = x1 + int(np.flatnonzero(right_side)[-1])
     while right + 1 < len(band) and band[right + 1]:
         right += 1
-    return left, right
+    return _along(mask, thin[rows], rows.start, left, -1, spacing), _along(mask, thin[rows], rows.start, right, 1, spacing)
+
+
+def _along(mask: np.ndarray, band: np.ndarray, top: int, x: int, step: int, spacing: float) -> int:
+    """从括号线上的第 x 列起，朝 step 方向顺着细线走，走到断开或碰上竖笔（括号的弯头、符干）为止。
+    每列最多上下移一行；平的那一小截会跟着谱线一起抹掉，断开不到一个线距、高低差不到四分之一个线距的接着走。"""
+    row = top + int(np.flatnonzero(band[:, x])[0])
+    limit = max(2, int(round(0.3 * spacing)))
+    while True:
+        for ahead in range(1, int(round(spacing)) + 1):
+            column = x + step * ahead
+            if not 0 <= column < mask.shape[1]:
+                return x
+            slack = 1 if ahead == 1 else max(2, int(round(0.25 * spacing)))
+            y0 = max(0, row - slack)
+            near = np.flatnonzero(mask[y0 : row + slack + 1, column])
+            if near.size:
+                break
+        else:
+            return x
+        row = y0 + int(near[np.argmin(np.abs(near + y0 - row))])
+        x = column
+        if mask[max(0, row - limit) : row + limit + 1, x].sum() > limit:
+            return x
 
 
 def _nearest_run(events: list[Event], x: float, number: int) -> list[Event]:
@@ -920,7 +1052,14 @@ def stem_event(
         elif high > 2 * low and high >= 0.5 * spacing * spacing:
             head_y, stem_up = float(y0 + top - reach), False
         else:
+            # 细笔画的 X 墨不够多：墨多的那头恰好量得出 X 大小的符头、另一头量不出，符头就在那头。
+            low_head = _x_head_center(no_lines, stem_x, y1, True, spacing)
+            high_head = _x_head_center(no_lines, stem_x, y0, False, spacing)
             head_y, stem_up = None, None
+            if not beams and low > high and low_head is not None and high_head is None:
+                head_y, stem_up = low_head + top, True
+            elif not beams and high > low and high_head is not None and low_head is None:
+                head_y, stem_up = high_head + top, False
     if stem_up is not None:
         # 符干常顺着 X 的一条斜臂多走一截，"末端 + 半个线距"会偏低（偏高）小半格：能量到 X 本身就用它上下两端的中点。
         measured = _x_head_center(no_lines, stem_x, y1 if stem_up else y0, stem_up, spacing)

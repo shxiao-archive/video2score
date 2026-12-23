@@ -47,20 +47,24 @@ def content_start(measure: CleanMeasure, header: Header) -> int | None:
     top = int(round(header.staff_top))
     height = header.image.shape[0]
     offset = int(round(measure.staff_top)) - top
-    if offset < 0 or offset + height > measure.image.shape[0]:
-        return None
     template = _symbols(header.image, header.spacing)
     if template.sum() < 20:
         return None
     best = -1.0
-    for shift in range(-3, 4):
-        x0 = measure.left_bar + shift
-        if x0 < 0 or x0 + width > measure.image.shape[1]:
+    # 各行谱的线距、谱表位置取整后会差一两个像素，图也会矮一两行：上下也各挪两行对一遍，图外的行当白的。
+    for down in range(-2, 3):
+        y0 = offset + down
+        rows = slice(max(0, -y0), min(height, measure.image.shape[0] - y0))
+        if rows.stop - rows.start < height - 4:
             continue
-        patch = _symbols(measure.image[offset : offset + height, x0 : x0 + width], header.spacing)
-        overlap = float((patch * template).sum())
-        score = 2 * overlap / float(patch.sum() + template.sum() + 1e-6)
-        best = max(best, score)
+        for shift in range(-3, 4):
+            x0 = measure.left_bar + shift
+            if x0 < 0 or x0 + width > measure.image.shape[1]:
+                continue
+            patch = _symbols(measure.image[y0 + rows.start : y0 + rows.stop, x0 : x0 + width], header.spacing)
+            overlap = float((patch * template[rows]).sum())
+            score = 2 * overlap / float(patch.sum() + template.sum() + 1e-6)
+            best = max(best, score)
     return measure.left_bar + width if best >= 0.6 else None
 
 
