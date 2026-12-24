@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import warnings
 from dataclasses import dataclass, field
 
 import cv2
@@ -301,15 +300,24 @@ def _plain(measure: Measure) -> np.ndarray:
     return darkness if measure.tinted is None else np.maximum(darkness, measure.tinted.astype(np.float32))
 
 
+def _sorted_median(values: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """按 mask 过滤后沿 axis=0 取中位数：不经 NaN、不碰 warnings（线程安全，且比 nanmedian 快）。"""
+    ordered = np.sort(np.where(mask, values, np.inf), axis=0)
+    count = mask.sum(axis=0)
+    safe = np.maximum(count, 1)
+    lo = np.take_along_axis(ordered, ((safe - 1) // 2)[None], axis=0)[0]
+    hi = np.take_along_axis(ordered, (safe // 2)[None], axis=0)[0]
+    return np.where(count > 0, (lo + hi) * np.float32(0.5), np.float32(0.0)).astype(np.float32)
+
+
 def _fill_tinted(voted: np.ndarray, valid: np.ndarray, seen: np.ndarray, tinted: np.ndarray) -> np.ndarray:
     """每一帧里都是彩色的像素（整个槽位都在播放时才看到的音符）没有帧可投，用彩色像素本来深浅的中位数。"""
     lost = seen.any(axis=0) & ~valid.any(axis=0)
     if not lost.any():
         return voted
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        median = np.nanmedian(np.where(seen, tinted, np.nan), axis=0)
-    return np.where(lost, np.nan_to_num(median, nan=0.0), voted)
+    result = voted.copy()
+    result[lost] = _sorted_median(tinted[:, lost], seen[:, lost])
+    return result
 
 
 def _vote(stack: np.ndarray, valid: np.ndarray) -> np.ndarray:
@@ -317,15 +325,14 @@ def _vote(stack: np.ndarray, valid: np.ndarray) -> np.ndarray:
 
     谱带后面的插画在不同帧里不一样，投票会把它去掉；音符每次都在，留下来。
     """
+    ordered = np.sort(np.where(valid, stack, np.inf), axis=0)
     count = valid.sum(axis=0)
-    masked = np.where(valid, stack, np.nan)
-    # 一次都没看到的像素（被画面边缘截掉）全是 NaN，结果记为纸色。
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        median = np.nanmedian(masked, axis=0)
-        lighter = np.nanmin(masked, axis=0)
-    result = np.where(count >= 3, median, lighter)
-    return np.nan_to_num(result, nan=0.0)
+    safe = np.maximum(count, 1)
+    lo = np.take_along_axis(ordered, ((safe - 1) // 2)[None], axis=0)[0]
+    hi = np.take_along_axis(ordered, (safe // 2)[None], axis=0)[0]
+    median = (lo + hi) * np.float32(0.5)
+    # 一次都没看到的像素（被画面边缘截掉）count 为 0，结果记为纸色。
+    return np.where(count >= 3, median, np.where(count > 0, ordered[0], np.float32(0.0))).astype(np.float32)
 
 
 def _floor(stack: np.ndarray, valid: np.ndarray) -> np.ndarray:

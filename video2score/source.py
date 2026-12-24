@@ -63,7 +63,7 @@ def _expand_short_link(source: str) -> str:
         return source
     from curl_cffi import requests
 
-    response = requests.get(source, impersonate="chrome124", allow_redirects=True, timeout=20)
+    response = requests.Session(impersonate="chrome124", retry=2).get(source, allow_redirects=True, timeout=20)
     return str(response.url)
 
 

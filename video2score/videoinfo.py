@@ -66,7 +66,7 @@ def bilibili_info(source: str) -> VideoInfo:
     from curl_cffi import requests
 
     bvid = bvid_from_source(source)
-    session = requests.Session(impersonate="chrome124")
+    session = requests.Session(impersonate="chrome124", retry=2)
     session.get("https://www.bilibili.com/", timeout=20)
     headers = _api_headers(bvid)
     try:

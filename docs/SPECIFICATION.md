@@ -419,6 +419,8 @@ interface MeasureRecord {
 - **防路径穿越**：所有作业文件读写限制在 `jobs/` 目录树内，拒绝 `../` 越界。
 - **软删除**：Web 端删谱只把作业移入 `data/trash/`（独享的上传视频随作业移入 `upload/`；有任务在跑时视频先保留），点“清空回收站”（`POST /api/trash/empty`）才真删。
 - **视频缓存**：作业里的 `download/` 只在取帧时读。界面转谱成功后直接删掉；老作业由“清理视频缓存”（`POST /api/cache/clear`）移进回收站（`<作业号>-download`）。只动 B 站、YouTube 来源且已转完的作业，跳过有任务在跑的；本地视频、`uploads/` 一律不动。
+- **提醒分组与核对工作台**：由 `issues.py` 统一将提醒结构化（`code / severity / minor / items`），`tab_issues.txt` 文字与顺序保持不变，旧作业由 `library.issues` 自动补齐字段。一小节的提醒全是程序已经改好、正好填满拍号的（按拍号修正、按符头补音、结尾闷音补足），排在折叠区“已自动修正，可略看”，不计入“N 处要核对”；混着别的提醒，或只有“先用休止占位”的，留在“要核对的地方”。勾选“已核对”独立存进 `review_state.json`（按小节图路径与提醒类别记，重新识别不覆盖，出现新类别自动复位）；支持前后小节对比、在线视频时间戳跳转，以及仅在速度缺失/估算提醒旁内联修正 BPM（`manifest.tempo_override`）。
+- **下载重试**：B 站查分 P、播放地址、文件大小、视频信息和短链跳转，连接出错或超时时再试两次（`curl_cffi` 自带的 `retry`）；视频本体另开一个不带 `retry` 的连接，由 `_read_range` 和外层各试 3 次。
 - **改曲名、原唱**：存进 manifest 的 `title`、`artist`，`score_info` 优先用它们（下载文件名、PDF 抬头、导出都跟着变），同时改写 `score.musicxml` 的 `work-title` 和 composer；截图 PDF 在后台重排，GP 文件要再点导出才更新。
 - **安全上传**：先写 `.part` 临时文件，传完再改名；重复上传同一文件直接复用，同名不同内容则加序号。
 - **可靠取消**：下载、取帧、清洗、读 TAB 均经进度回调；取消时抛出继承 `BaseException` 的 `Cancelled`（避免被沿途 `except Exception` 吞掉），并直接清理作业目录。

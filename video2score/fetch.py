@@ -60,7 +60,7 @@ def download_bilibili(source: str, dest: Path, progress: Callable[[str], None] |
     from curl_cffi import requests
 
     bvid = bvid_from_source(source)
-    session = requests.Session(impersonate="chrome124")
+    session = requests.Session(impersonate="chrome124", retry=2)
     session.get("https://www.bilibili.com/", timeout=20)
     headers = _api_headers(bvid)
     page = session.get(_PAGELIST.format(bvid=bvid), headers=headers, timeout=20)
@@ -82,10 +82,12 @@ def download_bilibili(source: str, dest: Path, progress: Callable[[str], None] |
         media_url = str(stream["url"])
         expected = int(stream.get("size") or 0)
     dest.parent.mkdir(parents=True, exist_ok=True)
+    # 下视频本体不用上面那个会重试的连接：_read_range 自己会重试，叠起来断网时要等十几分钟。
+    media = requests.Session(impersonate="chrome124")
     last_error: Exception | None = None
     for _attempt in range(3):
         try:
-            _download_ranges(session, media_url, cdn_headers, dest, expected, progress)
+            _download_ranges(media, media_url, cdn_headers, dest, expected, progress)
             dest.with_suffix(".qn").write_text(str(got_qn), encoding="utf-8")
             return dest
         except Exception as exc:

@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from video2score.issues import normalize_entry
 from video2score.jobs import load_manifest, save_manifest
 from video2score.paths import JOBS_DIR, TRASH_DIR, UPLOADS_DIR
 
@@ -85,7 +86,7 @@ def summary(path: Path, manifest: dict[str, Any]) -> dict[str, Any]:
         "status_text": STATUS.get(manifest.get("status"), manifest.get("status")),
         "error": manifest.get("error") or manifest.get("export_error"),
         "measures": manifest.get("measures"),
-        "issues": len(issues(path)),
+        "issues": sum(not item["minor"] and not item["checked"] for item in issues(path)),
         "files": files,
         "can_export": (path / "score.musicxml").is_file(),
         "reread": reread_problem(path, manifest),  # None：能重新识别；否则是不能的原因
@@ -98,8 +99,9 @@ def detail(job_id: str) -> dict[str, Any]:
     path = job_dir(job_id)
     manifest = load_manifest(path)
     data = summary(path, manifest)
-    data["issue_list"] = issues(path)
+    data["issue_list"] = _attach_neighbors(path, issues(path))
     data["info"] = score_summary(path, manifest)
+    data["layout"] = (manifest.get("sampling") or {}).get("mode", {}).get("layout")
     return data
 
 
@@ -222,15 +224,107 @@ def _retitle(xml: Path, title: str, artist: str) -> None:
     temp.replace(xml)
 
 
+_REVIEW_FILE = "review_state.json"
+
+
+def _review_key(entry: dict[str, Any]) -> str:
+    """稳定的核对勾选键：按小节图路径（或全曲位置）+ 提醒类别组合，不按会变的小节号；出现新类别提醒时自动回到未核对。"""
+    codes = ",".join(sorted({str(item.get("code") or "other") for item in entry.get("items") or []}))
+    if entry.get("scope") == "song" or entry.get("number") is None:
+        sec = entry.get("seconds")
+        suffix = f"|{sec}" if isinstance(sec, (int, float)) else ""
+        return f"song|{codes}{suffix}"
+    anchor = entry.get("image") or f"bar:{entry.get('number')}"
+    return f"{anchor}|{codes}"
+
+
+def load_review_state(path: Path) -> set[str]:
+    state_file = path / _REVIEW_FILE
+    if not state_file.is_file():
+        return set()
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+    except Exception:
+        return set()
+    checked = data.get("checked") if isinstance(data, dict) else None
+    return {str(item) for item in checked} if isinstance(checked, list) else set()
+
+
+def set_reviewed(job_id: str, key: str, checked: bool) -> dict[str, Any]:
+    key = (key or "").strip()
+    if not key or len(key) > 300:
+        raise ValueError("核对项标识无效。")
+    path = job_dir(job_id)
+    state = load_review_state(path)
+    if checked:
+        state.add(key)
+    else:
+        state.discard(key)
+    target = path / _REVIEW_FILE
+    temp = target.with_suffix(".json.tmp")
+    temp.write_text(json.dumps({"checked": sorted(state)}, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    os.replace(temp, target)
+    remaining = sum(not item["minor"] and not item["checked"] for item in issues(path))
+    return {"key": key, "checked": key in state, "remaining": remaining}
+
+
+def set_tempo_override(job_id: str, tempo: int) -> int:
+    """保存手动修正的速度（只用于原谱未印速度、由程序估算的情况）；重新识别时沿用。"""
+    if not isinstance(tempo, int) or isinstance(tempo, bool) or not 20 <= tempo <= 320:
+        raise ValueError("速度请填 20 到 320 之间的整数。")
+    path = job_dir(job_id)
+    manifest = load_manifest(path)
+    manifest["tempo_override"] = tempo
+    save_manifest(path, manifest)
+    return tempo
+
+
+def _attach_neighbors(path: Path, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """给带小节图的提醒补上前后相邻小节的图路径和号，方便界面一眼看出丢格或串格。"""
+    lib_path = path / "measures.json"
+    if not lib_path.is_file():
+        return items
+    try:
+        records = json.loads(lib_path.read_text(encoding="utf-8"))
+    except Exception:
+        return items
+    by_image = {record.get("image"): index for index, record in enumerate(records) if record.get("image")}
+    enriched: list[dict[str, Any]] = []
+    for item in items:
+        row = dict(item)
+        idx = by_image.get(item.get("image"))
+        if idx is not None:
+            if idx > 0:
+                prev_rec = records[idx - 1]
+                row["prev_image"] = prev_rec.get("image")
+                row["prev_number"] = prev_rec.get("number") or prev_rec.get("index")
+            if idx + 1 < len(records):
+                next_rec = records[idx + 1]
+                row["next_image"] = next_rec.get("image")
+                row["next_number"] = next_rec.get("number") or next_rec.get("index")
+        enriched.append(row)
+    return enriched
+
+
 def issues(path: Path) -> list[dict[str, Any]]:
-    """有问题的小节：tab_issues.json（带小节图）；旧作业只有 tab_issues.txt，就按行列出。"""
+    """有问题的小节：tab_issues.json（带小节图与结构化字段）；旧作业缺少字段或只有 tab_issues.txt 时自动补齐。"""
     listed = path / "tab_issues.json"
     if listed.is_file():
-        return json.loads(listed.read_text(encoding="utf-8"))
-    text = path / "tab_issues.txt"
-    if not text.is_file():
-        return []
-    return [{"number": None, "image": None, "issues": [line]} for line in text.read_text(encoding="utf-8").splitlines() if line.strip()]
+        found = json.loads(listed.read_text(encoding="utf-8"))
+    else:
+        text = path / "tab_issues.txt"
+        if not text.is_file():
+            return []
+        found = [{"number": None, "image": None, "issues": [line]} for line in text.read_text(encoding="utf-8").splitlines() if line.strip()]
+    checked = load_review_state(path)
+    out: list[dict[str, Any]] = []
+    for raw_item in found:
+        entry = normalize_entry(raw_item)
+        key = _review_key(entry)
+        entry["review_key"] = key
+        entry["checked"] = key in checked
+        out.append(entry)
+    return out
 
 
 def job_file(job_id: str, relative: str) -> Path:

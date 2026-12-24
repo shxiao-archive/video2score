@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -18,6 +19,7 @@ from video2score.images import read_gray, write_image
 from video2score.clean import CleanMeasure, render_above, render_prefix, render_slot
 from video2score.frames import frames_between, iter_frames, video_info
 from video2score.header import Header, content_start, erase_label_after_header, extract_header
+from video2score.issues import build_entry, classify_issue
 from video2score.tidy import geometry, has_multirest
 from video2score.jobs import Cancelled, MANIFEST_VERSION, check_formats, load_manifest, new_job_dir, relative_to_job, save_manifest
 from video2score.layout import layout_rows, paginate, write_pdf
@@ -28,7 +30,7 @@ from video2score.tabscore import ScoreMeasure, estimate_tempo, read_job, score_m
 from video2score.tabscore import summary as tab_summary
 from video2score.source import classify_source, fetch_video
 from video2score.survey import survey
-from video2score.track import Slot, Tracker, fragments, ordered_slots, summary, unseen_bars
+from video2score.track import Slot, Tracker, fragments, ordered_slots, summary, uncollected_page_rows, unseen_bars
 from video2score.videoinfo import VideoInfo, lookup
 
 # 取帧间隔。要让相邻两帧之间谱面的位移小于半个小节。
@@ -283,6 +285,7 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
         "jumps": gaps(slots),
     }
     manifest["unseen"] = unseen_bars(tracker)
+    manifest["uncollected_rows"] = uncollected_page_rows(tracker)
     if options.debug:
         _write_debug(job_dir, tracker, slots)
     # 调试输出是最后一个用到追踪观测的：写完就放掉这些整帧大小的图，再到 _finish 里读 TAB。
@@ -328,14 +331,42 @@ def _run_vector(job_dir: Path, manifest: dict[str, Any], pdf: Path, options: Opt
     _tab_and_export(job_dir, manifest, options, say)
 
 
+def _clean_slots(slots: list[Slot], say: Callable[[str], None]) -> list[CleanMeasure]:
+    """清洗各槽位（最多 4 线程并行，按原顺序返回，限制在途数量避免峰值内存抬高并及时响应取消）。"""
+    total = len(slots)
+    workers = min(4, total, os.cpu_count() or 1)
+    if workers <= 1:
+        cleaned: list[CleanMeasure] = []
+        for index, slot in enumerate(slots):
+            if index % 10 == 0:
+                say(f"清洗 {index}/{total}……")
+            cleaned.append(render_slot(slot))
+        return cleaned
+    window = workers * 2
+    cleaned = []
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
+        pending = [pool.submit(render_slot, slots[i]) for i in range(min(window, total))]
+        next_submit = len(pending)
+        for index in range(total):
+            if index % 10 == 0:
+                say(f"清洗 {index}/{total}……")
+            cleaned.append(pending.pop(0).result())
+            if next_submit < total:
+                pending.append(pool.submit(render_slot, slots[next_submit]))
+                next_submit += 1
+    except BaseException:
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
+    return cleaned
+
+
 def _finish(job_dir: Path, manifest: dict[str, Any], slots: list[Slot], options: Options, say: Callable[[str], None]) -> None:
     """排好序、定了号的小节 → 清洗、小节库、截图谱 PDF，再读 TAB、导出。"""
     title, artist, credit = score_info(manifest)
-    cleaned = []
-    for index, slot in enumerate(slots):
-        if index % 10 == 0:
-            say(f"清洗 {index}/{len(slots)}……")
-        cleaned.append(render_slot(slot))
+    cleaned = _clean_slots(slots, say)
     library = _save_library(job_dir, slots, cleaned)
     # 乐谱最开头第一小节左边的乐器名、调弦字母。
     prefix = render_prefix(slots)
@@ -417,18 +448,22 @@ def write_tab_score(job_dir: Path, manifest: dict[str, Any], title: str | None =
     found, artist, credit = score_info(manifest)
     path = job_dir / "score.musicxml"
     where = "PDF" if manifest.get("vector") else "视频"
+    tempo_override = int(manifest["tempo_override"]) if manifest.get("tempo_override") else None
     if manifest.get("vector"):
         # 矢量谱：重新读一遍 score.pdf（就是原 PDF），速度、调弦、演奏法都从矢量里来。
         from video2score.vectorpdf import write_score
 
         if progress:
             progress("读矢量谱……")
-        measures, tempo = write_score(job_dir / "score.pdf", path, title or found, artist, credit)
+        measures, tempo = write_score(job_dir / "score.pdf", path, title or found, artist, credit, tempo_override=tempo_override)
         tempo_text = [] if tempo else ["速度：PDF 里没印"]
     else:
         marks = score_marks(job_dir)
         measures = read_job(job_dir, progress, marks)
-        if marks.tempo is None:
+        if tempo_override:
+            marks.tempo = tempo_override
+            marks.tempo_estimated = False
+        elif marks.tempo is None:
             # 没读到速度记号（多半是没印）：按每格出现在画面上的时间估一个。
             marks.tempo = estimate_tempo(measures)
             marks.tempo_estimated = marks.tempo is not None
@@ -443,12 +478,38 @@ def write_tab_score(job_dir: Path, manifest: dict[str, Any], title: str | None =
         for issue in measure.issues
     ]
     # 整首的提醒排在前面：没有对应的小节图。
-    overall = tempo_text + [f"第 {first} 小节：{where}里没读到，谱里缺了这一小节，请对照{where}补上" if first == last else f"第 {first}~{last} 小节：{where}里没读到，谱里缺了这几小节，请对照{where}补上" for first, last in skipped_measures(measures)]
-    overall += [f"视频 {int(seconds) // 60} 分 {int(seconds) % 60} 秒弹的那一小节始终没露全，谱里缺了这一小节，请对照视频补上" for seconds in manifest.get("unseen", [])]
+    overall_entries: list[dict[str, Any]] = []
+    for text in tempo_text:
+        overall_entries.append(build_entry([text], scope="song"))
+    for first, last in skipped_measures(measures):
+        text = (
+            f"第 {first} 小节：{where}里没读到，谱里缺了这一小节，请对照{where}补上"
+            if first == last
+            else f"第 {first}~{last} 小节：{where}里没读到，谱里缺了这几小节，请对照{where}补上"
+        )
+        overall_entries.append(build_entry([text], scope="song"))
+    for seconds in manifest.get("unseen", []):
+        text = f"视频 {int(seconds) // 60} 分 {int(seconds) % 60} 秒弹的那一小节始终没露全，谱里缺了这一小节，请对照视频补上"
+        overall_entries.append(build_entry([text], scope="song", seconds=float(seconds)))
+    for seconds in manifest.get("uncollected_rows", []):
+        text = f"视频 {int(seconds) // 60} 分 {int(seconds) % 60} 秒页面里还有没收进来的谱行，可能漏了小节，请对照视频核对"
+        overall_entries.append(build_entry([text], scope="song", seconds=float(seconds)))
+    inferred = _inferred_number_warning(job_dir, manifest, numbers)
+    if inferred is not None:
+        inferred_text, inferred_bars = inferred
+        overall_entries.append(build_entry([inferred_text], scope="song", extra={"bars": inferred_bars}))
+    overall = [entry["issues"][0] for entry in overall_entries]
     (job_dir / "tab_issues.txt").write_text("\n".join(overall + issues) + "\n", encoding="utf-8")
-    listed = [{"number": None, "image": None, "issues": [text]} for text in overall]
+    listed = list(overall_entries)
     listed += [
-        {"number": number, "image": measure.image, "raw": measure.raw, "seconds": measure.seconds, "issues": measure.issues}
+        build_entry(
+            measure.issues,
+            number=number,
+            image=measure.image,
+            raw=measure.raw,
+            seconds=measure.seconds,
+            scope="measure",
+        )
         for number, measure in zip(numbers, measures)
         if measure.issues
     ]
@@ -459,6 +520,31 @@ def write_tab_score(job_dir: Path, manifest: dict[str, Any], title: str | None =
     manifest["status"] = "omr_done"
     manifest.pop("error", None)
     return measures
+
+
+def _inferred_number_warning(job_dir: Path, manifest: dict[str, Any], numbers: list[int]) -> tuple[str, list[int]] | None:
+    """印有小节号的谱里，若超过两成小节的号没读准（number_score < 0.75 或空，多为邻格推算），
+    发出整首提醒并列出对应小节号。整首没印号的谱不报。"""
+    if manifest.get("vector"):
+        return None
+    path = job_dir / "measures.json"
+    if not path.is_file():
+        return None
+    library = json.loads(path.read_text(encoding="utf-8"))
+    if len(library) < 8 or not any(record.get("number") is not None for record in library):
+        return None
+    inferred_indices = [
+        index
+        for index, record in enumerate(library)
+        if record.get("number") is None or float(record.get("number_score") or 0.0) < 0.75
+    ]
+    if len(inferred_indices) / len(library) <= 0.20:
+        return None
+    bars = [numbers[index] if index < len(numbers) else index + 1 for index in inferred_indices]
+    preview = "、".join(str(bar) for bar in bars[:12]) + ("……" if len(bars) > 12 else "")
+    percent = round(100 * len(inferred_indices) / len(library))
+    text = f"全曲 {len(inferred_indices)}/{len(library)} 个小节的小节号多半是推出来的（{percent}%），可能有丢格或内容放错格，请重点核对小节：{preview}"
+    return text, bars
 
 
 def self_check(path: Path, measures: list[ScoreMeasure]) -> list[str]:
@@ -482,7 +568,7 @@ def self_check(path: Path, measures: list[ScoreMeasure]) -> list[str]:
         measure = owner.get(number)
         if measure is None:
             overall.append(f"第 {number} 小节：MusicXML 自检：{text}")
-        elif "时值" in text and any(issue.startswith("时值超出") for issue in measure.issues):
+        elif "时值" in text and any(classify_issue(issue).code == "meter_overflow" for issue in measure.issues):
             continue  # 时值超出已经列过了
         elif f"MusicXML 自检：{text}" not in measure.issues:
             measure.issues.append(f"MusicXML 自检：{text}")

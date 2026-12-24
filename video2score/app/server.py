@@ -233,6 +233,20 @@ class App:
             self._submit(task)
         return data
 
+    def set_tempo(self, job_id: str, tempo: Any) -> Task:
+        """保存手动修正的速度并重新识别/重写已导出的谱（仅在程序提示速度缺失或估算时使用）。"""
+        self.check_idle(job_id)
+        if self.updating:
+            raise ValueError("正在更新，新版本打开后再改。")
+        try:
+            value = int(tempo)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("速度请填 20 到 320 之间的整数。") from exc
+        if isinstance(tempo, bool):
+            raise ValueError("速度请填 20 到 320 之间的整数。")
+        library.set_tempo_override(job_id, value)
+        return self.reread(job_id)
+
     def clear_cache(self) -> int:
         busy = {task["job"] for task in self.worker.tasks() if task["state"] in ("queued", "running") and task["job"]}
         return library.clear_cache(busy)
@@ -452,6 +466,12 @@ class Handler(BaseHTTPRequestHandler):
         if action == "rename":
             body = self._body()
             return self._json(self.app.rename(job_id, str(body.get("title") or ""), str(body.get("artist") or "")))
+        if action == "review":
+            body = self._body()
+            return self._json(library.set_reviewed(job_id, str(body.get("key") or ""), bool(body.get("checked"))))
+        if action == "tempo":
+            body = self._body()
+            return self._json(self.app.set_tempo(job_id, body.get("tempo")).to_dict())
         if action == "open":
             library.open_folder(job_id)
             return self._json({"ok": True})

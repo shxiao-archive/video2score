@@ -27,7 +27,7 @@ layout / header            --> 统一线距、拉齐行宽，输出 score.pdf
 gpfile / engrave           --> 导出 .gp / .gpx / .gp5，经 alphaTab 导出排版 PDF
 ```
 
-找小节（`MeasureFinder.scan`）用 2 个线程先算后面几帧，按原顺序收：黑底白字的方向猜错了就当场重算，结果和逐帧算的逐字节一样。cv2、numpy 多半放开 GIL，再多线程也快不了。清洗没并行：`clean` 用 `warnings.catch_warnings` 压 NaN 警告，它不是线程安全的。
+找小节（`MeasureFinder.scan`）用 2 个线程先算后面几帧，按原顺序收：黑底白字的方向猜错了就当场重算，结果和逐帧算的逐字节一样。清洗（`run._clean_slots`）用最多 4 个线程并行清洗并按原顺序收集（`clean` 改用排序取中位数，不再依赖非线程安全的 `warnings.catch_warnings`），结果与串行逐字节一致。
 
 `tab`、`rhythm`、`tabscore` 三个模块按职责分到子模块（见 SPECIFICATION 2.2），原模块照旧导出全部名字，`from video2score.tab import ...` 等写法不用改。
 
@@ -112,7 +112,7 @@ python -m video2score run --source "<视频链接/BV号/本地文件>" [--instru
 # 2. 启动本地 Web 界面
 python -m video2score app [--port 17865] [--no-browser]
 # 打包版启动时查 GitHub 最新发布（app/update.py），顶栏“检查更新”可手动再查；页面上点“更新并重启”：下载本平台包（没下完的 .part 下次按 Range 续传，服务器不认就整包重下）、核对 sha256、由新包程序换掉程序文件（data/ 不动）后重开。从源码运行只提示拉取新代码
-# 详情页：识别摘要（调弦、调号、速度、拍号、小节数、乐器）、改曲名原唱（存进 manifest 的 title/artist，MusicXML 抬头同步改，PDF 后台重排）、“重新识别”（同 tab 命令，导出原有格式）；失败或中断的作业可“重试”，成功后旧作业进回收站
+# 详情页：识别摘要（调弦、调号、速度、拍号、小节数、乐器）、改曲名原唱（存进 manifest 的 title/artist，MusicXML 抬头同步改，PDF 后台重排）、“重新识别”（同 tab 命令，导出原有格式）；提醒按严重度筛选并分“要核对”和“已自动修正，可略看”两组，支持已核对勾选、前后小节对比、时间戳跳转与估算速度修正；失败或中断的作业可“重试”，成功后旧作业进回收站
 # 界面转完后删掉作业里下载的视频（download/）；老作业的可在“我的谱”点“清理视频缓存”移进回收站。命令行和 bench 不删
 
 # 3. 对已有作业重新排版 PDF（无需重新下载视频）

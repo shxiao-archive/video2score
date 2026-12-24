@@ -10,6 +10,7 @@ from copy import deepcopy
 from dataclasses import replace
 from fractions import Fraction
 import numpy as np
+from video2score.issues import classify_issue
 from video2score.tabrhythm import read_multirest
 from video2score.tabscore_model import _REST_PIECES, ScoreMeasure, ScoreNote, _kind, _rest_notes
 
@@ -345,7 +346,7 @@ def _expand_multirests(
     for index, measure in enumerate(measures):
         # 印的小节数和按号推的一样：确实是合并休止，把粗横杠、大号数字误读成音符时留下的提醒不要。
         if measure.rests_after and measure.issues and index < len(digits) and read_multirest(digits[index], learned, cut[index]) == measure.rests_after + 1:
-            measure.issues = [issue for issue in measure.issues if issue.startswith("合并休止")]
+            measure.issues = [issue for issue in measure.issues if classify_issue(issue).code.startswith("multirest_")]
 
 
 def _copy_similes(measures: list[ScoreMeasure], similes: list[int]) -> None:

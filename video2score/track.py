@@ -134,6 +134,8 @@ class Tracker:
         self._pinned: int | None = None
         # 色框停在没收到的一格上（露了一半）的那些帧的时刻，见 unseen_bars。
         self._unseen: list[float] = []
+        # 整页视图里页面中仍有完整谱行没被收进来的那些帧的时刻，见 uncollected_page_rows。
+        self._uncollected_rows: list[float] = []
         self._spacings: list[float] = []
         self._next_id = 0
         # 每帧每行里左右紧挨着的几格（槽位 id，从左到右），一样的只记一次。号一格加一，order 拿它给读不出号的格定号。
@@ -160,6 +162,8 @@ class Tracker:
                 self._pinned = current.pinned
         if current.beat is not None and not glimpse and not any(measure.left <= current.beat < measure.right for measure in measures):
             self._unseen.append(current.frame.seconds)
+        if current.uncollected_rows and not glimpse:
+            self._uncollected_rows.append(current.frame.seconds)
         for measure in measures:
             reading = self._read(measure)
             if reading is not None:
@@ -614,6 +618,17 @@ def unseen_bars(tracker: Tracker) -> list[float]:
         else:
             runs.append([seconds])
     return [round(run[0], 1) for run in runs if len(run) >= 3]
+
+
+def uncollected_page_rows(tracker: Tracker) -> list[float]:
+    """整页视图里连续两帧以上仍有完整谱行未被收录的时刻（秒），只用于整首提醒。"""
+    runs: list[list[float]] = []
+    for seconds in tracker._uncollected_rows:
+        if runs and seconds - runs[-1][-1] <= 0.7:
+            runs[-1].append(seconds)
+        else:
+            runs.append([seconds])
+    return [round(run[0], 1) for run in runs if len(run) >= 2]
 
 
 def ordered_slots(tracker: Tracker, min_seen: int = 3) -> list[Slot]:

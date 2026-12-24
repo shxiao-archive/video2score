@@ -69,6 +69,44 @@ from video2score.tabscore_xml import (  # noqa: F401
 )
 
 
+@dataclass(frozen=True)
+class _LoadedMeasure:
+    """小节库里单小节的加载结果，替掉原来的无名五元组。"""
+
+    record: dict
+    images: list[np.ndarray]
+    tab: object
+    staff: object
+    clean: np.ndarray | None
+
+
+@dataclass
+class MeasureFacts:
+    """Phase 1（看图）提取出的单小节结构事实，供 Phase 2（assemble_score 纯推理）使用，不再碰图片。"""
+
+    multirest_digits: list[np.ndarray] = field(default_factory=list)
+    multirest_cut: bool = False
+    has_multirest: bool = False
+    simile: int = 0
+    has_tab_ink: bool = False
+
+
+def _clean_measure_view(image: np.ndarray, record: dict, left: int | None = None, right: int | None = None):
+    """按 measures.json 的一条记录构造 CleanMeasure 视图（集中一处拼装）。"""
+    from video2score.clean import CleanMeasure
+
+    return CleanMeasure(
+        image=image,
+        spacing=float(record["spacing"]),
+        staff_top=float(record["staff_top"]),
+        lines=tuple(record["lines"]),
+        layout=tuple(tuple(item) for item in record["layout"]),
+        kind=record["kind"],
+        left_bar=int(record["bars"][0]) if left is None else left,
+        right_bar=int(record["bars"][-1]) if right is None else right,
+    )
+
+
 def job_bass(job_dir: Path) -> bool | None:
     """作业 manifest 里记的乐器（run --instrument、界面上选的）。旧作业没记，返回 None。"""
     path = job_dir / "manifest.json"
@@ -84,7 +122,6 @@ def score_marks(job_dir: Path) -> Marks:
     谱号、调号单独一段印在反复线前面时，这一段并在前缀图里（measures._header_only），调号从前缀图读。
     谱号被裁在画面外、前缀图里只剩调号的，两个以上升降号才认（没有谱号作证，一个可能是乐器名的笔画）。
     """
-    from video2score.clean import CleanMeasure
     from video2score.header import _header_end, key_fifths
     from video2score.marks import read_tempo, read_tuning
 
@@ -98,20 +135,8 @@ def score_marks(job_dir: Path) -> Marks:
     prefix_path = job_dir / "measures" / "prefix.png"
     prefix = read_gray(prefix_path) if prefix_path.is_file() else None
 
-    def clean_measure(image: np.ndarray, record: dict, left: int, right: int) -> CleanMeasure:
-        return CleanMeasure(
-            image=image,
-            spacing=float(record["spacing"]),
-            staff_top=float(record["staff_top"]),
-            lines=tuple(record["lines"]),
-            layout=tuple(tuple(item) for item in record["layout"]),
-            kind=record["kind"],
-            left_bar=left,
-            right_bar=right,
-        )
-
     start = _staff_start(prefix, list(staff.lines), float(first["spacing"])) if prefix is not None and staff is not None else None
-    head = clean_measure(prefix, first, start, prefix.shape[1]) if start is not None else None
+    head = _clean_measure_view(prefix, first, start, prefix.shape[1]) if start is not None else None
     if head is not None and _header_end(head) is None:
         head = None  # 前缀图里没有谱号：只有乐器名、调弦字母
     if tab is not None and prefix is not None:
@@ -123,7 +148,7 @@ def score_marks(job_dir: Path) -> Marks:
     for record in library[:3]:
         image = read_gray(job_dir / record["image"])
         if image is not None:
-            heads.append(clean_measure(image, record, int(record["bars"][0]), int(record["bars"][1])))
+            heads.append(_clean_measure_view(image, record, int(record["bars"][0]), int(record["bars"][1])))
     found = key_signature(prefix, list(staff.lines), staff.spacing, start, prefix.shape[1], marks.bass is not False) if start is not None else None
     if head is None and found is not None and abs(found[0]) < 2:
         found = None
@@ -185,59 +210,174 @@ def _staff_start(image: np.ndarray, lines: list[float], spacing: float) -> int |
     return first + int(whole[0]) if whole.size else first
 
 
-def read_job(job_dir: Path, progress: Callable[[str], None] | None = None, marks: Marks | None = None) -> list[ScoreMeasure]:
+def _extract_facts(
+    job_dir: Path,
+    loaded: list[_LoadedMeasure],
+    measures: list[ScoreMeasure],
+    starts: list[int | None],
+) -> list[MeasureFacts]:
+    """Phase 1 结尾：一次性从每小节干净图里提取合并休止数字、小节反复记号和休止格 TAB 墨迹，供纯推理阶段使用。"""
+    facts: list[MeasureFacts] = []
+    for measure, item, start in zip(measures, loaded, starts):
+        record = item.record
+        clean = read_gray(job_dir / record["image"])
+        if clean is None:
+            facts.append(MeasureFacts())
+            continue
+        spacing = float(record["spacing"])
+        top = float(record["staff_top"]) + float(record["lines"][0])
+        bars = (int(record["bars"][0]), int(record["bars"][-1]))
+        digits = multirest_digits(clean, top, spacing, bars)
+        cut = rest_digits_cut(clean, item.images, top, spacing, bars)
+        geo = geometry(record["staff_top"], tuple(record["lines"]), record["layout"], record["kind"], spacing, bars[0], bars[1])
+        ink = (255.0 - clean.astype(np.float32)) / 255.0
+        has_rest = has_multirest(ink, geo)
+        simile = simile_mark(ink, geo)
+        tab_ink = False
+        if not has_rest and not simile and all(note.rest or not note.frets or note.placeholder for note in measure.notes):
+            check_start = start
+            if measure.signature and (tab := item.tab) is not None:
+                # 有的软件在 TAB 上也印拍号，它的两个数字不是漏了的音。
+                span = time_signature((255 - clean >= 110).astype(np.uint8), tab, bars, start=check_start)[1]
+                check_start = span[1] if span is not None else check_start
+            tab_ink = bool(tab_digit_ink(clean, geo, check_start, (measure.repeat_start, bool(measure.repeat_times))))
+        facts.append(MeasureFacts(digits, cut, has_rest, simile, tab_ink))
+    return facts
+
+
+def assemble_score(
+    measures: list[ScoreMeasure],
+    library: list[dict],
+    marks: Marks,
+    facts: list[MeasureFacts],
+    *,
+    opening: int | None = None,
+    bass: bool = True,
+    trace: Callable[[str, list[ScoreMeasure]], None] | None = None,
+) -> list[ScoreMeasure]:
+    """Phase 2（纯乐理与结构推理，不读任何图片或磁盘）：把逐格读出的候选音符组装为完整乐谱。
+
+    顺序契约（经 70 首基线对调实测验证）：
+    - 滑音与弧线四步强依赖顺序：_link_across_bars → _link_slides → _link_arcs → _merge_slurs；
+    - _link_vibrato 必须在 _copy_similes / _expand_multirests / _drop_held_tail 之后，
+      因为“下一个发声的音”要在单小节反复、多小节休止、去尾延音定型后才确定。
+    """
+    def record(stage: str) -> None:
+        if trace is not None:
+            trace(stage, measures)
+
+    _link_ties(measures)
+    record("link_ties")
+    # 滑音与弧线强顺序组：不可任意调换。
+    _link_across_bars(measures)
+    record("link_across_bars")
+    _link_slides(measures)
+    record("link_slides")
+    _link_arcs(measures)
+    record("link_arcs")
+    _merge_slurs(measures)
+    record("merge_slurs")
+    _link_bends(measures)
+    record("link_bends")
+    _settle_meters(measures)
+    record("settle_meters")
+    if marks.key_guessed and opening is not None:
+        marks.key, marks.key_guessed = opening, False
+    _check_key_changes(measures, marks.key or 0, bass, marks.tuning)
+    record("check_key_changes")
+    if marks.tuning is None:
+        marks.tuning = tuning_from_heads(measures, marks)
+    _settle_split_votes(measures, marks)
+    record("settle_split_votes")
+    _notes_from_heads(measures, marks)
+    record("notes_from_heads")
+    for measure, fact in zip(measures, facts):
+        if not fact.has_multirest and not fact.simile and all(note.rest or not note.frets for note in measure.notes) and fact.has_tab_ink:
+            measure.issues.append("整小节写成休止，但 TAB 上有像数字的墨迹：可能漏了音，请核对")
+    record("check_rest_tab_ink")
+    _copy_similes(measures, [fact.simile for fact in facts])
+    record("copy_similes")
+    _expand_multirests(
+        measures,
+        library,
+        [fact.multirest_digits for fact in facts],
+        [fact.has_multirest for fact in facts],
+        [fact.multirest_cut for fact in facts],
+    )
+    record("expand_multirests")
+    measures = _drop_held_tail(measures)
+    record("drop_held_tail")
+    # 揉弦配到下一个发声的音：放在抄单小节反复、按符头补音、去掉结尾延音小节之后，“下一个音”才是最后写出去的那个。
+    _link_vibrato(measures)
+    record("link_vibrato")
+    _repair_pairs(measures)
+    record("repair_pairs")
+    _check_heads(measures, marks)
+    record("check_heads")
+    return measures
+
+
+def read_job(
+    job_dir: Path,
+    progress: Callable[[str], None] | None = None,
+    marks: Marks | None = None,
+    *,
+    trace: Callable[[str, list[ScoreMeasure]], None] | None = None,
+) -> list[ScoreMeasure]:
     """读一个作业的小节库，返回每小节的音符。progress 定期收到进度（也是取消的机会）。
 
+    分为两半：Phase 1 读图提取每小节候选读数与结构事实；Phase 2（assemble_score）纯乐理推理，不碰图片。
     marks 是 score_marks 读出的谱面记号；调弦字母没读出时，这里按五线谱和 TAB 核对补上（tuning_from_heads），
     调用方接着拿它写 MusicXML，补占位音、推闷音和写出的调弦就是同一套。
     """
     say = progress or (lambda _text: None)
     library = json.loads((job_dir / "measures.json").read_text(encoding="utf-8"))
-    loaded = []
+    loaded: list[_LoadedMeasure] = []
     for record in library:
         # 参考帧在前，后面是另外几帧（和参考帧对齐过）；每帧各读一遍再投票。
         paths = [record.get("raw") or record["image"]] + list(record.get("raws") or [])
         images = [read_gray(job_dir / path) for path in paths]
         images = [image for image in images if image is not None]
         clean = read_gray(job_dir / record["image"]) if record.get("raw") else None
-        loaded.append((record, images, tab_staff(record), staff5(record), clean))
+        loaded.append(_LoadedMeasure(record, images, tab_staff(record), staff5(record), clean))
     loaded = _cut_merged(loaded)
-    library = [record for record, *_rest in loaded]
+    library = [item.record for item in loaded]
     starts = _content_starts(loaded)
     thick = _upscaled(job_dir)
     bass = job_bass(job_dir)
     if bass is None:
         # 没选乐器：6 条线以上的 TAB 当吉他（高音谱号），否则贝斯（低音谱号）。
-        bass = next((len(tab.lines) < 6 for _record, _images, tab, _staff, _clean in loaded if tab), True)
+        bass = next((len(item.tab.lines) < 6 for item in loaded if item.tab), True)
     opening = _opening_key(loaded, bass)
-    bank = adapted_tab_bank([(images[0], tab, tuple(record["bars"])) for record, images, tab, _staff, _clean in loaded if tab and images])
+    bank = adapted_tab_bank([(item.images[0], item.tab, tuple(item.record["bars"])) for item in loaded if item.tab and item.images])
     candidates = []
-    for index, ((record, images, tab, staff, clean), start) in enumerate(zip(loaded, starts)):
+    for index, (item, start) in enumerate(zip(loaded, starts)):
         if index % 10 == 0:
             say(f"读 TAB 和节奏 {index}/{len(loaded)}……")
-        candidates.append(_read_measure(record, images, tab, staff, bank, clean, start, thick, opening, bass))
+        candidates.append(_read_measure(item.record, item.images, item.tab, item.staff, bank, item.clean, start, thick, opening, bass))
     if candidates and all(measure.signature is None for _votes, measure in candidates[0]) and (printed := _prefix_meter(job_dir, library[0])):
         for _votes, measure in candidates[0]:
             measure.signature, measure.new_meter = printed, True
     measures = _choose(candidates)
-    for index, (measure, (record, images, tab, staff, clean)) in enumerate(zip(measures, loaded)):
+    for index, (measure, item) in enumerate(zip(measures, loaded)):
+        record, images, tab, staff, clean = item.record, item.images, item.tab, item.staff, item.clean
         measure.seconds, measure.seen = record.get("first_seconds"), int(record.get("seen") or 0)
         measure.image = record.get("image")
         measure.raw = record.get("raw")
-        staves = [(item.lines, item.spacing) for item in (staff, tab) if item is not None]
+        staves = [(s.lines, s.spacing) for s in (staff, tab) if s is not None]
         image = clean if clean is not None else (images[0] if images else None)
         measure.repeat_start, end = repeat_signs(image, staves, tuple(record["bars"])) if image is not None else (False, False)
         measure.repeat_times = 2 if end else 0
         if image is not None and staff is not None and ending_bracket(image, staff.lines[0], staff.spacing, tuple(record["bars"])):
             measure.issues.append("上方印着房子记号（1.、2. 各走各的结尾），没写进谱里，请核对")
         later = loaded[index + 1] if index + 1 < len(loaded) else None
-        if end and later is not None and images and later[1]:
+        if end and later is not None and images and later.images:
             from video2score.marks import read_repeat_times
 
             # 几帧各读一遍取最多的。没印“Nx”就是两遍。
-            tops = (float(record["staff_top"]), float(later[0]["staff_top"]))
-            seam = (int(record["bars"][1]), int(later[0]["bars"][0]))
-            found = [read_repeat_times(left, right, tops, float(record["spacing"]), seam) for left in images for right in later[1]]
+            tops = (float(record["staff_top"]), float(later.record["staff_top"]))
+            seam = (int(record["bars"][1]), int(later.record["bars"][0]))
+            found = [read_repeat_times(left, right, tops, float(record["spacing"]), seam) for left in images for right in later.images]
             read = [value for value in found if value is not None]
             if 2 * len(read) > len(found):
                 times = Counter(value for value, _sure in read if value).most_common(1)
@@ -246,57 +386,10 @@ def read_job(job_dir: Path, progress: Callable[[str], None] | None = None, marks
                     measure.issues.append(f"反复线上方印的遍数看不清，先按 {measure.repeat_times} 遍写，请核对")
             else:
                 measure.repeat_times = 2
-    _link_ties(measures)
-    _link_across_bars(measures)
-    _link_slides(measures)
-    _link_arcs(measures)
-    _merge_slurs(measures)
-    _link_bends(measures)
-    _settle_meters(measures)
+    facts = _extract_facts(job_dir, loaded, measures, starts)
     if marks is None:
         marks = score_marks(job_dir)
-    if marks.key_guessed and opening is not None:
-        marks.key, marks.key_guessed = opening, False
-    _check_key_changes(measures, marks.key or 0, bass, marks.tuning)
-    if marks.tuning is None:
-        marks.tuning = tuning_from_heads(measures, marks)
-    _settle_split_votes(measures, marks)
-    _notes_from_heads(measures, marks)
-    digits: list[list[np.ndarray]] = []
-    rests: list[bool] = []
-    similes: list[int] = []
-    cut: list[bool] = []
-    for measure, (record, images, *_rest), start in zip(measures, loaded, starts):
-        clean = read_gray(job_dir / record["image"])
-        spacing = float(record["spacing"])
-        top = float(record["staff_top"]) + float(record["lines"][0])
-        bars = (int(record["bars"][0]), int(record["bars"][-1]))
-        if clean is None:
-            digits.append([])
-            rests.append(False)
-            similes.append(0)
-            cut.append(False)
-            continue
-        digits.append(multirest_digits(clean, top, spacing, bars))
-        cut.append(rest_digits_cut(clean, images, top, spacing, bars))
-        geo = geometry(record["staff_top"], tuple(record["lines"]), record["layout"], record["kind"], spacing, bars[0], bars[1])
-        ink = (255.0 - clean.astype(np.float32)) / 255.0
-        rests.append(has_multirest(ink, geo))
-        similes.append(simile_mark(ink, geo))
-        if measure.signature and (tab := tab_staff(record)) is not None:
-            # 有的软件在 TAB 上也印拍号，它的两个数字不是漏了的音。
-            span = time_signature((255 - clean >= 110).astype(np.uint8), tab, bars, start=start)[1]
-            start = span[1] if span is not None else start
-        if not rests[-1] and not similes[-1] and all(note.rest or not note.frets for note in measure.notes) and tab_digit_ink(clean, geo, start, (measure.repeat_start, bool(measure.repeat_times))):
-            measure.issues.append("整小节写成休止，但 TAB 上有像数字的墨迹：可能漏了音，请核对")
-    _copy_similes(measures, similes)
-    _expand_multirests(measures, library, digits, rests, cut)
-    measures = _drop_held_tail(measures)
-    # 揉弦配到下一个发声的音：放在抄单小节反复、按符头补音、去掉结尾延音小节之后，“下一个音”才是最后写出去的那个。
-    _link_vibrato(measures)
-    _repair_pairs(measures)
-    _check_heads(measures, marks)
-    return measures
+    return assemble_score(measures, library, marks, facts, opening=opening, bass=bass, trace=trace)
 
 
 def estimate_tempo(measures: list[ScoreMeasure]) -> int | None:
@@ -363,9 +456,10 @@ def _fit_tempo(measures: list[ScoreMeasure], limit: int, weight) -> tuple[float,
     return per_beat, spread
 
 
-def _opening_key(loaded: list[tuple], bass: bool = True) -> int | None:
+def _opening_key(loaded: list[_LoadedMeasure], bass: bool = True) -> int | None:
     """第一个有五线谱的小节开头印的调号（升号数为正、降号数为负）。"""
-    for record, images, _tab, staff, clean in loaded:
+    for item in loaded:
+        record, images, staff, clean = item.record, item.images, item.staff, item.clean
         if staff is None or not images:
             continue
         image = clean if clean is not None else images[0]
@@ -641,50 +735,38 @@ def _fermata_notes(notes: list[ScoreNote], holds: list[list[float]], spacing: fl
             nearest.marks.add("fermata")
 
 
-def _content_starts(loaded: list[tuple]) -> list[int | None]:
+def _content_starts(loaded: list[_LoadedMeasure]) -> list[int | None]:
     """每一格里行首那一段（谱号、调号）结束的列：用最前面几格切出的行首模板去对（和排版时认行首小节一样），对不上是 None。"""
-    from video2score.clean import CleanMeasure
     from video2score.header import content_start, extract_header
 
-    def clean_measure(record: dict, image: np.ndarray) -> CleanMeasure:
-        return CleanMeasure(
-            image=image,
-            spacing=float(record["spacing"]),
-            staff_top=float(record["staff_top"]),
-            lines=tuple(record["lines"]),
-            layout=tuple(tuple(item) for item in record["layout"]),
-            kind=record["kind"],
-            left_bar=int(record["bars"][0]),
-            right_bar=int(record["bars"][-1]),
-        )
-
-    usable = [(record, clean if clean is not None else images[0]) for record, images, _tab, _staff, clean in loaded if images]
+    usable = [(item.record, item.clean if item.clean is not None else item.images[0]) for item in loaded if item.images]
     try:
-        header = extract_header([clean_measure(record, image) for record, image in usable[:3]])
+        header = extract_header([_clean_measure_view(image, record) for record, image in usable[:3]])
     except (IndexError, ValueError):
         header = None
     if header is None:
         return [None] * len(loaded)
     starts: list[int | None] = []
-    for record, images, _tab, _staff, clean in loaded:
-        image = clean if clean is not None else (images[0] if images else None)
+    for item in loaded:
+        image = item.clean if item.clean is not None else (item.images[0] if item.images else None)
         try:
-            starts.append(content_start(clean_measure(record, image), header) if image is not None else None)
+            starts.append(content_start(_clean_measure_view(image, item.record), header) if image is not None else None)
         except (IndexError, ValueError):
             starts.append(None)
     return starts
 
 
-def _cut_merged(loaded: list[tuple]) -> list[tuple]:
+def _cut_merged(loaded: list[_LoadedMeasure]) -> list[_LoadedMeasure]:
     """截图时一格里混进了后一小节（那条小节线在五线谱上被画面里的东西挡住了，只在 TAB 上看得见）：
     这一格比一般的小节宽得多、TAB 中间有一条贯穿所有弦线的竖线、后一格正好是下一个号，就只留竖线左边那段。"""
-    widths = [record["bars"][-1] - record["bars"][0] for record, *_rest in loaded]
+    widths = [item.record["bars"][-1] - item.record["bars"][0] for item in loaded]
     if not widths:
         return loaded
     typical = float(np.median(widths))
-    out = []
-    for index, (record, images, tab, staff, clean) in enumerate(loaded):
-        following = loaded[index + 1][0] if index + 1 < len(loaded) else None
+    out: list[_LoadedMeasure] = []
+    for index, item in enumerate(loaded):
+        record, images, tab, staff, clean = item.record, item.images, item.tab, item.staff, item.clean
+        following = loaded[index + 1].record if index + 1 < len(loaded) else None
         number = record.get("number")
         if (
             tab is not None
@@ -699,7 +781,7 @@ def _cut_merged(loaded: list[tuple]) -> list[tuple]:
                 record = {**record, "bars": [record["bars"][0], inner]}
                 images = [image[:, : inner + 3] for image in images]
                 clean = clean[:, : inner + 3] if clean is not None else None
-        out.append((record, images, tab, staff, clean))
+        out.append(_LoadedMeasure(record, images, tab, staff, clean))
     return out
 
 
@@ -724,22 +806,10 @@ def _inner_bar(image: np.ndarray, tab, left: int, right: int) -> int | None:
 
 def _header_end_of(record: dict, image: np.ndarray) -> int | None:
     """行首小节里谱号、调号结束的列（没有谱号是 None）。"""
-    from video2score.clean import CleanMeasure
     from video2score.header import _header_end
 
     try:
-        return _header_end(
-            CleanMeasure(
-                image=image,
-                spacing=float(record["spacing"]),
-                staff_top=float(record["staff_top"]),
-                lines=tuple(record["lines"]),
-                layout=tuple(tuple(item) for item in record["layout"]),
-                kind=record["kind"],
-                left_bar=int(record["bars"][0]),
-                right_bar=int(record["bars"][-1]),
-            )
-        )
+        return _header_end(_clean_measure_view(image, record))
     except (IndexError, ValueError):
         return None
 

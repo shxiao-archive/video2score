@@ -183,7 +183,7 @@ def apply(target: Path, pid: int, source: Path | None = None) -> None:
         log.exception("更新失败，换回旧版本")
         for old, dest in reversed(moved):
             _remove(dest)
-            old.rename(dest)
+            _retry(lambda old=old, dest=dest: old.rename(dest))
         raise
     finally:
         _launch(target)

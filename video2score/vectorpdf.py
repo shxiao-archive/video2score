@@ -67,12 +67,19 @@ def score_measures(measures: list[RefMeasure]) -> list[ScoreMeasure]:
     return out
 
 
-def write_score(pdf: Path, path: Path, title: str = "", artist: str = "", rights: str = "") -> tuple[list[ScoreMeasure], int | None]:
+def write_score(
+    pdf: Path,
+    path: Path,
+    title: str = "",
+    artist: str = "",
+    rights: str = "",
+    tempo_override: int | None = None,
+) -> tuple[list[ScoreMeasure], int | None]:
     """写 MusicXML，返回写进去的小节和速度（没印就是 None）。"""
     measures = read_reference(pdf)
     if not measures:
         raise RuntimeError("PDF 里没有读到小节。")
-    tempo = next((measure.tempo for measure in measures if measure.tempo), None)
+    tempo = tempo_override or next((measure.tempo for measure in measures if measure.tempo), None)
     marks = Marks(tuning=measures[0].tuning, key=measures[0].key, tempo=round(tempo) if tempo else None)
     scored = score_measures(measures)
     if marks.tuning is None:

@@ -112,6 +112,8 @@ class FrameMeasures:
     panel: bool = False
     # 盖着固定谱头、没有别的行时，罩住正在弹的那个音的色框（_beat_box）左边在哪一列。没有是 None。
     beat: float | None = None
+    # 整页视图里检出或残留但没收进小节的完整谱行数（只用于整首提醒，不改识别结果）。
+    uncollected_rows: int = 0
 
 
 def frame_measures(
@@ -170,6 +172,7 @@ def frame_measures(
         rows = slice(max(0, int(top - 6.5 * spacing)), max(0, int(top - 2.4 * spacing)))
         if rows.stop - rows.start >= 2 * spacing:
             pinned = read_pinned(darkness[rows, : int(round(8 * spacing))], spacing)
+    uncollected_rows = _uncollected_page_rows(crop, gray, color, systems, measures) if page else 0
     return FrameMeasures(
         frame=frame,
         box=box,
@@ -179,6 +182,7 @@ def frame_measures(
         pinned=pinned,
         panel=any(edge is not None for edge in panels),
         beat=beat,
+        uncollected_rows=uncollected_rows,
     )
 
 
@@ -314,6 +318,56 @@ def _short_last_row(crop: np.ndarray, gray: np.ndarray, color: np.ndarray, last:
         and [staff.count for staff in system.staves] == [staff.count for staff in last.staves]
         and all(abs(a.spacing - b.spacing) <= 0.1 * b.spacing for a, b in zip(system.staves, last.staves))
     ]
+
+
+def _uncollected_page_rows(
+    crop: np.ndarray,
+    gray: np.ndarray,
+    color: np.ndarray,
+    systems: list[System],
+    measures: list[Measure],
+) -> int:
+    """整页视图里已收的谱行之外，页面内是否还有完整的五线谱+TAB 谱行没被收进来（只提醒，不改结果）。"""
+    ref = next((system for system in systems if len(system.staves) >= 2), None)
+    if ref is None:
+        return 0
+    ref_counts = [staff.count for staff in ref.staves]
+    ref_height = ref.bottom - ref.top
+    margin = ref.spacing
+    height = gray.shape[0]
+    collected_rows = {measure.row for measure in measures}
+
+    def matches_ref(system: System, y_offset: float = 0.0) -> bool:
+        top = system.top + y_offset
+        bottom = system.bottom + y_offset
+        return (
+            len(system.staves) >= 2
+            and top >= margin
+            and bottom <= height - margin
+            and abs(system.left - ref.left) <= ref.spacing
+            and [staff.count for staff in system.staves] == ref_counts
+            and all(abs(a.spacing - b.spacing) <= 0.1 * b.spacing for a, b in zip(system.staves, ref.staves))
+        )
+
+    missed = sum(1 for row, system in enumerate(systems) if row not in collected_rows and matches_ref(system))
+    # 只检查已收谱行之外高度够放下一整行的空白带，避免对整页重复扫谱线。
+    covered = sorted((system.top - margin, system.bottom + margin) for row, system in enumerate(systems) if row in collected_rows)
+    if not covered:
+        return missed
+    gaps: list[tuple[int, int]] = []
+    cursor = 0
+    for top, bottom in covered:
+        hi = max(0, int(top))
+        if hi - cursor >= ref_height:
+            gaps.append((cursor, hi))
+        cursor = max(cursor, min(height, int(bottom)))
+    if height - cursor >= ref_height:
+        gaps.append((cursor, height))
+    for y0, y1 in gaps:
+        for cand in find_systems(crop[y0:y1], _SHORT_ROW_COVER, gray[y0:y1], color[y0:y1]):
+            if matches_ref(cand, y0):
+                missed += 1
+    return missed
 
 
 def _band_edges(gray: np.ndarray, system: System, upper: float, lower: float) -> tuple[float, float]:

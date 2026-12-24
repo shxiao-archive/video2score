@@ -249,6 +249,51 @@ async function openDetail(id) {
   const titleInput = h("input", { type: "text", value: job.title, maxlength: 200 });
   const artistInput = h("input", { type: "text", value: job.artist || "", maxlength: 200 });
   const done = job.status === "captured" || job.status === "omr_done";
+  const severityRank = { error: 0, warn: 1, info: 2 };
+  const check = job.issue_list
+    .filter((item) => !item.minor)
+    .sort((a, b) => (a.scope === "song" ? 0 : 1) - (b.scope === "song" ? 0 : 1) || (severityRank[a.severity] ?? 9) - (severityRank[b.severity] ?? 9));
+  const minor = job.issue_list.filter((item) => item.minor);
+  const checkBox = h("div", {});
+  const checkTitle = h("h2", {});
+  let filterMode = "all";
+
+  function updateCheckList() {
+    const unchecked = check.filter((item) => !item.checked).length;
+    checkTitle.textContent = check.length
+      ? `要核对的地方（未核对 ${unchecked} / 共 ${check.length}）`
+      : "没有要核对的地方";
+    const visible = check.filter((item) => {
+      if (filterMode === "pending") return !item.checked;
+      if (filterMode === "error") return item.severity === "error";
+      return true;
+    });
+    checkBox.replaceChildren(
+      ...(visible.length
+        ? visible.map((item) => issueItem(job, item, updateCheckList))
+        : [h("p", { class: "muted small" }, "当前筛选下没有条目。")]),
+    );
+  }
+
+  const filterBar = check.length > 1 ? h("div", { class: "issue-filters" },
+    ...[
+      ["all", "全部"],
+      ["pending", "未核对"],
+      ["error", "仅严重"],
+    ].map(([mode, label]) => {
+      const btn = h("button", {
+        class: "small" + (mode === "all" ? " active" : ""),
+        onclick: () => {
+          filterMode = mode;
+          for (const sibling of filterBar.children) sibling.classList.remove("active");
+          btn.classList.add("active");
+          updateCheckList();
+        },
+      }, label);
+      return btn;
+    })) : null;
+
+  updateCheckList();
   body.replaceChildren(h("div", {},
     h("p", { class: "muted small" }, [job.artist, job.created, job.status_text].filter(Boolean).join(" · ")),
     job.link ? h("p", { class: "small" }, "出处：", h("a", { href: job.link, target: "_blank", rel: "noreferrer" }, job.credit || job.link)) : null,
@@ -259,13 +304,35 @@ async function openDetail(id) {
       h("label", {}, "原唱", artistInput),
       h("button", { class: "small", onclick: () => rename(job, titleInput.value, artistInput.value) }, "保存")),
     done && job.reread ? h("p", { class: "muted small" }, "不能重新识别：" + job.reread) : null,
-    h("h2", {}, job.issue_list.length ? `要核对的地方（${job.issue_list.length}）` : "没有要核对的地方"),
-    ...job.issue_list.map((item) => issueItem(job.id, item))));
+    checkTitle,
+    filterBar,
+    checkBox,
+    minor.length ? h("details", { class: "minor-group" },
+      h("summary", {}, `已自动修正，可略看（${minor.length}）`),
+      ...minor.map((item) => issueItem(job, item, null))) : null));
   $("#detail").showModal();
 }
 
-// 一处要核对的地方：小节号、在视频里第一次出现的时间；有原图（没清洗的截图）时可以和干净图来回切换。
-function issueItem(id, item) {
+function videoJumpUrl(link, seconds) {
+  if (!link || typeof seconds !== "number") return null;
+  const sec = Math.max(0, Math.floor(seconds));
+  try {
+    const url = new URL(link);
+    if (url.hostname.includes("bilibili.com") || url.hostname.includes("b23.tv")) {
+      url.searchParams.set("t", String(sec));
+      return url.toString();
+    }
+    if (url.hostname.includes("youtube.com") || url.hostname.includes("youtu.be")) {
+      url.searchParams.set("t", `${sec}s`);
+      return url.toString();
+    }
+  } catch {}
+  return null;
+}
+
+// 一处要核对的地方：小节号、视频时间（在线视频可跳转）、已核对勾选、原图/干净图切换、前后相邻小节预览、估算速度内联修正。
+function issueItem(job, item, onToggle) {
+  const id = job.id;
   const image = item.image ? h("img", { src: fileUrl(id, item.image), alt: `第 ${item.number} 小节` }) : null;
   let raw = false;
   const toggle = image && item.raw ? h("button", { class: "small", onclick: () => {
@@ -273,14 +340,91 @@ function issueItem(id, item) {
     image.src = fileUrl(id, raw ? item.raw : item.image);
     toggle.textContent = raw ? "看干净图" : "看原图";
   } }, "看原图") : null;
+
+  const neighborStrip = h("div", { class: "neighbors", hidden: true });
+  let neighborsLoaded = false;
+  const hasNeighbors = Boolean(item.prev_image || item.next_image);
+  const neighborBtn = image && hasNeighbors ? h("button", { class: "small", onclick: () => {
+    neighborStrip.hidden = !neighborStrip.hidden;
+    neighborBtn.textContent = neighborStrip.hidden ? "看前后小节" : "收起前后";
+    if (!neighborsLoaded) {
+      neighborsLoaded = true;
+      const cards = [
+        item.prev_image ? ["前一小节" + (item.prev_number ? `（#${item.prev_number}）` : ""), item.prev_image] : null,
+        item.image ? ["当前" + (item.number ? `（#${item.number}）` : ""), item.image] : null,
+        item.next_image ? ["后一小节" + (item.next_number ? `（#${item.next_number}）` : ""), item.next_image] : null,
+      ].filter(Boolean);
+      neighborStrip.replaceChildren(...cards.map(([caption, path]) => h("figure", {},
+        h("figcaption", { class: "muted small" }, caption),
+        h("img", { src: fileUrl(id, path), alt: caption }))));
+    }
+  } }, "看前后小节") : null;
+
   const seconds = typeof item.seconds === "number" ? Math.floor(item.seconds) : null;
-  return h("div", { class: "issue" },
+  let timeEl = null;
+  if (seconds !== null) {
+    const clock = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+    const label = job.layout === "page" ? `从 ${clock} 开始出现` : `视频 ${clock}`;
+    const jump = videoJumpUrl(job.link, seconds);
+    timeEl = jump
+      ? h("a", { class: "small", href: jump, target: "_blank", rel: "noreferrer", title: "在新标签页跳到视频对应位置" }, label)
+      : h("span", { class: "muted small" }, label);
+  }
+
+  const card = h("div", { class: "issue" + (item.checked ? " checked" : "") });
+  const checkControl = !item.minor && item.review_key ? h("label", { class: "check small issue-check" },
+    h("input", {
+      type: "checkbox",
+      checked: Boolean(item.checked),
+      onchange: async (event) => {
+        const next = event.target.checked;
+        const res = await guarded(() => api(`jobs/${id}/review`, { json: { key: item.review_key, checked: next } }));
+        if (!res) {
+          event.target.checked = !next;
+          return;
+        }
+        item.checked = res.checked;
+        card.classList.toggle("checked", item.checked);
+        if (onToggle) onToggle();
+        refreshJobs();
+      },
+    }),
+    "已核对") : null;
+
+  const hasTempoIssue = (item.items || []).some((entry) => entry.code === "tempo_estimated" || entry.code === "tempo_missing");
+  let tempoForm = null;
+  if (hasTempoIssue && job.reread === null) {
+    const match = (item.issues[0] || "").match(/估成\s*(\d+)/);
+    const input = h("input", { type: "number", min: 20, max: 320, step: 1, value: match ? match[1] : "", placeholder: "BPM", class: "tempo-input" });
+    tempoForm = h("div", { class: "tempo-fix" },
+      h("span", { class: "muted small" }, "手动修正速度："),
+      input,
+      h("button", {
+        class: "small",
+        onclick: () => guarded(async () => {
+          const bpm = Number(input.value);
+          if (!Number.isInteger(bpm) || bpm < 20 || bpm > 320) throw new Error("速度请填 20 到 320 之间的整数。");
+          await api(`jobs/${id}/tempo`, { json: { tempo: bpm } });
+          toast("已保存速度并加入重新识别队列");
+          $("#detail").close();
+          refreshState();
+        }),
+      }, "保存并重读"));
+  }
+
+  card.append(
     h("div", { class: "issue-head" },
       h("strong", {}, item.number ? `第 ${item.number} 小节` : "全曲"),
-      seconds !== null ? h("span", { class: "muted small" }, `视频 ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`) : null,
-      toggle),
+      item.severity === "error" && !item.minor ? h("span", { class: "tag bad" }, "严重") : null,
+      timeEl,
+      toggle,
+      neighborBtn,
+      checkControl),
     h("ul", {}, item.issues.map((text) => h("li", {}, text))),
+    tempoForm,
+    neighborStrip,
     image);
+  return card;
 }
 
 async function rename(job, title, artist) {

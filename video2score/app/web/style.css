@@ -133,7 +133,18 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.4); }
 .qr { display: flex; justify-content: center; margin: 12px 0; }
 .qr img { width: 220px; height: 220px; background: #fff; padding: 8px; border-radius: 8px; }
 .issue { border-top: 1px solid var(--line); padding: 10px 0; }
-.issue-head { display: flex; align-items: center; gap: 10px; }
+.issue.checked { opacity: 0.55; }
+.issue-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.issue-check { margin-left: auto; }
+.issue-filters { display: flex; gap: 6px; margin-bottom: 8px; }
+.issue-filters button.active { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.minor-group { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 10px; }
+.minor-group > summary { cursor: pointer; font-weight: 600; font-size: 15px; color: var(--muted); }
+.neighbors { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; margin-top: 8px; }
+.neighbors figure { margin: 0; padding: 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+.neighbors figcaption { margin-bottom: 4px; }
+.tempo-fix { display: flex; align-items: center; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
+.tempo-input { width: 84px; padding: 3px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; font-size: 13px; }
 .issue img { display: block; max-width: 100%; margin-top: 6px; background: #fff; border-radius: 4px; }
 .issue ul { margin: 4px 0 0; padding-left: 20px; font-size: 14px; }
 #toast {

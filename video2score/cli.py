@@ -57,7 +57,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "bench-pdf":
         from video2score.benchpdf import main as bench_pdf
 
-        flags = (["--rerun"] if args.rerun else []) + (["--pdf"] if args.pdf else []) + [f"--jobs={args.jobs}"]
+        flags = (
+            (["--rerun"] if args.rerun else [])
+            + (["--pdf"] if args.pdf else [])
+            + (["--exact"] if args.exact else [])
+            + (["--diff"] if args.diff else [])
+            + [f"--jobs={args.jobs}"]
+            + ([f"--against={args.against}"] if args.against else [])
+            + ([f"--from-jobs={args.from_jobs}"] if args.from_jobs else [])
+            + ([f"--snapshot={args.snapshot}"] if args.snapshot else [])
+            + ([f"--out={args.out}"] if args.out else [])
+            + ([f"--jobs-dir={args.jobs_dir}"] if args.jobs_dir else [])
+            + ([f"--test-dir={args.test_dir}"] if args.test_dir else [])
+        )
         return bench_pdf(flags + list(args.names))
     options = Options(
         notation=args.notation,
@@ -139,10 +151,18 @@ def _parser() -> argparse.ArgumentParser:
     commands.add_parser("app", help="打开本机网页界面（--port、--no-browser、--selftest）")
     commands.add_parser("glyphs", help="用本机字体重新生成冻结的字形模板和字宽（resources/glyphs.npz、font_widths.json）")
     bench_parser = commands.add_parser("bench-pdf", help="在 jobs/_user_test 里的视频 + 原谱 PDF 配对上跑基准")
-    bench_parser.add_argument("names", nargs="*", help="只跑这几首（目录名）")
+    bench_parser.add_argument("names", nargs="*", help="只跑这几首（目录名），或 --diff 时的两份快照 JSON")
     bench_parser.add_argument("--rerun", action="store_true", help="重新跑视频，不复用已有作业")
     bench_parser.add_argument("--pdf", action="store_true", help="改成从原谱 PDF（GP 导出的矢量谱）转")
     bench_parser.add_argument("--jobs", type=int, default=1, help="几首同时跑（每首一个进程），默认 1")
+    bench_parser.add_argument("--against", default=None, help="和上次基线 JSON 逐首对比，有退步返回非零")
+    bench_parser.add_argument("--exact", action="store_true", help="对比时要求 score.musicxml 与 tab_issues.txt 逐字节一致")
+    bench_parser.add_argument("--diff", action="store_true", help="直接对比两份已保存的快照 JSON（不重跑）")
+    bench_parser.add_argument("--from-jobs", default=None, help="从指定作业目录读取小节图到临时目录重读 TAB（不改原目录）")
+    bench_parser.add_argument("--snapshot", default=None, help="只读统计指定作业目录并写快照 JSON（不重跑）")
+    bench_parser.add_argument("--out", default=None, help="把本次指标快照写到指定 JSON 路径")
+    bench_parser.add_argument("--jobs-dir", default=None, help="指定作业根目录（默认 jobs/）")
+    bench_parser.add_argument("--test-dir", default=None, help="指定测试曲目根目录（默认 jobs/_user_test/）")
     return parser
 
 
