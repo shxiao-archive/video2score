@@ -515,18 +515,12 @@ def write_gp5(path: Path, score: GpScore) -> None:
         track.measures.append(measure)
         voice = measure.voices[0]
         pending_grace: GpBeat | None = None
-        for beat in bar.beats:
+        beats = bar.beats if any(not beat.grace for beat in bar.beats) else [GpBeat(*_value_of(Fraction(bar.time[0], bar.time[1])))]
+        for beat in beats:
             if beat.grace:
                 pending_grace = beat
                 continue
-            out = gp.Beat(voice)
-            out.duration = gp.Duration(value=beat.value, isDotted=beat.dots >= 1)
-            if beat.tuplet:
-                out.duration.tuplet = gp.Tuplet(enters=beat.tuplet[0], times=beat.tuplet[1])
-            if not beat.notes:
-                out.status = gp.BeatStatus.rest
-            else:
-                out.status = gp.BeatStatus.normal
+            out = _gp5_beat(gp, voice, beat, beat.value, beat.dots >= 1)
             if beat.slap:
                 out.effect.slapEffect = gp.SlapEffect.slapping
             elif beat.pop:
@@ -535,16 +529,30 @@ def write_gp5(path: Path, score: GpScore) -> None:
                 out.notes.append(_gp5_note(gp, out, note, pending_grace))
             pending_grace = None
             voice.beats.append(out)
-        if not voice.beats:
-            rest = gp.Beat(voice, status=gp.BeatStatus.rest)
-            value, dots = _value_of(Fraction(bar.time[0], bar.time[1]))
-            rest.duration = gp.Duration(value=value, isDotted=dots >= 1)
-            voice.beats.append(rest)
+            if beat.dots == 2:
+                # GP5 只有单附点：第二个附点写成接着的延音短音，连到后一个音的滑音、击勾弦挪到它上面。
+                tail = _gp5_beat(gp, voice, beat, beat.value * 4, False)
+                leaving = (gp.SlideType.intoFromBelow, gp.SlideType.intoFromAbove)
+                for note in out.notes:
+                    tied = gp.Note(tail, value=note.value, string=note.string, type=gp.NoteType.tie)
+                    tied.effect.slides = [slide for slide in note.effect.slides if slide not in leaving]
+                    note.effect.slides = [slide for slide in note.effect.slides if slide in leaving]
+                    tied.effect.hammer, note.effect.hammer = note.effect.hammer, False
+                    tail.notes.append(tied)
+                voice.beats.append(tail)
     # GP5 的文字按系统代码页存（不是 UTF-8）：中文系统上 GP 按 GBK 读。GBK 里没有的字换成问号。
     for name in ("title", "artist", "copyright"):
         setattr(song, name, getattr(song, name).encode(GP5_ENCODING, errors="replace").decode(GP5_ENCODING))
     track.name = track.name.encode(GP5_ENCODING, errors="replace").decode(GP5_ENCODING)
     guitarpro.write(song, str(path), version=(5, 1, 0), encoding=GP5_ENCODING)
+
+
+def _gp5_beat(gp, voice, beat: GpBeat, value: int, dotted: bool):
+    out = gp.Beat(voice, status=gp.BeatStatus.normal if beat.notes else gp.BeatStatus.rest)
+    out.duration = gp.Duration(value=value, isDotted=dotted)
+    if beat.tuplet:
+        out.duration.tuplet = gp.Tuplet(enters=beat.tuplet[0], times=beat.tuplet[1])
+    return out
 
 
 def _gp5_note(gp, beat, note: GpNote, grace: GpBeat | None):

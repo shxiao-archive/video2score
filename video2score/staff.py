@@ -629,13 +629,11 @@ def _thin_dark(gray: np.ndarray, radius: int = 3, axis: int = 0) -> np.ndarray:
     """上下 radius 行都比它亮 12 以上的像素（细横线）。axis=1：左右 radius 列都比它亮（细竖线），
     和 _thin_dark(gray.T).T 一样，只是不用转置复制。"""
     gray = np.ascontiguousarray(gray)
-    if axis == 1:
-        padded = cv2.copyMakeBorder(gray, 0, 0, radius, radius, cv2.BORDER_REPLICATE)
-        surround = cv2.min(padded[:, : -2 * radius], padded[:, 2 * radius :])
-    else:
-        padded = cv2.copyMakeBorder(gray, radius, radius, 0, 0, cv2.BORDER_REPLICATE)
-        surround = cv2.min(padded[: -2 * radius], padded[2 * radius :])
-    return cv2.subtract(surround, gray) >= 12
+    # 核只有两头是 1，腐蚀取到的就是两头里较暗的那个。少建几张整图大小的临时图，时间主要花在那上面。
+    kernel = np.zeros((1, 2 * radius + 1) if axis == 1 else (2 * radius + 1, 1), np.uint8)
+    kernel.flat[[0, -1]] = 1
+    surround = cv2.erode(gray, kernel, borderType=cv2.BORDER_REPLICATE)
+    return cv2.subtract(surround, gray, dst=surround) >= 12
 
 
 def _line_extent(thin: np.ndarray, lines: tuple[float, ...], spacing: float) -> tuple[int, int]:

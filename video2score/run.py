@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import shutil
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -21,7 +22,7 @@ from video2score.frames import frames_between, iter_frames, video_info
 from video2score.header import Header, content_start, erase_label_after_header, extract_header
 from video2score.issues import build_entry, classify_issue
 from video2score.tidy import geometry, has_multirest
-from video2score.jobs import Cancelled, MANIFEST_VERSION, check_formats, load_manifest, new_job_dir, relative_to_job, save_manifest
+from video2score.jobs import Cancelled, MANIFEST_VERSION, check_formats, load_manifest, new_job_dir, relative_to_job, replace_text, save_manifest
 from video2score.layout import layout_rows, paginate, write_pdf
 from video2score.measures import PAD_ABOVE, FrameMeasures, MeasureFinder, join_turn
 from video2score.paths import UPLOADS_DIR
@@ -87,8 +88,12 @@ def run(
         save_manifest(job_dir, manifest)
         return job_dir
     except Cancelled:
-        # 用户不要了：不留半截作业。
-        shutil.rmtree(job_dir, ignore_errors=True)
+        # 用户不要了：不留半截作业。刚关掉的文件可能还被杀毒软件占着，没删干净就等一下再删。
+        for _ in range(20):
+            shutil.rmtree(job_dir, ignore_errors=True)
+            if not job_dir.exists():
+                break
+            time.sleep(0.05)
         raise
     except Exception as exc:
         manifest["status"] = "failed"
@@ -102,8 +107,9 @@ def is_pdf(kind: str, ref: str) -> bool:
     return kind == "local" and Path(ref).suffix.lower() == ".pdf"
 
 
-def _rescan_tail(tracker: Tracker, found: Iterable[FrameMeasures]) -> list[Slot]:
+def _rescan_tail(tracker: Tracker, found: Iterable[FrameMeasures], first: int | None = None) -> list[Slot]:
     """补看结尾的几帧，返回要接在最后一格后面的小节。原有的槽位不动。
+    first：补看从第几帧开始；它前面的采样帧才接得上（追踪认定谱只往前走，更早的帧不能接在后面）。
 
     只收补看帧里出现在原来最后一格右边、补看后够次数的：谱面淡出时同一屏的小节常认不出来、
     另起了槽位，它们排在中间或开头，多看几帧也会凑够次数。原有槽位也不收淡出帧的观测，免得被换成淡掉的画面。
@@ -112,7 +118,7 @@ def _rescan_tail(tracker: Tracker, found: Iterable[FrameMeasures]) -> list[Slot]
     if not kept:
         return []
     known = {slot.id for slot in kept}
-    trial = tracker.trial()
+    trial = tracker.trial(first)
     following: set[int] = set()
     for item in found:
         ids = [slot.id for slot in trial.add(item)]
@@ -252,9 +258,16 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
                 tracker.add(seen)
     late: list[Slot] = []
     if last_seen is not None and gone is not None:
-        # 视频常在最后一小节刚整格露出来时就切走，两个采样帧之间那几帧才看得到它：这一段逐帧补看。
-        with contextlib.closing(frames_between(video, last_seen + 1, gone)) as frames:
-            late = _rescan_tail(tracker, (found for _, found in finder.scan(frames) if found is not None))
+        # 视频常在最后一小节刚整格露出来时就切走，采样帧前后那几帧才看得到它：最后一次采样的前后两段都逐帧补看
+        # （只看后一段的话，采样正好落在切走前一两帧时，这一格凑不够次数）。
+        # 前一段从追踪收下的倒数第二帧往后看，翻页时已经补看过的不重复数。
+        tracked = [item[0].frame.index for item in tracker._history[-2:]]
+        first = last_seen + 1
+        if len(tracked) == 2 and tracked[1] == last_seen:
+            first = max(tracked[0], last_seen - max(1, int(round(options.sample_every * fps)))) + 1
+        with contextlib.closing(frames_between(video, first, gone)) as frames:
+            unseen = (frame for frame in frames if frame.index != last_seen)
+            late = _rescan_tail(tracker, (found for _, found in finder.scan(unseen) if found is not None), first)
     manifest["sampling"] = {
         "every": options.sample_every,
         "frames": sampled,
@@ -314,14 +327,14 @@ def _run_vector(job_dir: Path, manifest: dict[str, Any], pdf: Path, options: Opt
     from video2score.reference import read_reference
 
     say("读矢量谱……")
-    measures = read_reference(pdf)
+    measures = read_reference(pdf, expand=False)
     if not measures:
         raise RuntimeError("PDF 里没有读到小节。")
     shutil.copyfile(pdf, job_dir / "score.pdf")
     records = [{"index": index, "number": measure.number, "page": measure.page, "box": [round(value, 1) for value in measure.box or ()]} for index, measure in enumerate(measures, start=1)]
     library = job_dir / "measures.json"
     library.write_text(json.dumps(records, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-    manifest["pages"] = max(measure.page for measure in measures) + 1
+    manifest["pages"] = max(measure.page for measure in measures)
     manifest["vector"] = True
     manifest["notation"] = options.notation or ("staff+tab" if any(measure.strings for measure in measures) else "staff")
     manifest["measures"] = len(measures)
@@ -513,7 +526,7 @@ def write_tab_score(job_dir: Path, manifest: dict[str, Any], title: str | None =
         for number, measure in zip(numbers, measures)
         if measure.issues
     ]
-    (job_dir / "tab_issues.json").write_text(json.dumps(listed, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    replace_text(job_dir / "tab_issues.json", json.dumps(listed, ensure_ascii=False, indent=1) + "\n")
     manifest["tab"] = tab_summary(measures)
     manifest["artifacts"]["musicxml"] = relative_to_job(job_dir, path)
     manifest["artifacts"]["tab_issues"] = "tab_issues.txt"

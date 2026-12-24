@@ -1,7 +1,7 @@
 """打包后的自检（`video2score --selftest`，CI 构建完跑）：起服务、调接口，在中文目录里把一段合成视频转成谱，
 再把一份合成的小谱导出成 Guitar Pro 文件和排版 PDF。
 
-用到的是包里自带的东西：网页、GP 模板、冻结的字形模板、Node、alphaTab、Puppeteer 和 chrome-headless-shell。
+用到的是包里自带的东西：网页、GP 模板、冻结的字形模板、下载和登录用的库、Node、alphaTab、Puppeteer 和 chrome-headless-shell。
 打包后的程序一定要导得出 PDF；从仓库跑自检时没有浏览器才跳过。
 中间文件放在数据目录下的 selftest/中文目录/（路径问题要在这里暴露），做完删掉。
 """
@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import shutil
 import threading
@@ -46,6 +47,26 @@ def _convert_video(folder: Path) -> None:
     assert (job / "score.musicxml").is_file(), job
 
 
+def _check_download_libraries() -> None:
+    """下载和登录用的库（不联网、不读 Cookie）。它们用到时才导入，漏打包了别的检查发现不了。"""
+    import certifi
+    import qrcode
+    import yt_dlp
+    import yt_dlp_ejs.yt.solver
+    from curl_cffi import requests
+
+    from video2score.source import ytdlp_options
+
+    with requests.Session(impersonate="chrome124"), yt_dlp.YoutubeDL(ytdlp_options()):
+        pass
+    # 这两样是数据文件，缺了照样能导入。
+    assert Path(certifi.where()).is_file(), "缺少 certifi 的根证书"
+    assert yt_dlp_ejs.yt.solver.core() and yt_dlp_ejs.yt.solver.lib(), "缺少 yt_dlp_ejs 的脚本"
+    buffer = io.BytesIO()
+    qrcode.make("https://example.com/").save(buffer)
+    assert buffer.getvalue(), "二维码没画出来"
+
+
 def selftest() -> int:
     from video2score.app.server import App
     from video2score.engrave import find_browser, musicxml_to_pdf
@@ -67,8 +88,11 @@ def selftest() -> int:
         checks.append("页面")
     finally:
         app.server.shutdown()
-    assert frozen_bank("tab") is not None, "缺少冻结的字形模板 glyphs.npz"
+    for name in ("generic", "tab", "tuplet", "signature", "letters"):
+        assert frozen_bank(name) is not None, f"glyphs.npz 里缺少冻结的字形模板：{name}"
     checks.append("字形模板")
+    _check_download_libraries()
+    checks.append("下载和登录用的库")
     folder = paths.DATA_DIR / "selftest" / "中文目录"
     folder.mkdir(parents=True, exist_ok=True)
     try:

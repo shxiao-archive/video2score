@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 
+from video2score.tabrhythm import Meter
+
 # SMuFL 码位。
 _X_HEADS = {0xE0A7: Fraction(1), 0xE0A8: Fraction(1, 2), 0xE0A9: Fraction(1, 4)}  # 闷音的叉形符头
 _HEADS = {0xE0A2: Fraction(1), 0xE0A3: Fraction(1, 2), 0xE0A4: Fraction(1, 4), **_X_HEADS}
@@ -96,6 +98,8 @@ class RefMeasure:
     # 反复记号（读 PDF 时填）：左边是正向反复线；右边是反向反复线时，这一段一共演几遍（0 是没有）。
     repeat_start: bool = False
     repeat_times: int = 0
+    # 五线谱上方印着房子记号（“1.”“2.”）。
+    ending: bool = False
     # 小节在页面上的方框 (x0, y0, x1, y1)，PDF 坐标（读 PDF 时填）：矢量作业按它裁小节图。
     box: tuple[float, float, float, float] | None = None
 
@@ -179,7 +183,7 @@ class _System:
 
 
 def read_reference(path: Path, expand: bool = True) -> list[RefMeasure]:
-    """标准答案：GP 导出的 PDF，或者 MusicXML（.musicxml / .xml，见 refxml.py）。expand：MusicXML 里的反复展不展开。"""
+    """标准答案：GP 导出的 PDF，或者 MusicXML（.musicxml / .xml，见 refxml.py）。expand：反复展不展开（转谱时不展开，照印的写）。"""
     if Path(path).suffix.lower() in (".musicxml", ".xml"):
         from video2score.refxml import read_musicxml
 
@@ -213,7 +217,7 @@ def read_reference(path: Path, expand: bool = True) -> list[RefMeasure]:
         if gap > 1 and all(event.rest for event in measure.events):
             measure.count = gap
             measure.events = []
-    return _played(measures)
+    return _played(measures) if expand else measures
 
 
 def _played(measures: list[RefMeasure]) -> list[RefMeasure]:
@@ -560,7 +564,7 @@ def _read_measure(system, left, right, glyphs, stems, beams, page_number, previo
             upper = "".join(str(g.code - 0xE080) for g in sorted(time, key=lambda g: g.x0) if g.oy <= middle + 0.5)
             lower = "".join(str(g.code - 0xE080) for g in sorted(time, key=lambda g: g.x0) if g.oy > middle + 0.5)
             if upper and lower:
-                measure.meter = Fraction(int(upper), int(lower))
+                measure.meter = Meter(int(upper), int(lower))  # 不用 Fraction：6/8 会约成 3/4
         if above:
             measure.count = int("".join(str(g.code - 0xE080) for g in sorted(above, key=lambda g: g.x0)))
         upper = inside if tab is None else [g for g in inside if (g.y0 + g.y1) / 2 < tab.top]  # 有的软件在 TAB 下面再印一遍连音数字
@@ -858,7 +862,7 @@ def _key(staff: _Staff, bravura, left: float) -> int | None:
 
 def _tuning(glyphs, strings: int) -> tuple[int, ...] | None:
     """谱头的调弦：圈起来的弦号后面写“= 音名”（可带降、升号），没写的弦是标准音。"""
-    from video2score.tabscore import TUNINGS
+    from video2score.tabscore_model import TUNINGS
 
     standard = TUNINGS.get(strings)
     if standard is None:
@@ -955,6 +959,13 @@ def _system_marks(system: _System, row: list[tuple[float, RefMeasure]], glyphs, 
         if digits:
             owner = next((measure for left, measure in reversed(row) if left <= g.cx), row[0][1])
             owner.tempo = float("".join(o.text for o in digits))
+    # 房子记号：谱表上方一个数字紧跟一个点（“1.”），后面不再接数字。
+    if staff is not None:
+        words = [g for g in near if not g.music and g.oy < staff.top]
+        for g in words:
+            beside = [o for o in words if o.text.isdigit() and abs(o.oy - g.oy) < 1] if g.text == "." else []
+            if any(abs(g.x0 - o.x1) < 1.5 for o in beside) and not any(abs(o.x0 - g.x1) < 1.5 for o in beside):
+                next((measure for left, measure in reversed(row) if left <= g.cx), row[0][1]).ending = True
     # 滑音：TAB 上的斜线。长的连着前后两个音（跨行的记下来，下一行第一个音收尾）。
     # 短的看线和品位数字的间距：两头都贴着同一根弦上的数字（约 0.7 点）是两音之间的滑音；
     # 起点离前一个数字约 2 点的 45° 短线是滑出（/ doit、\ falloff）；其余是后一个音滑入（/ scoop、\ plop）。

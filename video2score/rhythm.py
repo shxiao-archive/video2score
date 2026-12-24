@@ -212,6 +212,10 @@ def _without_shadows(darkness: np.ndarray, spacing: float) -> np.ndarray:
     ink = darkness >= 110
     middle = (ink & (darkness < 170)).astype(np.uint8)
     size = max(5, int(round(1.5 * spacing)) | 1)
+    # 圆盘里装得下的方块都放不进去，圆盘更放不进去：多数图没有影子，到这里就完（方块核比圆盘核快得多）。
+    inside = 2 * int(0.7 * (size // 2)) + 1
+    if not cv2.erode(middle, np.ones((inside, inside), np.uint8)).any():
+        return ink
     broad = cv2.morphologyEx(middle, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size)))
     if not broad.any():
         return ink

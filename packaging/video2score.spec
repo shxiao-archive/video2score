@@ -20,8 +20,7 @@ CHROME = ROOT / "build" / "chrome"
 ICONS = ROOT / "packaging" / "icons"
 
 datas = [
-    (str(PACKAGE / "resources" / "glyphs.npz"), "resources"),
-    (str(PACKAGE / "resources" / "font_widths.json"), "resources"),
+    (str(PACKAGE / "resources"), "resources"),
     (str(PACKAGE / "gp_template"), "resources/gp_template"),
     (str(PACKAGE / "app" / "web"), "web"),
     (str(PACKAGE / "alphatab" / "render.mjs"), "alphatab"),

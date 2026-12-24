@@ -19,6 +19,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from video2score.reference import RefEvent, RefFret, RefMeasure
+from video2score.tabrhythm import Meter
 
 # 这些 MusicXML 元素（出现在音的 notations 里）记成对应的技巧名。
 _ARTICULATIONS = {
@@ -80,7 +81,7 @@ def read_musicxml(path: Path, expand: bool = True) -> list[RefMeasure]:
             divisions = int(attributes.findtext("divisions", default=str(divisions)))
             time = attributes.find("time")
             if time is not None and time.findtext("beats") and time.findtext("beat-type"):
-                meter = Fraction(int(time.findtext("beats")), int(time.findtext("beat-type")))
+                meter = Meter(int(time.findtext("beats")), int(time.findtext("beat-type")))
             if attributes.find("key/fifths") is not None:
                 key = int(attributes.findtext("key/fifths"))
         tempo = element.findtext(".//direction/direction-type/metronome/per-minute")

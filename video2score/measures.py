@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections import deque
 from collections.abc import Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -12,6 +13,12 @@ import numpy as np
 
 from video2score.frames import Frame, inverted, score_box
 from video2score.staff import Staff, System, chroma, find_systems
+
+# 两个进程级设置放在这里：命令行、界面、打包版转谱都要导入这个模块，界面启动时又不导入它（不拖慢启动）。
+# 默认 5 毫秒才换一次线程，主线程老在等工作线程（MeasureFinder.scan、run._clean_slots）放开 GIL。
+sys.setswitchinterval(0.0005)
+# OpenCV 默认开满线程，图小、分下去大半在空转，还和工作线程抢核。它不认环境变量 OPENCV_FOR_THREADS_NUM，只能导入后设。
+cv2.setNumThreads(1)
 
 # 小节上下各留几个线距：上面是小节号、高音和演奏记号，下面是 TAB 下方的节奏符干。
 PAD_ABOVE = 6.0
@@ -567,17 +574,19 @@ _LABEL_HUG = 0.2
 def _label_ink(darkness: np.ndarray, tinted: np.ndarray | None, system: System) -> np.ndarray:
     """读小节号用的深浅图：有的谱把小节号印成彩色，darkness 里彩色记成纸、号只剩一圈描边。
     这里深的彩色像素按本来的深浅算墨（淡的是渗进来的背景插画），但竖着贯穿这行谱线的彩色列（播放光标）照旧记纸。
-    用不用由 _pick_labels 按整行决定。"""
+    用不用由 _pick_labels 按整行决定。只有 _label_patch 会截的那几行有内容，别的行是 0。"""
     if tinted is None or not tinted.any():
         return darkness
     rows = (tinted[int(system.top) : int(np.ceil(system.bottom)) + 1] > 0).mean(axis=0)
     cursor = cv2.dilate((rows >= 0.5).astype(np.uint8)[None, :], np.ones((1, 5), np.uint8))[0].astype(bool)
-    keep = tinted > _LABEL_TINT
+    # 上下各多留一行：_label_patch 按整帧坐标取整，可能差一行。
+    label = slice(max(0, int(system.top - LABEL_ABOVE * system.spacing) - 1), max(0, int(system.top - LABEL_BELOW * system.spacing) + 2))
+    keep = tinted[label] > _LABEL_TINT
     keep[:, cursor] = False
     if not keep.any():
         return darkness
-    ink = darkness.copy()
-    ink[keep] = tinted[keep]
+    ink = np.zeros(darkness.shape, np.uint8)
+    ink[label] = np.where(keep, tinted[label], darkness[label])
     return ink
 
 
@@ -706,14 +715,18 @@ def darkness_map(
     记成纸就等于这一帧里音符没了。
     gray、color：调用方算好的这张图的灰度和 chroma（不给就自己算）。
     """
-    gray = (cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY) if gray is None else gray).astype(np.float32)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY) if gray is None else gray
     # 纸色：大窗口里的亮部。墨色：固定按接近黑来算，视频压缩后黑线在 20~70 之间。
-    paper = cv2.dilate(gray, np.ones((31, 31), np.uint8))
+    # 膨胀趁还是 uint8 时做（取最大值，结果和浮点图上一样）。后面都写回同一张图：多一张整图大小的临时图，申请内存比算还慢。
+    paper = cv2.dilate(gray, np.ones((31, 31), np.uint8)).astype(np.float32)
     paper = cv2.blur(paper, (61, 61))
     ink_level = 40.0
-    span = cv2.max(paper - ink_level, 40.0)
-    value = cv2.divide(paper - gray, span)
-    value = np.clip(value * 255.0, 0.0, 255.0).astype(np.uint8)
+    value = np.subtract(paper, gray, dtype=np.float32)
+    paper -= ink_level
+    np.maximum(paper, 40.0, out=paper)
+    cv2.divide(value, paper, dst=value)
+    value *= 255.0
+    value = np.clip(value, 0.0, 255.0, out=value).astype(np.uint8)
     colored = (chroma(rgb) if color is None else color) > 70
     # 彩色像素至少记 1，好和不是彩色的像素（0）分开：彩色的纸（高亮框底色）这一帧也不算看到。
     tinted = np.where(colored, np.maximum(value, 1), 0).astype(np.uint8)

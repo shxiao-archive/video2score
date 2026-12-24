@@ -136,12 +136,14 @@ class App:
             if replaces:
                 try:
                     library.remove(replaces)
-                except FileNotFoundError:  # 用户已经删了
-                    pass
+                except OSError as exc:  # 用户已经删了，或者里面的文件正开着：旧作业留着，不影响新转好的
+                    log.info("旧作业 %s 没移走：%s", replaces, exc)
             self._export(task, job, wanted)
             return job.name
 
-        return self._submit(Task("convert", label or source, work))
+        task = Task("convert", label or source, work)
+        task.job = replaces  # 重试：转完以前算旧作业的任务，再点一次重试会被 check_idle 拦下
+        return self._submit(task)
 
     def export(self, job_id: str, exports: list[str]) -> Task:
         job = library.job_dir(job_id)
@@ -182,7 +184,8 @@ class App:
             write_tab_score(job, manifest, progress=say)
             save_manifest(job, manifest)
             artifacts = manifest.get("artifacts") or {}
-            self._export(task, job, [item for item in ("gp", "gpx", "gp5") if artifacts.get(item)] + (["pdf"] if artifacts.get("engraved_pdf") else []))
+            task.cancel.clear()  # MusicXML 已经重写了：这时取消会留下新谱配旧导出，做完为止
+            self._export(task, job, [item for item in EXPORT_FORMATS if artifacts.get("engraved_pdf" if item == "pdf" else item)])
             return job.name
 
         task = Task("reread", library.summary(job, manifest)["title"], work)
@@ -561,6 +564,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")  # 不许别的网页把界面嵌进框里骗点击
         if not cache:
             self.send_header("Cache-Control", "no-store")
         self.end_headers()

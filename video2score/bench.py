@@ -63,7 +63,7 @@ def _lcs_length(a: list[int], b: list[int]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     wanted = set(argv if argv is not None else sys.argv[1:])
-    failed = 0
+    failed = ran = 0
     rows: list[str] = []
     for path in sorted(GOLDEN.glob("*.json")):
         case = json.loads(path.read_text(encoding="utf-8"))
@@ -80,19 +80,25 @@ def main(argv: list[str] | None = None) -> int:
         got = int(load_manifest(job)["measures"])
         expected = int(case["measures"])
         ok = abs(got - expected) <= int(case.get("tolerance", 0))
-        line = f"{name:14s} {'通过' if ok else '不符'}  格数 {got}/{expected}  {elapsed:4.0f} 秒  {job}"
+        labels = ""
         if case.get("labels"):
             library = json.loads((job / "measures.json").read_text(encoding="utf-8"))
             report = compare_labels(parse_labels(case["labels"]), [item.get("number") for item in library])
-            line += (
+            ok = ok and not any(report[key] for key in ("missing", "duplicates", "unexpected", "out_of_order"))
+            labels = (
                 f"\n{'':16s}读号 {report['coverage']:.0%}  顺序吻合 {report['in_order']:.1%}  "
                 f"错序 {report['out_of_order']}  缺号 {_short(report['missing'])}  "
                 f"重号 {_short(report['duplicates'])}  多余 {_short(report['unexpected'])}"
             )
+        line = f"{name:14s} {'通过' if ok else '不符'}  格数 {got}/{expected}  {elapsed:4.0f} 秒  {job}{labels}"
+        ran += 1
         failed += 0 if ok else 1
         rows.append(line)
         print(line, flush=True)
     print("\n".join(["", *rows]))
+    if not ran:
+        print("一首都没跑：视频不在，或者名字不对。")
+        return 2
     return 1 if failed else 0
 
 

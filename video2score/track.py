@@ -226,14 +226,19 @@ class Tracker:
         del self._history[:-_HISTORY], self._places[:-_HISTORY]
         return final
 
-    def trial(self) -> Tracker:
+    def trial(self, first: int | None = None) -> Tracker:
         """试着往里加帧用的副本，原来的不动。观测和近几帧画面里的图追踪时只读不改，和原来的共用：
-        整个深拷贝要把攒下的观测图再复制一份，收尾时内存一下多出几百 MB。"""
+        整个深拷贝要把攒下的观测图再复制一份，收尾时内存一下多出几百 MB。
+        first：接着要加的是第几帧，近几帧里不比它早的去掉（已经开的槽位和次数留着）。"""
         holders = [measure for slot in self.slots for measure in slot.observations]
         for found, slots, _step in self._history:
             holders += [found.frame, *found.measures, *(measure for slot in slots for measure in slot.observations)]
         shared = {id(value): value for item in holders for value in vars(item).values() if isinstance(value, np.ndarray)}
-        return copy.deepcopy(self, shared)
+        copied = copy.deepcopy(self, shared)
+        while first is not None and copied._history and copied._history[-1][0].frame.index >= first:
+            copied._history.pop()
+            copied._places.pop()
+        return copied
 
     def _read(self, measure: Measure) -> tuple[int, float] | None:
         """read_measure 的号和把握，号那块（和谱行开头那块）逐字节一样时直接用上次的。"""

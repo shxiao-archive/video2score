@@ -176,15 +176,20 @@ def apply(target: Path, pid: int, source: Path | None = None) -> None:
                 shutil.copytree(item, dest, symlinks=True)
             else:
                 shutil.copy2(item, dest)
-        for old, _dest in moved:
-            _remove(old)
-        log.info("已更新到 %s", __version__)
     except Exception:
         log.exception("更新失败，换回旧版本")
         for old, dest in reversed(moved):
-            _remove(dest)
+            _retry(lambda dest=dest: _remove(dest))
             _retry(lambda old=old, dest=dest: old.rename(dest))
         raise
+    else:
+        log.info("已更新到 %s", __version__)
+        # 新文件都已换好：旧文件删不掉（被杀毒软件占着）只留着，下次更新再删。这时回滚会换回已经删了一半的旧版本。
+        for old, _dest in moved:
+            try:
+                _remove(old)
+            except OSError as exc:
+                log.warning("旧文件没删掉：%s", exc)
     finally:
         _launch(target)
 

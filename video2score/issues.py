@@ -34,6 +34,9 @@ _RULES: tuple[tuple[tuple[str, ...], str, str, bool], ...] = (
     (("始终没露全，谱里缺了这一小节",), "unseen_measure", "error", False),
     (("小节号多半是推出来的",), "high_inferred_numbers", "error", False),
     (("页面里还有没收进来的谱行",), "uncollected_page_row", "error", False),
+    (("MusicXML 自检没做完",), "xml_self_check", "error", False),
+    # ---- 整格没读 ----
+    (("小节图读不出", "没有 TAB"), "unreadable_measure", "error", False),
     # ---- 已自动修正（多半没错）----
     (("按拍号修正：",), "meter_fixed", "info", True),
     (("TAB 上没读到的音，",), "head_filled", "info", True),
@@ -54,6 +57,7 @@ _RULES: tuple[tuple[tuple[str, ...], str, str, bool], ...] = (
     (("合并休止印的小节数上半截被切掉了",), "multirest_cut", "warn", False),
     (("合并休止没有展开",), "multirest_unexpanded", "warn", False),
     (("上方印着房子记号",), "ending_bracket", "warn", False),
+    (("只写了开头的速度",), "tempo_change", "warn", False),
     (("反复线上方印的遍数看不清",), "repeat_times_unclear", "warn", False),
     (("按前一个音补成重复音",), "repeat_note_filled", "warn", False),
     (("去掉了延音", "补上", "只有终点，去掉了", "只有起点，去掉了", "连音括号只有一头"), "pair_repaired", "warn", False),

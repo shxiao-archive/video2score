@@ -44,6 +44,7 @@ class Task:
     error: str | None = None
     created: float = field(default_factory=time.time)
     started_at: float | None = None
+    ended_at: float | None = None
     phase_started_at: float | None = None
     phase_name: str | None = None
     eta_seconds: float | None = None
@@ -129,14 +130,14 @@ class Worker:
             task.cancel.set()
             if task.state == "queued":
                 self._queue.remove(task)
-                task.state, task.stage = "cancelled", "已取消"
+                task.state, task.stage, task.ended_at = "cancelled", "已取消", time.time()
             return True
 
     def tasks(self) -> list[dict]:
         """最近的任务（新的在前）：排队的、在跑的，以及一小时内结束的。"""
         now = time.time()
         with self._lock:
-            items = [task for task in self._tasks.values() if task.state in ("queued", "running") or now - task.created < 3600]
+            items = [task for task in self._tasks.values() if task.state in ("queued", "running") or now - (task.ended_at or now) < 3600]
         return [task.to_dict() for task in sorted(items, key=lambda task: task.created, reverse=True)]
 
     def busy(self) -> bool:
@@ -153,9 +154,10 @@ class Worker:
                 task.started_at = task.phase_started_at = time.time()
             try:
                 task.job = task.work(task)
+                task.ended_at = time.time()
                 task.state, task.stage, task.progress = "done", "完成", 1.0
             except Cancelled:
-                task.state, task.stage = "cancelled", "已取消"
+                task.state, task.stage, task.ended_at = "cancelled", "已取消", time.time()
             except Exception as exc:  # 一个任务出错不影响后面的
                 log.exception("任务 %s 出错", task.id)
-                task.state, task.stage, task.error = "failed", "出错", str(exc)
+                task.state, task.stage, task.error, task.ended_at = "failed", "出错", str(exc), time.time()

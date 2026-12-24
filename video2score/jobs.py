@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -17,7 +18,7 @@ VENDOR_OEMER = ROOT / "vendor" / "oemer"
 MANIFEST_VERSION = 2
 SOURCE_TYPES = {"local", "bilibili", "url"}
 NOTATIONS = {"staff", "tab", "staff+tab"}
-STATUSES = {"captured", "failed", "omr_done"}
+STATUSES = {"captured", "failed", "omr_done"}  # 跑完的状态；没跑完的 running 只用 strict=False 存
 EXPORT_FORMATS = ("gp", "gpx", "gp5", "pdf")
 
 
@@ -69,11 +70,21 @@ def load_manifest(job_dir: Path) -> dict[str, Any]:
 def save_manifest(job_dir: Path, data: dict[str, Any], *, strict: bool = True) -> None:
     if strict:
         validate_manifest(data)
-    # 先写临时文件再换名：写到一半崩溃时，旧的 manifest 还在。
-    path = manifest_path(job_dir)
-    temp = path.with_suffix(".json.tmp")
-    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(temp, path)
+    replace_text(manifest_path(job_dir), json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def replace_text(path: Path, text: str) -> None:
+    """先写临时文件再换名：写到一半崩溃时，旧文件还在。Windows 上正好有人在读时换名会报拒绝访问，等一下再试。"""
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(text, encoding="utf-8")
+    for attempt in range(20):
+        try:
+            os.replace(temp, path)
+            return
+        except PermissionError:
+            if attempt == 19:
+                raise
+            time.sleep(0.05)
 
 
 def relative_to_job(job_dir: Path, path: Path) -> str:

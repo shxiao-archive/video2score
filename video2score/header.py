@@ -50,22 +50,29 @@ def content_start(measure: CleanMeasure, header: Header) -> int | None:
     template = _symbols(header.image, header.spacing)
     if template.sum() < 20:
         return None
-    best = -1.0
+    left = max(0, measure.left_bar - 3)
+    ink = (measure.image[:, left : measure.left_bar + 3 + width] < 128).astype(np.uint8)
+    # 抹横线只和左右截在哪有关、抹竖线只和上下截在哪有关：7 种左右错位、5 种上下错位各抹一次就够，不用 35 种各抹两遍。
+    unlined = {}
+    for shift in range(-3, 4):
+        x0 = measure.left_bar + shift
+        if x0 >= 0 and x0 + width <= measure.image.shape[1]:
+            patch = ink[:, x0 - left : x0 - left + width]
+            unlined[x0 - left] = cv2.subtract(patch, _long_lines(patch, header.spacing))
     # 各行谱的线距、谱表位置取整后会差一两个像素，图也会矮一两行：上下也各挪两行对一遍，图外的行当白的。
     for down in range(-2, 3):
         y0 = offset + down
         rows = slice(max(0, -y0), min(height, measure.image.shape[0] - y0))
         if rows.stop - rows.start < height - 4:
             continue
-        for shift in range(-3, 4):
-            x0 = measure.left_bar + shift
-            if x0 < 0 or x0 + width > measure.image.shape[1]:
-                continue
-            patch = _symbols(measure.image[y0 + rows.start : y0 + rows.stop, x0 : x0 + width], header.spacing)
+        window = slice(y0 + rows.start, y0 + rows.stop)
+        bars = _long_bars(ink[window], header.spacing)
+        for x0, patch in unlined.items():
+            patch = cv2.subtract(patch[window], bars[:, x0 : x0 + width]).astype(np.float32)
             overlap = float((patch * template[rows]).sum())
-            score = 2 * overlap / float(patch.sum() + template.sum() + 1e-6)
-            best = max(best, score)
-    return measure.left_bar + width if best >= 0.6 else None
+            if 2 * overlap / float(patch.sum() + template.sum() + 1e-6) >= 0.6:
+                return measure.left_bar + width
+    return None
 
 
 def key_fifths(measures: list[CleanMeasure]) -> int | None:
@@ -132,16 +139,22 @@ def erase_label_after_header(measure: CleanMeasure, start: int) -> None:
 def _symbols(image: np.ndarray, spacing: float) -> np.ndarray:
     """墨迹里去掉谱线（长横线）和小节线（长竖线），只剩谱号、调号这些符号。每小节都有的谱线不能拿来比像不像。"""
     ink = (image < 128).astype(np.uint8)
-    length = max(5, int(round(1.5 * spacing)))
-    lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, length), np.uint8))
-    bars = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((int(round(3.5 * spacing)), 1), np.uint8))
-    return cv2.subtract(cv2.subtract(ink, lines), bars).astype(np.float32)
+    return cv2.subtract(cv2.subtract(ink, _long_lines(ink, spacing)), _long_bars(ink, spacing)).astype(np.float32)
+
+
+def _long_lines(ink: np.ndarray, spacing: float) -> np.ndarray:
+    return cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, max(5, int(round(1.5 * spacing)))), np.uint8))
+
+
+def _long_bars(ink: np.ndarray, spacing: float) -> np.ndarray:
+    return cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((int(round(3.5 * spacing)), 1), np.uint8))
 
 
 def _header_end(measure: CleanMeasure) -> int | None:
     """谱号 + 调号的右端（小节图里的列）。第一组谱线（五线谱或纯 TAB）里按列找符号段：
 
     第一段贴着左边小节线、够高，是谱号；后面挨得很近的窄段是调号；遇到拍号、或者空出一个线距以上就停。
+    逐帧切小节时 measures 里有一份按列找谱头的同类写法，改规则时两边一起看。
     """
     geo = geometry(measure.staff_top, measure.lines, measure.layout, measure.kind, measure.spacing, measure.left_bar, measure.right_bar)
     spacing = measure.spacing

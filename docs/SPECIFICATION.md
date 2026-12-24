@@ -62,14 +62,14 @@
 
 | 阶段 | 模块 | 核心职责 |
 |---|---|---|
-| **入口与调度** | `__main__`, `cli`, `run`, `jobs`, `paths` | 命令行解析、作业目录管理、状态流转与异常捕获。 |
+| **入口与调度** | `__main__`, `cli`, `run`, `jobs`, `paths`, `images`, `issues` | 命令行解析、作业目录管理、状态流转与异常捕获；`images` 读写中文路径的图片；`issues` 给提醒分类、定严重度。 |
 | **视频取源** | `source`, `fetch`, `login`, `videoinfo` | 链接归一化、B 站 DASH 流下载、扫码登录、提取曲名/原唱/出处。 |
 | **视觉与追踪** | `survey`, `frames`, `staff`, `measures`, `track`, `order` | 谱面探测、找谱线与小节线、帧间位移估算、跨帧追踪与全局排序。 |
 | **图像清洗** | `clean`, `tidy`, `header` | 局部对比度拉伸、去彩色光标、多帧投票合成、重绘谱线。 |
 | **符号识别** | `ocr`, `numbers`, `glyphs`, `marks`, `tab`, `rhythm`, `tabrhythm`, `tabscore` | 数字模板匹配、品位与节奏解析、演奏技巧提取、组装 MusicXML。`tab`、`rhythm`、`tabscore` 是门面，照旧导出全部名字，代码在子模块：`tab_glyph`（字模与单字识别）、`tab_segment`（切字、括号与斜杠）、`tab_marks`（弧线、滑音、拍勾弦、反复线等记号）；`rhythm_heads`（符头与符头旁的附点、重音、跳音）；`tabscore_model`（数据结构与调弦表）、`tabscore_tuning`（调号与调弦兜底）、`tabscore_meter`（拍号修正、多小节休止、小节反复）、`tabscore_link`（延音、滑音、弧线、推弦连接）、`tabscore_xml`（写 MusicXML）。 |
-| **排版导出** | `layout`, `engrave`, `gpfile`, `export` | A4 排版、Guitar Pro 二进制文件写入、alphaTab 矢量打印。 |
-| **PDF 输入与测试对比** | `vectorpdf`, `reference`, `outline`, `refxml`, `compare`, `xmldiff`, `inkcheck`, `bench`, `benchpdf`, `review` | 读矢量 PDF（也当原谱答案；轮廓画的符号由 `outline` 认回字形）、MusicXML 比对、丢墨与串格检查。`xmldiff.check_musicxml` 也是导出时的 MusicXML 自检（不看答案）；`inkcheck.tab_digit_ink` 给“整小节休止但 TAB 有墨迹”的提醒数墨迹；`review` 按需拼核对图。 |
-| **服务交互** | `app.server`, `app.worker`, `app.library`, `app.selftest` | 本机 Web 服务、后台单任务调度、小节库检索、自检接口。 |
+| **排版导出** | `layout`, `engrave`, `gpfile` | A4 排版、Guitar Pro 二进制文件写入、alphaTab 矢量打印。 |
+| **PDF 输入与测试对比** | `vectorpdf`, `reference`, `outline`, `refxml`, `compare`, `xmldiff`, `inkcheck`, `bench`, `benchpdf`, `review` | 读矢量 PDF（也当原谱答案；轮廓画的符号由 `outline` 认回字形）、MusicXML 比对、丢墨与串格检查。`xmldiff.check_musicxml` 也是导出时的 MusicXML 自检（不看答案）；`inkcheck.tab_digit_ink` 给“整小节休止但 TAB 有墨迹”的提醒数墨迹；`review` 按需拼核对图；`staffdraw` 画合成谱面，给自检和单元测试用。 |
+| **服务交互** | `app.server`, `app.worker`, `app.library`, `app.update`, `app.selftest` | 本机 Web 服务、后台单任务调度、小节库检索、检查更新与换包、自检接口。 |
 
 ### 2.3 谱面类型与识别模式
 
@@ -117,7 +117,7 @@
 | 闷音 | 五线谱上的叉形符头记 `dead`；TAB 上写 `X` 的品位为空，照写品位的靠叉形符头认 |
 | 品位 | TAB 上品位字体的文字，相邻字符拼成数字；带括号为延音，`X` 为闷音 |
 | 谱线、小节线、符干、符杠 | 矢量直线；符杠条数决定时值。和弦几个符头挂同一根符干，离符头最近的一端是符头端 |
-| 拍号 | 谱表里的拍号数字（基线在第 2、4 线）。行尾小节线后面的提示拍号管下一小节 |
+| 拍号 | 谱表里的拍号数字（基线在第 2、4 线），照印的写，不约分（6/8 不写成 3/4）。行尾小节线后面的提示拍号管下一小节 |
 | 空当和空小节 | 两条小节线（或行首、行尾）之间没有音的一段：符号（反复点除外）后面离右边小节线不到 3 个线距的，是行首谱号、调号、拍号和正向反复线之间的空当，或行尾的提示拍号，不算小节，拍号、调号给下一小节；后面有一整格空白的是什么都没写的空小节（有的软件不画休止符），照样算一小节 |
 | 合并休止 | 谱表上方（或谱表和 TAB 之间）的大号数字，不当拍号 |
 | 连音 | 斜体数字（3、5、6）或 SMuFL 连音数字，归给最近的几个音，且要印在这组音的正上（下）方。连音数字只有一位：左右紧贴同高、宽 $\le 1.2 S_p$ 的字块是行首小节号（可能远离小节线）；连音括号虽同高但宽得多，不误排。谱表上方、括号钩子朝上的数字管上一行的音；TAB 下面再印一遍的不算 |
@@ -128,9 +128,10 @@
 | 拍弦、勾弦（pop） | TAB 上方、音符正上方的 `S`、`P` |
 | 揉弦 | 音符上方一串波浪字形；下一个波浪起点离上一个不到 0.3 个字号就是同一串 |
 | 推弦 | 从音符起、至 TAB 上方箭头的曲线；箭头幅度按全音计，写 MusicXML 时乘 2 转半音 |
-| 反复 | 反复线和反复点；首尾相接的 `:||:` 三条线并成一条边界 |
+| 反复 | 反复线和反复点；首尾相接的 `:||:` 三条线并成一条边界。转谱时照印的写反复线，不展开成多遍；只有当答案用时才按 `expand` 展开 |
+| 房子记号 | 谱表上方的“1.”“2.”。不写进谱里，在那一小节提醒 |
 | 调号 | 行首谱号或小节线后的一串升降号；前面的还原号用于取消旧调号 |
-| 速度 | 谱表上方速度音符字形加“= 数字”，记在所在小节 |
+| 速度 | 谱表上方速度音符字形加“= 数字”，记在所在小节。只写开头的，中途换速度在那一小节提醒 |
 | 调弦 | 谱头圆圈弦号后的“= 音名”，未写的弦取标准音；整个没印时按五线谱推 |
 
 已知差异（软件本身的画法，读不出来）：MuseScore 不印 2 次以上的反复次数；滑入、滑出到邻弦的短线 TAB 上分不出是前音滑出还是后音滑入，按滑出记。
@@ -157,8 +158,10 @@ jobs/<id>/
 ├── score.gp / .gpx / .gp5     # Guitar Pro 文件（重导时旧文件改名保留：score.<修改时间>.gp）
 ├── score_engraved.pdf         # 矢量重排高清 PDF
 ├── review/                    # 核对图（`review --job` 按需生成，每个要核对的小节一张；默认流程不生成；写到默认目录时先清掉上次的图）
-└── tab_issues.json / .txt     # 可疑小节清单（界面读 json，txt 给人看）；顶部为整首提醒（估算速度、缺小节、MusicXML 自检对不上本小节的），json 中对应项的 number、image 为 null；
-                               # 每项还有 raw（原图，界面可切换对照）、seconds（第一次出现在视频里的秒数）；旧作业没有这两项
+├── tab_issues.json / .txt     # 可疑小节清单（界面读 json，txt 给人看）；顶部为整首提醒（估算速度、缺小节、MusicXML 自检对不上本小节的），json 中对应项的 number、image 为 null；
+                               # 每项还有 raw（原图，界面可切换对照）、seconds（第一次出现在视频里的秒数），以及 scope（song / measure）、
+                               # severity、minor、items（逐条的 code / severity / auto_fixed / text）；旧作业没有的字段由 `issues.normalize_entry` 补
+└── review_state.json          # 界面里勾过“已核对”的提醒（`{"checked": [键]}`，见第 8 节）；重新识别不覆盖
 ```
 
 ### 3.2 作业元数据契约 (`manifest.json`)
@@ -171,6 +174,10 @@ interface JobManifest {
   error?: string;                      // 失败原因；或截图谱已成但读 TAB 未完（此时 status 为 captured）
   export_error?: string;               // 导出失败原因（作业不算失败，下次导出成功清除）
   notation?: "staff" | "tab" | "staff+tab";
+  instrument?: "bass" | "guitar";      // 用户指定的乐器；没指定则省略
+  title?: string;                      // 界面里改过的曲名、原唱，优先于 source.video
+  artist?: string;
+  tempo_override?: number;             // 手动改过的速度，重新识别时沿用
   source: {
     type: "local" | "bilibili" | "url";
     ref: string;                       // 输入链接或路径
@@ -202,9 +209,12 @@ interface JobManifest {
     merged: number;                    // 合并的小节数
     split: number;                     // 拆开的小节数
     cleared: number;                   // 清除误读的小节数
+    rescued: number;                   // 从碎片里补回的小节数
     jumps: [number, number][];         // 跳号区间（如多小节休止）
   };
   unseen?: number[];                   // 弹到了、却始终没露全的小节在视频第几秒（见 4.2“小节比一屏还宽”）
+  uncollected_rows?: number[];         // 整页视图里还有谱行没收进来的时刻（秒）
+  tab?: { measures: number; notes: number; measures_with_issues: number };  // 读 TAB 的结果统计
   artifacts: {
     pdf: string;                       // "score.pdf"
     library: string;                   // "measures.json"
@@ -213,6 +223,9 @@ interface JobManifest {
     gp?: string;
     gpx?: string;
     gp5?: string;
+    prefix?: string;                   // "measures/prefix.png"
+    tab_issues?: string;               // "tab_issues.txt"
+    engraved_pdf?: string;             // "score_engraved.pdf"
   };
 }
 ```
@@ -240,7 +253,7 @@ interface MeasureRecord {
 }
 ```
 
-矢量 PDF 作业每项只含 `index`、`number`、`page`（从 0 起）和 `box`（PDF 页面坐标框）。
+矢量 PDF 作业每项只含 `index`、`number`、`page`（从 1 起）和 `box`（PDF 页面坐标框）。
 
 ---
 
@@ -270,7 +283,8 @@ interface MeasureRecord {
 | **小节号断档** | 排序后序号跳空（如 32 跳 36）。 | 从只出现过一两帧的碎片中补回（`order.rescue`），只补不改已有小节。仅缺 1 个号时，夹在前后格间且无号或把握 < 0.7 的碎片即该小节。 |
 | **结尾淡出截断** | 最后几小节淡出，只露出一两帧。 | 序号紧接末尾且至少出现 2 帧的碎片，依次接到结尾。 |
 | **第 1 小节只露几帧** | 横向滚动谱一开始就滚，第 1 小节露不到 3 次采样，被当成残影。 | 整理后第一格的号大于 1，而追踪到的第一格左边、同一帧里紧贴着一个碎片：它就是前一个号（`order.rescue` 的 `opening`）。 |
-| **最后一小节刚露全就切走** | 滚到最后一小节只露几帧便切黑屏，常规采样漏过。 | 对谱面最后一次消失前的采样间隔逐帧补看（`run._rescan_tail`）。只收原最后一格右侧且补看后够次数的新小节；已有槽位不收补看帧，避免淡出时另起重复槽位或覆盖清晰画面。 |
+| **最后一小节刚露全就切走** | 滚到最后一小节只露几帧便切黑屏，常规采样漏过。 | 对谱面最后一次消失前后的采样间隔逐帧补看（`run._rescan_tail`）：从倒数第二次采样之后看到谱面消失。追踪器只认往前走的画面，所以补看用的副本先丢掉这段里的旧观测，再按时间顺序重放（`Tracker.trial`）。只收原最后一格右侧且补看后够次数的新小节；已有槽位不收补看帧，避免淡出时另起重复槽位或覆盖清晰画面。 |
+| **可变帧率视频** | 帧的间隔忽长忽短（手机录屏常见），按“第几帧 ÷ 平均帧率”算出的时间越走越偏，补看会读错段。 | 帧号按解码时间戳算（`frames._grab`）；和数出来的只差 1 以内时用数的，固定帧率视频结果不变。没有时间戳的格式照数的算。跳转过头时往前退着重找，最多 6 次（`frames.frames_between`）。 |
 | **最后一小节没露全就切走** | 最后一小节的收尾线始终没进画面，谱线一直延到画面右边。 | 重看最后一格最后被看到的那帧，谱线延到图右边时把右沿也当边界（`find_systems` 的 `open_end`，标成截断）。最后一格在这帧最后一行的最右、右边这一段紧接着它、宽度不小于这行完整小节中位宽的 0.6 时，收作截断的最后一格（`run._open_tail`）。贴着画面边的截断格右边留不出边距，切格时照收。只在结尾用，平时谱线通到右边不切。 |
 | **同形整小节休止且号被遮** | 结尾连着几格单休止，小节号被角标遮挡读成邻格号。 | 同一帧内都有观测的两个槽位必是两个小节，即便号与长相相同也不合并（`order._absorb`）。 |
 | **整屏翻页、边角小节仅在滚动中途露全** | 翻页为约 1/4 秒平滑滚动，边缘小节只在中途一两帧露全，号常被光标压住。 | 1. **触发与判定**：上帧静止、本帧大半小节对不上（左右双小节线均在原位才算对上）时，逐帧补看这段采样间隔。相邻两帧中小节线整体偏移即认定翻页，补看帧进主追踪（`run.moved`）；跨多段采样时补看到停稳。中间遇无谱面帧（黑屏/转场）则重置状态；谱带淡出时残线未移动，不触发补看。<br>2. **防片尾飞散**：补看帧先暂存，下一次采样停稳在新页才收；未停稳就消失（如片尾动画飞散）则丢弃。<br>3. **拖影隔离**：补看帧画面只给尚无停稳图的槽位用，已有停稳图的槽位只记次、不收图；后续停稳帧看到该槽位时替换补看图（`Tracker.add` 的 glimpse）。合并重格时纯拖影槽位也不把图合给对方（`Slot.absorb`）。<br>4. **尾号容错**：滚动中首位常被压住（165 读成 65），一数为另一数后缀时不算号冲突。<br>5. **补看帧的号**：拖影下号常读错（125 读成 121、把握 0.6 出头）。补看帧拿“号多数对不上”去否定位移时，只认双方把握都在 0.75 以上的号（普通帧 0.6）。<br>6. **往回找要顺着走过的方向**：和上一帧对不上、往更早的帧找时，中间跳过的补看帧已累计挪了多少，候选位移在这个方向上至少要走到一半，否则不算（一连几格长得一样的谱，不然会只挪一格就和翻页前对上，新的几小节被并掉）。只累计补看帧：连续滚动的视频在普通帧之间也会因反复往回跳（`Tracker.add`、`track._match_motion`）。 |
@@ -404,7 +418,7 @@ interface MeasureRecord {
 - **`score.pdf`**：统一物理线距，小节首尾拼接，A4 纵向分页。
 - **`.gp` (GP7/8)**：写入 ZIP 内 `Content/score.gpif`；弦号以最低音粗弦为 0；推弦每半音 50 单位。
 - **`.gpx` (GP6)**：将 `score.gpif` 写入模拟 BCFS 文件系统并封装为 BCFZ。
-- **`.gp5` (GP5)**：经 `pyguitarpro` 写入，文字转 GBK 编码。
+- **`.gp5` (GP5)**：经 `pyguitarpro` 写入，文字转 GBK 编码。GP5 没有双附点：拆成单附点加一个延音短音，时值不变，滑出、击勾弦挂在短音上。
 - **反复线**：MusicXML 的 `<repeat>` 同步写入 `.gp`/`.gpx`（MasterBar 的 `<Repeat start end count>`）和 `.gp5`（小节头开始反复、结束反复次数减一）；未标次数按两遍算。
 - **保留旧文件**：`.gp`/`.gpx`/`.gp5` 已存在时先改名为 `score.<修改时间>.gp` 再写新文件，防覆盖用户手改版本；重印 `score_engraved.pdf` 先写临时文件，成功再替换。
 - **`score_engraved.pdf`**：Node.js 调用 `alphaTab` 生成分块 SVG 并按 A4 拼页，再由 Puppeteer 控制内置固定版 `chrome-headless-shell` 用 `page.pdf()` 打印矢量 PDF。打包时浏览器的界面语言包只留 en-US、zh-CN、zh-TW、ja：中日文标题按系统语言挑回退字体，去掉 zh/ja 字形会变（`packaging/build.py BROWSER_LOCALES`）。pymupdf 直接把 SVG 转 PDF 不认 `@font-face`，音乐字体会退成 Times，所以还得用浏览器打印。源码运行无内置浏览器时，运行 `python packaging/build.py --browser` 下载同版本，或使用本机 Chrome。
@@ -419,12 +433,13 @@ interface MeasureRecord {
 - **防路径穿越**：所有作业文件读写限制在 `jobs/` 目录树内，拒绝 `../` 越界。
 - **软删除**：Web 端删谱只把作业移入 `data/trash/`（独享的上传视频随作业移入 `upload/`；有任务在跑时视频先保留），点“清空回收站”（`POST /api/trash/empty`）才真删。
 - **视频缓存**：作业里的 `download/` 只在取帧时读。界面转谱成功后直接删掉；老作业由“清理视频缓存”（`POST /api/cache/clear`）移进回收站（`<作业号>-download`）。只动 B 站、YouTube 来源且已转完的作业，跳过有任务在跑的；本地视频、`uploads/` 一律不动。
-- **提醒分组与核对工作台**：由 `issues.py` 统一将提醒结构化（`code / severity / minor / items`），`tab_issues.txt` 文字与顺序保持不变，旧作业由 `library.issues` 自动补齐字段。一小节的提醒全是程序已经改好、正好填满拍号的（按拍号修正、按符头补音、结尾闷音补足），排在折叠区“已自动修正，可略看”，不计入“N 处要核对”；混着别的提醒，或只有“先用休止占位”的，留在“要核对的地方”。勾选“已核对”独立存进 `review_state.json`（按小节图路径与提醒类别记，重新识别不覆盖，出现新类别自动复位）；支持前后小节对比、在线视频时间戳跳转，以及仅在速度缺失/估算提醒旁内联修正 BPM（`manifest.tempo_override`）。
+- **提醒分组与核对工作台**：由 `issues.py` 统一将提醒结构化（`code / severity / minor / items`），`tab_issues.txt` 文字与顺序保持不变，旧作业由 `library.issues` 自动补齐字段。一小节的提醒全是程序已经改好、正好填满拍号的（按拍号修正、按符头补音、结尾闷音补足），排在折叠区“已自动修正，可略看”，不计入“N 处要核对”；混着别的提醒，或只有“先用休止占位”的，留在“要核对的地方”。勾选“已核对”独立存进 `review_state.json`（按小节图路径与提醒类别记，重新识别不覆盖，出现新类别自动复位；整首的提醒按时刻或文字分开记）；支持前后小节对比、在线视频时间戳跳转，以及仅在速度缺失/估算提醒旁内联修正 BPM（`manifest.tempo_override`）。
 - **下载重试**：B 站查分 P、播放地址、文件大小、视频信息和短链跳转，连接出错或超时时再试两次（`curl_cffi` 自带的 `retry`）；视频本体另开一个不带 `retry` 的连接，由 `_read_range` 和外层各试 3 次。
 - **改曲名、原唱**：存进 manifest 的 `title`、`artist`，`score_info` 优先用它们（下载文件名、PDF 抬头、导出都跟着变），同时改写 `score.musicxml` 的 `work-title` 和 composer；截图 PDF 在后台重排，GP 文件要再点导出才更新。
+- **登录文件**：`bilibili_cookie.txt` 先建空文件、把权限收紧到当前用户（Windows 用 `icacls`，mac 用 `chmod 600`）再写内容；收不紧只记日志，不影响登录。读不了就当没登录。
 - **安全上传**：先写 `.part` 临时文件，传完再改名；重复上传同一文件直接复用，同名不同内容则加序号。
 - **可靠取消**：下载、取帧、清洗、读 TAB 均经进度回调；取消时抛出继承 `BaseException` 的 `Cancelled`（避免被沿途 `except Exception` 吞掉），并直接清理作业目录。
-- **原子写 manifest**：先写 `manifest.json.tmp` 再换名，中途崩溃不损坏旧文件。
+- **原子写 json**：`manifest.json`、`tab_issues.json`、`review_state.json` 都先写 `.tmp` 再换名（`jobs.replace_text`），中途崩溃不损坏旧文件；换名时被别的程序占着就重试 1 秒。
 - **B 站多 P**：按链接 `?p=N` 取对应分 P 视频与标题；越界直接报错。
 
 ---
@@ -436,7 +451,10 @@ interface MeasureRecord {
 
 - **合成单元测试** (`test_core.py`, `test_omr.py`)：纯代码生成合成乐谱，验证谱线提取、小节线贯穿、光标消除与技巧解析。
 - **真实小节号回归** (`test_ocr.py`)：用 164 块真实视频小节号切片测试，要求**错误率为 0，读出率 $\ge 95\%$**。
-- **端到端原谱基准** (`bench-pdf`)：对 11 首带标准原谱的真实视频按音符序列动态规划对齐，统计漏节、多节与准确率，并用 `inkcheck.py` 查丢墨与串格（两边笔画加起来不到半个线距平方的空小节不算串格）。答案含反复记号时，按我们的末小节号更接近答案原样的末小节号还是展开后的小节数决定是否展开答案（看号不数个数：视频中间收起谱时答案会跳号）；不展开时额外核对反复线命中与误报数。
+- **端到端原谱基准** (`bench-pdf`)：对 70 首带标准原谱的真实视频按音符序列动态规划对齐，统计漏节、多节与准确率，并用 `inkcheck.py` 查丢墨与串格（两边笔画加起来不到半个线距平方的空小节不算串格）。答案含反复记号时，按我们的末小节号更接近答案原样的末小节号还是展开后的小节数决定是否展开答案（看号不数个数：视频中间收起谱时答案会跳号）；不展开时额外核对反复线命中与误报数。
+  - 门禁：`--against <基线.json>` 逐首比，任一项变差就返回 1。比的项目有小节、音符、调号、拍号、反复线、调弦、速度、写了几行谱。基线里有、这次没跑出来的曲子算退步。
+  - `--exact` 还要求产物逐字节一致，任一边没有校验值也算不一致。
+  - 一首都没比上返回 2，不当成通过。
 
 ### 9.2 依赖与开源协议合规
 
@@ -476,4 +494,6 @@ python -m video2score review --job <job_id> [--out <输出目录>]
 python -m unittest discover -s tests
 python -m video2score.bench
 python -m video2score bench-pdf [--rerun] [--jobs=N] [--pdf]
+python -m video2score bench-pdf --rerun --jobs=6 --against <基线.json>   # 和基线逐首比，有退步返回非零
+python -m video2score bench-pdf --snapshot <作业目录> --out <基线.json>  # 拿已有作业存一份基线
 ```

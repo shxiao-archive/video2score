@@ -178,10 +178,10 @@ def _read_range(
 
 
 def load_cookie() -> str | None:
-    if not COOKIE_PATH.is_file():
+    try:
+        return COOKIE_PATH.read_text(encoding="utf-8").strip() or None
+    except OSError:  # 没登录过，或者是这台电脑的别的用户登录的（读不了）：当没登录
         return None
-    text = COOKIE_PATH.read_text(encoding="utf-8").strip()
-    return text or None
 
 
 def _api_headers(bvid: str) -> dict[str, str]:

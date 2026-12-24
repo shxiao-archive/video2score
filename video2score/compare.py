@@ -354,7 +354,7 @@ def compare_xml(ours_path: Path, answer_path: Path) -> XmlComparison:
         result.keys[1] += 1
         result.keys[0] += (our_key or 0) == (answer_key or 0)
         result.meters[1] += 1
-        result.meters[0] += our_meter == answer_meter
+        result.meters[0] += repr(our_meter) == repr(answer_meter)  # 按印的分子分母比：6/8 和 3/4 一样长，但不是一个拍号
         wanted, found = _mark_positions(measure), _mark_positions(other)
         for name in _MARK_NAMES:
             a, b = wanted.get(name, []), found.get(name, [])

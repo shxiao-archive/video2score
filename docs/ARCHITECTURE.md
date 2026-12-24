@@ -27,7 +27,7 @@ layout / header            --> 统一线距、拉齐行宽，输出 score.pdf
 gpfile / engrave           --> 导出 .gp / .gpx / .gp5，经 alphaTab 导出排版 PDF
 ```
 
-找小节（`MeasureFinder.scan`）用 2 个线程先算后面几帧，按原顺序收：黑底白字的方向猜错了就当场重算，结果和逐帧算的逐字节一样。清洗（`run._clean_slots`）用最多 4 个线程并行清洗并按原顺序收集（`clean` 改用排序取中位数，不再依赖非线程安全的 `warnings.catch_warnings`），结果与串行逐字节一致。
+找小节（`MeasureFinder.scan`）用 2 个线程先算后面几帧，按原顺序收：黑底白字的方向猜错了就当场重算，结果和逐帧算的逐字节一样。清洗（`run._clean_slots`）用最多 4 个线程并行清洗并按原顺序收集（`clean` 改用排序取中位数，不再依赖非线程安全的 `warnings.catch_warnings`），结果与串行逐字节一致。导入 `measures` 时设两个进程级开关：线程切换间隔 0.5 毫秒（默认 5 毫秒，主线程老在等），OpenCV 只用 1 个线程（图小，多线程大半空转，还和上面的线程抢核）；只影响快慢，不影响结果。
 
 `tab`、`rhythm`、`tabscore` 三个模块按职责分到子模块（见 SPECIFICATION 2.2），原模块照旧导出全部名字，`from video2score.tab import ...` 等写法不用改。
 
@@ -128,4 +128,6 @@ python -m video2score export --job <job_id> --to gp,gpx,gp5,pdf [--out <输出�
 python -m unittest discover -s tests
 python -m video2score.bench
 python -m video2score bench-pdf [--rerun] [--jobs=N] [--pdf]
+python -m video2score bench-pdf --rerun --jobs=6 --against <基线.json>   # 和基线逐首比，有退步返回非零
+python -m video2score bench-pdf --snapshot <作业目录> --out <基线.json>  # 拿已有作业存一份基线
 ```

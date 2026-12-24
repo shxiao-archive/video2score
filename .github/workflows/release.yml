@@ -19,6 +19,12 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
+      # 包名用 __version__，自动更新按标签拼包名去找：两者不一致，用户就收不到更新。
+      - name: 核对标签和版本号
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: python -c "import os, sys, video2score as v; tag = os.environ['GITHUB_REF_NAME']; sys.exit(None if tag == 'v' + v.__version__ else f'标签 {tag} 和 video2score/__init__.py 的版本 {v.__version__} 不一致')"
+        env:
+          PYTHONIOENCODING: utf-8
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
@@ -45,7 +51,14 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*.zip
-          generate_release_notes: true
+      # 重跑时 Release 已经在了：补传并覆盖附件。上次传到一半断了会留下草稿，所以最后再公开一次。
+      - name: 发布
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"; then
+            gh release upload "$GITHUB_REF_NAME" dist/*.zip --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$GITHUB_REF_NAME" --draft=false --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$GITHUB_REF_NAME" dist/*.zip --verify-tag --generate-notes --repo "$GITHUB_REPOSITORY"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}

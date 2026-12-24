@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import subprocess
+from pathlib import Path
 
 from video2score.fetch import _UA, COOKIE_PATH
+
+log = logging.getLogger("video2score")
 
 _GENERATE = (
     "https://passport.bilibili.com/x/passport-login/web/qrcode/generate"
@@ -53,16 +58,36 @@ def poll_once(qrcode_key: str) -> str:
         if "SESSDATA" not in cookie:
             raise RuntimeError("登录成功但没有 SESSDATA，请重新扫码。")
         COOKIE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        COOKIE_PATH.touch()
+        _restrict(COOKIE_PATH)  # 先收紧再写内容：中间没有别人能读到的空档
         COOKIE_PATH.write_text(cookie + "\n", encoding="utf-8")
-        os.chmod(COOKIE_PATH, 0o600)  # 登录信息只给本人读（mac 上默认别的用户也能读）
         return LOGGED_IN
     if code == 86038:
         return EXPIRED
     return SCANNED if code == 86090 else WAITING
 
 
+def _restrict(path: Path) -> None:
+    """登录信息只给本人读（默认同一台电脑的别的用户也能读）。"""
+    if os.name != "nt":
+        os.chmod(path, 0o600)
+        return
+    # Windows 上 chmod 不改访问权限（ACL），文件照样继承文件夹的，要用 icacls。
+    try:
+        user = f"{os.environ['USERDOMAIN']}\\{os.environ['USERNAME']}"
+        subprocess.run(
+            ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:F"],
+            check=True, capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except (KeyError, OSError, subprocess.SubprocessError) as exc:  # 收不紧也不能让登录失败
+        log.warning("登录信息文件的权限没收紧：%r", exc)
+
+
 def logged_in() -> bool:
-    return COOKIE_PATH.is_file() and "SESSDATA" in COOKIE_PATH.read_text(encoding="utf-8")
+    try:
+        return "SESSDATA" in COOKIE_PATH.read_text(encoding="utf-8")
+    except OSError:  # 没登录过，或者是这台电脑的别的用户登录的（读不了）
+        return False
 
 
 def logout() -> None:

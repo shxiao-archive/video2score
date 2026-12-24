@@ -82,7 +82,7 @@ class _LoadedMeasure:
 
 @dataclass
 class MeasureFacts:
-    """Phase 1（看图）提取出的单小节结构事实，供 Phase 2（assemble_score 纯推理）使用，不再碰图片。"""
+    """Phase 1（看图）提取出的单小节结构事实，供 Phase 2（assemble_score）使用。"""
 
     multirest_digits: list[np.ndarray] = field(default_factory=list)
     multirest_cut: bool = False

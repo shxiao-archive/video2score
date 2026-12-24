@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from video2score.issues import normalize_entry
-from video2score.jobs import load_manifest, save_manifest
+from video2score.jobs import load_manifest, replace_text, save_manifest
 from video2score.paths import JOBS_DIR, TRASH_DIR, UPLOADS_DIR
 
 # 作业目录名：年月日-时分秒-4 位十六进制。jobs/ 下以 _ 开头的是测试集、回收站这类，不是作业。
@@ -102,6 +102,7 @@ def detail(job_id: str) -> dict[str, Any]:
     data["issue_list"] = _attach_neighbors(path, issues(path))
     data["info"] = score_summary(path, manifest)
     data["layout"] = (manifest.get("sampling") or {}).get("mode", {}).get("layout")
+    data["tempo_override"] = manifest.get("tempo_override")
     return data
 
 
@@ -184,7 +185,7 @@ def rename(job_id: str, title: str, artist: str) -> dict[str, Any]:
         from video2score.run import score_info
 
         _retitle(xml, *score_info(manifest)[:2])
-    save_manifest(path, manifest)
+    save_manifest(path, manifest, strict=manifest.get("status") != "running")  # 没跑完的也能改名
     return summary(path, manifest)
 
 
@@ -219,21 +220,19 @@ def _retitle(xml: Path, title: str, artist: str) -> None:
         ident.remove(creator)
         if not len(ident):
             root.remove(ident)
-    temp = xml.with_name(xml.name + ".tmp")
-    temp.write_text(head + ET.tostring(root, encoding="unicode") + "\n", encoding="utf-8")
-    temp.replace(xml)
+    replace_text(xml, head + ET.tostring(root, encoding="unicode") + "\n")
 
 
 _REVIEW_FILE = "review_state.json"
 
 
 def _review_key(entry: dict[str, Any]) -> str:
-    """稳定的核对勾选键：按小节图路径（或全曲位置）+ 提醒类别组合，不按会变的小节号；出现新类别提醒时自动回到未核对。"""
+    """稳定的核对勾选键：按小节图路径（或全曲位置）+ 提醒类别组合，不按会变的小节号；出现新类别提醒时自动回到未核对。
+    没有时间的整首提醒带上文字：同一类可以有好几条（缺第 3 小节、缺第 9 小节）。"""
     codes = ",".join(sorted({str(item.get("code") or "other") for item in entry.get("items") or []}))
     if entry.get("scope") == "song" or entry.get("number") is None:
         sec = entry.get("seconds")
-        suffix = f"|{sec}" if isinstance(sec, (int, float)) else ""
-        return f"song|{codes}{suffix}"
+        return f"song|{codes}|{sec if isinstance(sec, (int, float)) else ' '.join(entry.get('issues') or [])[:200]}"
     anchor = entry.get("image") or f"bar:{entry.get('number')}"
     return f"{anchor}|{codes}"
 
@@ -260,10 +259,7 @@ def set_reviewed(job_id: str, key: str, checked: bool) -> dict[str, Any]:
         state.add(key)
     else:
         state.discard(key)
-    target = path / _REVIEW_FILE
-    temp = target.with_suffix(".json.tmp")
-    temp.write_text(json.dumps({"checked": sorted(state)}, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-    os.replace(temp, target)
+    replace_text(path / _REVIEW_FILE, json.dumps({"checked": sorted(state)}, ensure_ascii=False, indent=1) + "\n")
     remaining = sum(not item["minor"] and not item["checked"] for item in issues(path))
     return {"key": key, "checked": key in state, "remaining": remaining}
 
@@ -308,10 +304,9 @@ def _attach_neighbors(path: Path, items: list[dict[str, Any]]) -> list[dict[str,
 
 def issues(path: Path) -> list[dict[str, Any]]:
     """有问题的小节：tab_issues.json（带小节图与结构化字段）；旧作业缺少字段或只有 tab_issues.txt 时自动补齐。"""
-    listed = path / "tab_issues.json"
-    if listed.is_file():
-        found = json.loads(listed.read_text(encoding="utf-8"))
-    else:
+    try:
+        found = json.loads((path / "tab_issues.json").read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):  # 旧作业没有；写坏了的也退回读 txt，别让整首从列表里消失
         text = path / "tab_issues.txt"
         if not text.is_file():
             return []
@@ -379,7 +374,10 @@ def remove(job_id: str, move_upload: bool = False) -> Path:
     target = _to_trash(path, path.name)
     if upload is not None:
         (target / "upload").mkdir()
-        shutil.move(str(upload), str(target / "upload" / upload.name))
+        try:
+            upload.rename(target / "upload" / upload.name)
+        except OSError:  # 视频正开着：留在 uploads/，作业照样删
+            (target / "upload").rmdir()
     return target
 
 
@@ -391,7 +389,11 @@ def _to_trash(path: Path, name: str) -> Path:
     while target.exists():
         target = TRASH_DIR / f"{name}-{suffix}"
         suffix += 1
-    shutil.move(str(path), str(target))
+    # 整个改名，不用 shutil.move：里面有文件正开着时它会改成复制再删，删到一半停下。
+    try:
+        path.rename(target)
+    except PermissionError as exc:
+        raise PermissionError("有文件正被别的程序打开（比如 PDF 阅读器），请关掉再试。") from exc
     return target
 
 

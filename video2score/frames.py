@@ -19,6 +19,17 @@ class Frame:
     rgb: np.ndarray
 
 
+def _grab(capture: cv2.VideoCapture, fps: float, expected: int) -> int | None:
+    """往后走一帧，返回它的帧号；没有了返回 None。
+
+    帧号按时间戳折算。固定帧率时就是数出来的第几帧（差 1 帧以内是取整，照数的算）；手机、录屏的可变帧率视频，
+    数出来的帧号除以平均帧率不是真的时间。有的格式没有时间戳（一直是 0），照数的算。"""
+    if not capture.grab():
+        return None
+    stamp = int(round(capture.get(cv2.CAP_PROP_POS_MSEC) / 1000.0 * fps))
+    return stamp if stamp > 0 and abs(stamp - expected) > 1 else expected
+
+
 def iter_frames(
     video_path: Path,
     *,
@@ -34,19 +45,19 @@ def iter_frames(
     step = max(1, int(round(sample_every * fps)))
     start_frame = max(0, int(start_sec * fps))
     end_frame = None if end_sec is None else int(end_sec * fps)
-    index = 0
+    due = start_frame
     yielded = False
     try:
-        while end_frame is None or index < end_frame:
-            if index >= start_frame and (index - start_frame) % step == 0:
-                ok, bgr = capture.read()
+        index = _grab(capture, fps, 0)
+        while index is not None and (end_frame is None or index < end_frame):
+            if index >= due:
+                ok, bgr = capture.retrieve()
                 if not ok:
                     break
                 yielded = True
                 yield Frame(index, index / fps, cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
-            elif not capture.grab():
-                break
-            index += 1
+                due = index + step - (index - start_frame) % step
+            index = _grab(capture, fps, index + 1)
     finally:
         capture.release()
     if not yielded:
@@ -58,12 +69,21 @@ def frames_between(video_path: Path, first: int, stop: int) -> Iterator[Frame]:
     capture = cv2.VideoCapture(str(video_path))
     fps = float(capture.get(cv2.CAP_PROP_FPS) or 0) or 10.0
     try:
-        capture.set(cv2.CAP_PROP_POS_FRAMES, first)
-        for index in range(first, stop):
-            ok, bgr = capture.read()
-            if not ok:
+        # OpenCV 跳到关键帧后按帧数往前数，可变帧率时会数过头：过了就往前多跳一些再来。
+        target = first
+        for _ in range(6):
+            capture.set(cv2.CAP_PROP_POS_FRAMES, target)
+            index = _grab(capture, fps, target)
+            if target == 0 or (index is not None and index <= first):
                 break
-            yield Frame(index, index / fps, cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+            target = max(0, target - 2 * (index - first if index is not None else 300))
+        while index is not None and index < stop:
+            if index >= first:
+                ok, bgr = capture.retrieve()
+                if not ok:
+                    break
+                yield Frame(index, index / fps, cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+            index = _grab(capture, fps, index + 1) if index + 1 < stop else None
     finally:
         capture.release()
 

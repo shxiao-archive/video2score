@@ -57,6 +57,8 @@ def score_measures(measures: list[RefMeasure]) -> list[ScoreMeasure]:
                 signature=measure.meter,
                 new_meter=measure.meter is not None,
                 fifths=measure.key,
+                repeat_start=measure.repeat_start,
+                repeat_times=measure.repeat_times,
             )
         )
         if measure.count > 1:
@@ -76,12 +78,20 @@ def write_score(
     tempo_override: int | None = None,
 ) -> tuple[list[ScoreMeasure], int | None]:
     """写 MusicXML，返回写进去的小节和速度（没印就是 None）。"""
-    measures = read_reference(pdf)
+    measures = read_reference(pdf, expand=False)
     if not measures:
         raise RuntimeError("PDF 里没有读到小节。")
     tempo = tempo_override or next((measure.tempo for measure in measures if measure.tempo), None)
     marks = Marks(tuning=measures[0].tuning, key=measures[0].key, tempo=round(tempo) if tempo else None)
     scored = score_measures(measures)
+    current = None
+    for measure, score in zip(measures, scored):
+        # shortcut: MusicXML 和 GP 只写开头一个速度，要写中途变速时给 ScoreMeasure 加速度。
+        if current and measure.tempo and measure.tempo != current:
+            score.issues.append(f"这里印着速度 {measure.tempo:g}，只写了开头的速度，请自己改")
+        current = measure.tempo or current
+        if measure.ending:
+            score.issues.append("上方印着房子记号（1.、2. 各走各的结尾），没写进谱里，请核对")
     if marks.tuning is None:
         # 没印调弦（MuseScore 默认不印；GP 只在非标准调弦时印）：拿五线谱的音高核对品位推出来，推不出就是标准调弦。
         marks.tuning = tuning_from_heads(scored, marks)

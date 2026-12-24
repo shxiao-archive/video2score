@@ -36,7 +36,7 @@ function h(tag, attrs = {}, ...children) {
     else if (name === "class") element.className = value;
     else element.setAttribute(name, value === true ? "" : value);
   }
-  for (const child of children.flat()) {
+  for (const child of children.flat(Infinity)) {
     if (child === undefined || child === null || child === false) continue;
     element.append(child instanceof Node ? child : document.createTextNode(String(child)));
   }
@@ -299,6 +299,7 @@ async function openDetail(id) {
     job.link ? h("p", { class: "small" }, "出处：", h("a", { href: job.link, target: "_blank", rel: "noreferrer" }, job.credit || job.link)) : null,
     job.error ? h("p", { class: "error" }, job.error) : null,
     job.info.length ? h("dl", { class: "info" }, job.info.map(([name, value]) => [h("dt", {}, name), h("dd", {}, value)])) : null,
+    job.tempo_override && job.reread === null ? tempoForm(job.id, job.tempo_override) : null,
     h("div", { class: "rename" },
       h("label", {}, "曲名", titleInput),
       h("label", {}, "原唱", artistInput),
@@ -386,33 +387,17 @@ function issueItem(job, item, onToggle) {
         item.checked = res.checked;
         card.classList.toggle("checked", item.checked);
         if (onToggle) onToggle();
-        refreshJobs();
+        const listed = allJobs.find((other) => other.id === id);  // 只改这一首的数，不重取整个列表（几百首时要等半秒多）
+        if (listed) listed.issues = res.remaining;
+        renderJobs();
       },
     }),
     "已核对") : null;
 
   const hasTempoIssue = (item.items || []).some((entry) => entry.code === "tempo_estimated" || entry.code === "tempo_missing");
-  let tempoForm = null;
-  if (hasTempoIssue && job.reread === null) {
-    const match = (item.issues[0] || "").match(/估成\s*(\d+)/);
-    const input = h("input", { type: "number", min: 20, max: 320, step: 1, value: match ? match[1] : "", placeholder: "BPM", class: "tempo-input" });
-    tempoForm = h("div", { class: "tempo-fix" },
-      h("span", { class: "muted small" }, "手动修正速度："),
-      input,
-      h("button", {
-        class: "small",
-        onclick: () => guarded(async () => {
-          const bpm = Number(input.value);
-          if (!Number.isInteger(bpm) || bpm < 20 || bpm > 320) throw new Error("速度请填 20 到 320 之间的整数。");
-          await api(`jobs/${id}/tempo`, { json: { tempo: bpm } });
-          toast("已保存速度并加入重新识别队列");
-          $("#detail").close();
-          refreshState();
-        }),
-      }, "保存并重读"));
-  }
+  const tempo = hasTempoIssue && job.reread === null ? tempoForm(id, ((item.issues[0] || "").match(/估成\s*(\d+)/) || [])[1]) : null;
 
-  card.append(
+  card.append(...[
     h("div", { class: "issue-head" },
       h("strong", {}, item.number ? `第 ${item.number} 小节` : "全曲"),
       item.severity === "error" && !item.minor ? h("span", { class: "tag bad" }, "严重") : null,
@@ -421,10 +406,29 @@ function issueItem(job, item, onToggle) {
       neighborBtn,
       checkControl),
     h("ul", {}, item.issues.map((text) => h("li", {}, text))),
-    tempoForm,
+    tempo,
     neighborStrip,
-    image);
+    image,
+  ].filter(Boolean));  // append(null) 会写出“null”三个字
   return card;
+}
+
+function tempoForm(id, value) {
+  const input = h("input", { type: "number", min: 20, max: 320, step: 1, value: value || "", placeholder: "BPM", class: "tempo-input" });
+  return h("div", { class: "tempo-fix" },
+    h("span", { class: "muted small" }, "手动修正速度："),
+    input,
+    h("button", {
+      class: "small",
+      onclick: () => guarded(async () => {
+        const bpm = Number(input.value);
+        if (!Number.isInteger(bpm) || bpm < 20 || bpm > 320) throw new Error("速度请填 20 到 320 之间的整数。");
+        await api(`jobs/${id}/tempo`, { json: { tempo: bpm } });
+        toast("已保存速度并加入重新识别队列");
+        $("#detail").close();
+        refreshState();
+      }),
+    }, "保存并重读"));
 }
 
 async function rename(job, title, artist) {

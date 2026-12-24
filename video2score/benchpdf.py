@@ -132,6 +132,10 @@ def main(argv: list[str] | None = None) -> int:
     out_path = _flag_value(args, "--out")
     wanted = set(positional)
 
+    if exact and not against:
+        print("--exact 要和 --against <基线.json> 或 --diff 一起用。", file=sys.stderr)
+        return 2
+
     if "--pdf" in args:
         return _pdf_bench(wanted)
 
@@ -160,6 +164,7 @@ def main(argv: list[str] | None = None) -> int:
         "mode": mode,
         "rerun": rerun,
         "workers": workers,
+        "wanted": sorted(wanted),
         "songs": {},
     }
     if workers == 1:
@@ -205,7 +210,8 @@ def main(argv: list[str] | None = None) -> int:
     written = _write_metrics(metrics, Path(out_path) if out_path else None)
     if against:
         return _print_comparison(Path(against), written, exact=exact)
-    return 0
+    # 没有基线可比：至少每首都得跑成，曲名打错（一首都没有）也算失败。
+    return 0 if songs and all(song.get("status") == "ok" for song in metrics["songs"].values()) else 1
 
 
 def _init_worker(jobs_dir: str, test_dir: str) -> None:
@@ -363,6 +369,18 @@ def _one(
                     "extra": list(core.extra),
                 }
             )
+            if xml:
+                hit, _miss, false = result.repeats
+                ours_tempo, answer_tempo = result.tempo
+                metrics["marks"] = {
+                    "调号对的小节": result.keys[0],
+                    "拍号对的小节": result.meters[0],
+                    "反复线对的": hit,
+                    "多出的反复线": -false,
+                    "调弦对": int(result.tuning[0] == result.tuning[1]),
+                    "速度对": int(ours_tempo == answer_tempo or None not in (ours_tempo, answer_tempo) and abs(ours_tempo - answer_tempo) <= 2),
+                    "写了几行谱": sum(ours for ours, _answer in direct.roles.values()),
+                }
             if direct is not None:
                 metrics["differing"] = list(direct.differing)
                 metrics["absent"] = list(direct.absent)
@@ -448,6 +466,8 @@ def compare_snapshots(base: dict[str, Any], current: dict[str, Any], *, exact: b
     """逐首对比两份基准快照，返回变化明细和是否退步。"""
     base_songs: dict[str, Any] = base.get("songs") or {}
     curr_songs: dict[str, Any] = current.get("songs") or {}
+    if current.get("wanted"):  # 只跑了指定的几首：基线里别的歌不算缺
+        base_songs = {name: song for name, song in base_songs.items() if name in current["wanted"]}
     only_base = sorted(set(base_songs) - set(curr_songs))
     only_curr = sorted(set(curr_songs) - set(base_songs))
     common = sorted(set(base_songs) & set(curr_songs))
@@ -473,7 +493,7 @@ def compare_snapshots(base: dict[str, Any], current: dict[str, Any], *, exact: b
                 if new_err:
                     regressed.append(name)
             else:
-                same += 1
+                changed.append({"song": name, "reasons": [f"两边都出错，没比：{new.get('error')}"], "regressed": False})
             continue
 
         totals["all_exact"][0] += int(old.get("all_exact") or 0)
@@ -516,6 +536,13 @@ def compare_snapshots(base: dict[str, Any], current: dict[str, Any], *, exact: b
             reasons.append(part)
 
         count_ups: list[str] = []
+        old_marks, new_marks = old.get("marks") or {}, new.get("marks") or {}
+        for key in old_marks:  # 每一项都是越大越好；旧基线没记的不比
+            ov, nv = old_marks[key], new_marks.get(key, 0)
+            if nv != ov:
+                reasons.append(f"{key} {abs(ov)}→{abs(nv)}")
+                is_regressed = is_regressed or nv < ov
+
         old_counts = old.get("xml_counts") or {}
         new_counts = new.get("xml_counts") or {}
         for role in sorted(set(old_counts) | set(new_counts)):
@@ -536,10 +563,9 @@ def compare_snapshots(base: dict[str, Any], current: dict[str, Any], *, exact: b
             reasons.append(f"提醒 {old.get('issues_count')}→{new.get('issues_count')}" + ("（文字有变）" if old.get("issues_sha256") != new.get("issues_sha256") else ""))
             if exact:
                 is_regressed = True
-        if old.get("musicxml_sha256") and new.get("musicxml_sha256") and old.get("musicxml_sha256") != new.get("musicxml_sha256"):
-            if exact:
-                reasons.append("score.musicxml 字节有变")
-                is_regressed = True
+        if exact and (not new.get("musicxml_sha256") or old.get("musicxml_sha256") != new.get("musicxml_sha256")):
+            reasons.append("score.musicxml 字节有变" if old.get("musicxml_sha256") and new.get("musicxml_sha256") else "score.musicxml 没有可比的")
+            is_regressed = True
         if exact and old.get("measures_sha256") and new.get("measures_sha256") and old.get("measures_sha256") != new.get("measures_sha256"):
             reasons.append("measures/*.png 字节有变")
             is_regressed = True
@@ -582,7 +608,10 @@ def _print_comparison(base_path: Path, current_path: Path, *, exact: bool = Fals
         f"提醒行 {t['issues'][0]}→{t['issues'][1]}",
         flush=True,
     )
-    return 1 if diff["regressed"] else 0
+    if not diff["common"]:
+        print("一首都没比到：检查曲名、作业目录和基线。", flush=True)
+        return 2
+    return 1 if diff["regressed"] or diff["only_base"] else 0
 
 
 def _peak_memory() -> int | None:
