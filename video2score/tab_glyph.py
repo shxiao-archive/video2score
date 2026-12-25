@@ -29,6 +29,8 @@ class TabStaff:
 
     lines: tuple[float, ...]
     spacing: float
+    # 这首谱的字号：字块的大小按它量。0 是和弦距差不多，按弦距量；粗体大字比弦距高出两成以上时是字高（见 _large_digits）。
+    size: float = 0.0
 
     @property
     def top(self) -> float:
@@ -158,14 +160,17 @@ def _render(path: object, characters: str) -> list[tuple[str, np.ndarray]]:
     return rendered
 
 
-def _glyphs(region: np.ndarray, lines: list[float], spacing: float) -> list[_Glyph]:
-    """弦线附近、像一个字那么大的墨迹块。"""
-    ink = (region >= 110).astype(np.uint8)
-    # 先抹符干和小节线：比 1.1 个线距长的竖线（数字的竖笔没这么长）。
-    # 要在抹弦线之前做：这时符干还是穿过弦线的一整条；弦线抹掉后它断成几小截，就抹不干净了。
-    tall = max(9, int(round(1.1 * spacing)))
-    stems = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, tall)))
-    # 只在弦线那几行里抹掉长横线。数字的横笔若和弦线连成一片，也只丢这两三行，下面再拼回去。
+def _glyph_region(image: np.ndarray, staff: TabStaff) -> tuple[np.ndarray, list[float], float]:
+    """读品位的那一条（黑底白字），各弦在里面的 y，和量字块用的字号。"""
+    size = max(staff.spacing, staff.size)
+    margin = size if staff.size else 0.8 * size  # 大字外面再套一个圈（二分、全音符）有 1.6 个字高
+    y0 = max(0, int(staff.top - margin))
+    y1 = min(image.shape[0], int(staff.bottom + margin) + 1)
+    return (255 - image[y0:y1]).astype(np.uint8), [line - y0 for line in staff.lines], size
+
+
+def _string_bands(ink: np.ndarray, lines: list[float], spacing: float) -> tuple[np.ndarray, np.ndarray, int]:
+    """(长横线, 弦线那几行, 弦线上下各几行)。只在弦线那几行里抹长横线：数字的横笔若和弦线连成一片，也只丢这两三行。"""
     length = max(9, int(round(1.2 * spacing)))
     long_runs = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (length, 1)))
     band = np.zeros_like(ink)
@@ -173,7 +178,44 @@ def _glyphs(region: np.ndarray, lines: list[float], spacing: float) -> list[_Gly
     for line in lines:
         row = int(round(line))
         band[max(0, row - reach) : row + reach + 1] = 1
-    _keep_brackets(stems, cv2.subtract(ink, long_runs & band), spacing)
+    return long_runs, band, reach
+
+
+def _large_digits(measures: list[tuple[np.ndarray, TabStaff, tuple[int, int] | None]]) -> float:
+    """有的谱品位是粗体大字，比弦距高出两成到七成：竖笔够得上符干的长度，会被当成符干抹掉。返回字高是弦距的几倍，不是大字返回 0。
+    数单独成块、正压在一根弦上、比弦距高的字，平均每小节够一个才算；开头的 TAB 谱号（三个字母叠在一列）不数。"""
+    found: list[float] = []
+    for image, staff, _bars in measures:
+        spacing = staff.spacing
+        region, lines, _size = _glyph_region(image, TabStaff(staff.lines, spacing))
+        ink = (region >= 110).astype(np.uint8)
+        long_runs, band, _reach = _string_bands(ink, lines, spacing)
+        _count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(cv2.subtract(ink, long_runs & band), connectivity=8)
+        big = [
+            (int(x), int(x + w), h / spacing)
+            for x, y, w, h, area in stats[1:]
+            if 1.2 * spacing <= h <= 1.7 * spacing
+            and 0.35 * h <= w <= 0.8 * h
+            and area >= 0.3 * w * h
+            and min(abs(y + h / 2.0 - line) for line in lines) <= 0.25 * spacing
+        ]
+        found += [h for x0, x1, h in big if sum(a < x1 and x0 < b for a, b, _h in big) == 1]
+    return float(np.median(found)) if found and len(found) >= len(measures) else 0.0
+
+
+def _glyphs(region: np.ndarray, lines: list[float], spacing: float, size: float = 0.0) -> list[_Glyph]:
+    """弦线附近、像一个字那么大的墨迹块。size 是字号（TabStaff.size），比弦距小就按弦距。"""
+    size = max(size, spacing)
+    ink = (region >= 110).astype(np.uint8)
+    if size > spacing:
+        ink = _without_rings(ink, lines, size)
+    # 先抹符干和小节线：比 1.1 个字号长的竖线（数字的竖笔没这么长）。
+    # 要在抹弦线之前做：这时符干还是穿过弦线的一整条；弦线抹掉后它断成几小截，就抹不干净了。
+    tall = max(9, int(round(1.1 * size)))
+    stems = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, tall)))
+    # 弦线抹断的字下面再拼回去。
+    long_runs, band, reach = _string_bands(ink, lines, spacing)
+    _keep_brackets(stems, cv2.subtract(ink, long_runs & band), size)
     # 竖线穿过弦线的那一点也属于弦线，留着，免得把弦线切断。
     without_stems = cv2.subtract(ink, stems)
     cleaned = cv2.subtract(without_stems, long_runs & band)
@@ -183,17 +225,17 @@ def _glyphs(region: np.ndarray, lines: list[float], spacing: float) -> list[_Gly
         x, y, width, height, area = (int(value) for value in stats[index])
         # 小碎块先留着：抹线切下来的一小截字尾，要拼回去。
         # 圈起来的数字（GP 的二分、全音符）连着后面的延音弧，会比一个字宽不少，也先留着。
-        circle_like = 1.0 * spacing <= height and width <= 1.35 * height
-        if width > (1.6 if circle_like else 1.3) * spacing and height <= 1.8 * spacing:
+        circle_like = 1.0 * size <= height and width <= 1.35 * height
+        if width > (1.6 if circle_like else 1.3) * size and height <= 1.8 * size:
             # 圈起来的数字后面拖着一条长延音弧（⑤⌣⌣(5)），抹线后下半圈和弧连成一长条：
             # 截下最左边一截留着（圈在左边），能和上半圈拼回去；右边的弧不要。
             # 滑音斜线把两边的数字连成一长条时，右端也有一个字那么高（弧和斜线的末端没有）：右边一截也留着；
             # 左端不到一个字高的（斜线从那头起），只留右边。
-            keep = int(round(1.25 * spacing))
+            keep = int(round(1.25 * size))
             block = labels[y : y + height, x : x + width] == index
-            digit = int(round(0.6 * spacing))
+            digit = int(round(0.6 * size))
             left_tall, right_tall = (
-                _end_height(cleaned, band, y, y + height, start, start + digit) >= 0.7 * spacing for start in (x, x + width - digit)
+                _end_height(cleaned, band, y, y + height, start, start + digit) >= 0.7 * size for start in (x, x + width - digit)
             )
             spans = [(0, keep)] if left_tall or not right_tall else []
             if right_tall:
@@ -204,24 +246,25 @@ def _glyphs(region: np.ndarray, lines: list[float], spacing: float) -> list[_Gly
                 if rows.size:
                     pieces.append(_Glyph(x + start, y + int(rows[0]), x + end, y + int(rows[-1]) + 1, part[rows[0] : rows[-1] + 1]))
             continue
-        if area < 2 or width > (1.6 if circle_like else 1.3) * spacing or height > 1.8 * spacing:
+        if area < 2 or width > (1.6 if circle_like else 1.3) * size or height > 1.8 * size:
             continue
         pieces.append(_Glyph(x, y, x + width, y + height, labels[y : y + height, x : x + width] == index))
-    glyphs = [part for glyph in _rejoin(pieces, ink, reach, spacing, band, 1.3 * spacing) for part in _open_circle(glyph, spacing, ink)]
+    glyphs = [part for glyph in _rejoin(pieces, ink, reach, spacing, band, 1.3 * size, 0.85 * size if size > spacing else None) for part in _open_circle(glyph, size, ink)]
     glyphs = _distinct([glyph for glyph in glyphs if int(glyph.mask.sum()) >= 4])
     # 已经端正压在一根弦上的括号是完整的：再往外够，弦距窄时会把旁边那根弦的一截接上来，变得有两个字高。
+    # 字比弦距高的谱，上下两头本来就快挨着旁边的弦，数字也一样。
     glyphs = [
-        glyph if glyph.width < 0.45 * glyph.height and _on_string(glyph, lines, spacing) is not None else _through_line(glyph, ink, band)
+        glyph if (size > spacing or glyph.width < 0.45 * glyph.height) and _on_string(glyph, lines, spacing) is not None else _through_line(glyph, ink, band)
         for glyph in glyphs
     ]
     kept: list[_Glyph] = []
     for glyph in glyphs:
         # 太宽的块多半是数字的底边连上了旁边的弦线（12 的 2），先剪掉两端只在线上的部分。
-        if glyph.width > 1.1 * spacing:
+        if glyph.width > 1.1 * size:
             glyph = _trim_line_stubs(glyph, lines, reach, force=True)
         glyph.trimmed = _trim_line_stubs(glyph, lines, reach)
         # 括号比数字高，放到 1.7 个线距。比一个字宽的（"0/" 这种数字粘着斜线）也留着，读的时候再拆。
-        if not 0.40 * spacing <= glyph.height <= 1.7 * spacing or glyph.width > 1.6 * spacing:
+        if not 0.40 * size <= glyph.height <= 1.7 * size or glyph.width > 1.6 * size:
             continue
         centre = (glyph.y0 + glyph.y1) / 2.0
         string = int(np.argmin([abs(centre - line) for line in lines]))
@@ -230,6 +273,36 @@ def _glyphs(region: np.ndarray, lines: list[float], spacing: float) -> list[_Gly
         glyph.string = string
         kept.append(glyph)
     return kept
+
+
+def _without_rings(ink: np.ndarray, lines: list[float], size: float) -> np.ndarray:
+    """大字外面的圈（二分、全音符）比弦距大得多，抹弦线后断成几道弧，_open_circle 拼不出整圈：先在原图上找出来抹掉，留下里面的字。
+    圈是一道细线画的正圆，圆心在弦上、半径 0.65～0.95 个字号：一圈九成以上有墨，再往外一点大半是白的。"""
+    height, width = ink.shape
+    angles = np.linspace(0.0, 2.0 * np.pi, 72, endpoint=False)
+    columns = np.arange(width)[:, None]
+    near = cv2.dilate(ink, np.ones((3, 3), np.uint8))
+    outer = max(3, int(round(0.15 * size)))
+
+    def covered(image: np.ndarray, line: float, radius: float) -> np.ndarray:
+        """圆心在弦上每一列时，圆周上有墨的比例。伸出图外的算没有墨。"""
+        ys = np.round(line + radius * np.sin(angles)).astype(int)
+        xs = np.round(columns + radius * np.cos(angles)).astype(int)
+        inside = (ys >= 0) & (ys < height) & (xs >= 0) & (xs < width)
+        return (image[np.clip(ys, 0, height - 1), np.clip(xs, 0, width - 1)].astype(bool) & inside).mean(axis=1)
+
+    result = ink.copy()
+    ys, xs = np.mgrid[0:height, 0:width]
+    for line in lines:
+        radii = np.arange(0.65 * size, 0.95 * size, 1.0)
+        cover = np.stack([covered(near, line, radius) for radius in radii])
+        cover[np.stack([covered(ink, line, radius + outer) for radius in radii]) > 0.4] = 0.0
+        while cover.max() >= 0.9:
+            index, column = np.unravel_index(int(cover.argmax()), cover.shape)
+            distance = np.hypot(ys - line, xs - column)
+            result[np.abs(distance - radii[index]) <= max(2.5, 0.1 * size)] = 0
+            cover[:, max(0, column - int(size)) : column + int(size)] = 0.0
+    return result
 
 
 def _end_height(cleaned: np.ndarray, band: np.ndarray, y0: int, y1: int, x0: int, x1: int) -> int:
@@ -256,7 +329,8 @@ def _keep_brackets(stems: np.ndarray, ink: np.ndarray, spacing: float) -> None:
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(ink, connectivity=8)
     for index in range(1, count):
         x, y, width, height, area = (int(value) for value in stats[index])
-        bracket = height <= 1.4 * spacing and 1.8 * area / height <= width <= 0.5 * spacing
+        # 只有两个像素宽的是符干，边上粘着一两点。
+        bracket = height <= 1.4 * spacing and max(3, 1.8 * area / height) <= width <= 0.5 * spacing
         digit = height <= 1.2 * spacing and 0.5 * spacing < width <= 0.9 * spacing
         # 顶着上下沿的是截短的符干（线脚上还粘着一点弦线，显得有笔画两倍宽），不是括号。
         inside = 0 < y and y + height < ink.shape[0]
@@ -443,10 +517,12 @@ def _rejoin(
     spacing: float,
     band: np.ndarray,
     max_width: float | None = None,
+    whole: float | None = None,
 ) -> list[_Glyph]:
     """被抹线切成上下两截的字拼回去：左右大半重叠、中间隔着的正好是抹掉的弦线那几行。
 
     隔着的不是弦线（比如底弦数字和它下面的符干碎块），不拼。比一个字还宽的块（圈）不拼。
+    whole：字比弦距大的谱，数字的下沿挨着下一根弦，弦那边就是符干抹剩的碎点：自己有这么高、又正压在弦上的字不再拼。
     """
     line_rows = band[:, 0].astype(bool)
     on = np.flatnonzero(line_rows)
@@ -459,6 +535,8 @@ def _rejoin(
             for j in range(i + 1, len(pieces)):
                 lower = pieces[j]
                 if max_width is not None and max(upper.width, lower.width) > max_width:
+                    continue
+                if whole is not None and any(piece.height >= whole and _on_string(piece, centres, spacing) is not None for piece in (upper, lower)):
                     continue
                 gap = lower.y0 - upper.y1
                 # 外框可以有些重叠：9 的圈和尾巴、圈起来的数字被切开后，两块的外框上下交错。
@@ -600,15 +678,16 @@ def adapted_tab_bank(
     同一首曲子的品位数字字体、字号都一样，同一个数字的字形几乎一模一样。
     通用模板对某个字体分不清（MuseScore 的 9 和 0 只差 0.01），但按"排他"原则就能分开：
     把握大的类先占住自己的数字；把握小的类取第一个没被别的类（形状不同的类）占住的数字。
+    字号也是整首一起量：记在各小节的 TabStaff.size 上，后面 read_frets 照它量字块。
     """
     bank = bank or tab_bank()
     canvases: list[np.ndarray] = []
+    large = _large_digits(measures)
     for image, staff, bars in measures:
         spacing = staff.spacing
-        y0 = max(0, int(staff.top - 0.8 * spacing))
-        y1 = min(image.shape[0], int(staff.bottom + 0.8 * spacing) + 1)
-        region = (255 - image[y0:y1]).astype(np.uint8)
-        for glyph in _glyphs(region, [line - y0 for line in staff.lines], spacing):
+        staff.size = large * spacing
+        region, lines, size = _glyph_region(image, staff)
+        for glyph in _glyphs(region, lines, spacing, size):
             if bars is not None and any(glyph.x0 - 0.35 * spacing <= bar <= glyph.x1 + 0.35 * spacing for bar in bars):
                 continue
             # 窄的是 1、括号，不参与：它们本来就好认。

@@ -18,9 +18,9 @@ from video2score.ocr import _font_paths, fit_gray
 # 下面这些名字搬到了子模块；这里照样导出，原来的导入路径都还能用。
 from video2score.tab_glyph import (  # noqa: F401
     _CLEAR_MARGIN, _EXTRA, _TWIN, MIN_MARGIN, MIN_SCORE, _Glyph, Bank, FretNote, Onset, TabStaff,
-    _chamfer_decide, _circle_digit, _claim, _cluster, _columns, _digit_scores, _distinct, _end_height, _glyphs, _keep_brackets,
-    _longest_run, _on_string, _open_circle, _ranked, _rejoin, _render, _shifted_corr,
-    _tab_bank_from_fonts, _through_line, _trim_line_stubs, _union, _unit_rows, _widen,
+    _chamfer_decide, _circle_digit, _claim, _cluster, _columns, _digit_scores, _distinct, _end_height, _glyph_region, _glyphs, _keep_brackets,
+    _large_digits, _longest_run, _on_string, _open_circle, _ranked, _rejoin, _render, _shifted_corr,
+    _string_bands, _tab_bank_from_fonts, _through_line, _trim_line_stubs, _union, _unit_rows, _widen, _without_rings,
     adapted_tab_bank, classify, tab_bank,
 )
 from video2score.tab_segment import (  # noqa: F401
@@ -73,11 +73,8 @@ def read_frets(
     """找出压在弦线上的数字。image 是白底黑字的灰度小节图，bars 是左右小节线的横坐标。"""
     bank = bank or tab_bank()
     spacing = staff.spacing
-    y0 = max(0, int(staff.top - 0.8 * spacing))
-    y1 = min(image.shape[0], int(staff.bottom + 0.8 * spacing) + 1)
-    region = (255 - image[y0:y1]).astype(np.uint8)
-    lines = [line - y0 for line in staff.lines]
-    glyphs = _glyphs(region, lines, spacing)
+    region, lines, size = _glyph_region(image, staff)
+    glyphs = _glyphs(region, lines, spacing, size)
     if bars is not None:
         # 小节线抹掉后在弦线之间留下的小竖截，紧贴着小节线，会被认成 1。
         reach = 0.35 * spacing
@@ -94,12 +91,12 @@ def read_frets(
     rows = [_join_slash(sorted((glyph for glyph in glyphs if glyph.string == string), key=lambda glyph: glyph.x0), tall) for string in range(staff.strings)]
     heights = [glyph.height for glyph in glyphs if not 0 <= glyph.string < staff.strings] + [glyph.height for row in rows for glyph in row]
     # 比弦距高出三成以上的不是字（休止符、弧线被弦线切下的一截），字少的小节里会把字高拉高：有一个字那么高的块就只看它们。
-    typical = _digit_height([height for height in heights if 0.6 * spacing <= height <= 1.3 * spacing] or heights, spacing)
+    typical = _digit_height([height for height in heights if 0.6 * size <= height <= 1.3 * size] or heights, size)
     notes: list[FretNote] = []
     for string, row in enumerate(rows):
         found: list[FretNote] = []
         lone: list[tuple[_Glyph, str]] = []
-        for group in _groups(row, typical, region, lines[string]):
+        for group in _groups(row, typical, region, lines[string], bool(staff.size)):
             read = _read_group(group, region, string, bank, typical)
             # 没有数字、只有一两块方向一致的斜笔（斜线常被弦线切成上下两半）：一道单独的斜线。
             slashes = [_lone_slash(glyph, region, bank, typical) for glyph in group] if not read and len(group) <= 2 else []
@@ -129,21 +126,23 @@ def read_frets(
             or (not ordered[-1].legato and not ordered[-1].dead and _flat_slash(image, staff, ordered[-1].string, int(bars[-1] - 2 * spacing), bars[-1] - 2) is not None)
         ):
             _exit_slide(image, staff, ordered[-1], bars[-1])
-        notes.extend(found)
+        # 印在 TAB 里的四分休止、符干头和大字差不多高，会被勉强认成 1 或 7（0.6 出头）；大字的真 1、7 都在 0.8 以上。
+        notes.extend(note for note in found if not (staff.size and note.fret in (1, 7) and note.score < 0.7))
     return sorted(notes, key=lambda note: (note.x, note.string))
 
 
-def _groups(row: list[_Glyph], typical: float, region: np.ndarray, line: float) -> list[list[_Glyph]]:
+def _groups(row: list[_Glyph], typical: float, region: np.ndarray, line: float, large: bool = False) -> list[list[_Glyph]]:
     """同一根弦上左右紧挨着的几个字是一个品位（10、12、17），括号也并进来。
     等宽字体的 1 很窄、两边留白多，按边量显得隔得远：中心距不到 1.15 个字高、中间又看不到弦线（一个数垫着一整块白底）的也算紧挨着。
-    中心按字身量：2 后面粘着的一截平斜线不算。"""
+    中心按字身量：2 后面粘着的一截平斜线不算。
+    large：字比弦距大的谱（TabStaff.size），挨着的两个音边上也只隔三四成字高，要中心距不到 0.8 个字高才算一个数（两位数实测 0.6～0.7，挨着的两个音 0.9 以上）。"""
     groups: list[list[_Glyph]] = []
     for glyph in row:
         if groups:
             last = groups[-1][-1]
-            near = glyph.x0 - last.x1 <= 0.55 * typical
+            near = glyph.x0 - last.x1 <= 0.55 * typical and not (large and glyph.x0 + glyph.x1 - last.x0 - last.x1 > 1.6 * typical)
             left, right = (_without_tails(item, typical) or item for item in (last, glyph))
-            if not near and min(last.width, glyph.width) <= 0.35 * typical and (right.x0 + right.x1 - left.x0 - left.x1) / 2.0 <= 1.15 * typical:
+            if not near and not large and min(last.width, glyph.width) <= 0.35 * typical and (right.x0 + right.x1 - left.x0 - left.x1) / 2.0 <= 1.15 * typical:
                 row_y = int(round(line))
                 near = bool((region[max(0, row_y - 2) : row_y + 3, last.x1 + 1 : glyph.x0 - 1].max(axis=0) < 60).mean() > 0.7)
             if near:

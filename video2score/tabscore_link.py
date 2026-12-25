@@ -389,6 +389,9 @@ def _pair(
             match = None
         if match is not None:
             remaining.remove(match)
+            if event.small and leads(match):
+                placed.append((match.x, ScoreNote(Fraction(0), frets=list(match.notes), kind="eighth", grace=True)))
+                continue
         frets_found = match.notes if match is not None else _from_reserve(reserve or [], event.x, spacing)
         if (
             match is not None

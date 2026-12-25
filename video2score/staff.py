@@ -49,6 +49,8 @@ class System:
     bars: tuple[int, ...]
     # 当边界用的谱面框右沿（谱行在框外接着）。贴着它的那一格是截断的，见 _with_line_ends。
     edge: int | None = None
+    # 画面下沿只露出这一行的上半截：staves 是按完整的行补齐的，下面几条线在画面外（measures._cut_row）。
+    clipped: bool = False
 
     @property
     def top(self) -> float:

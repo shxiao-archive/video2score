@@ -11,7 +11,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 from xml.sax.saxutils import escape
 
 import cv2
@@ -21,7 +21,9 @@ from video2score.images import read_gray
 from video2score.header import key_signature
 from video2score.inkcheck import tab_digit_ink
 from video2score.measures import ABOVE_OVERLAP
-from video2score.rhythm import BASE, Event, dashed_stem_event, fermatas, has_accidental, link_added, read_staff_rhythm, staff5, stem_event, whole_event
+from video2score.rhythm import (
+    BASE, Event, _without_staff_lines, dashed_stem_event, fermatas, has_accidental, link_added, read_staff_rhythm, staff5, stem_event, whole_event,
+)
 from video2score.tab import (
     Bank,
     FretNote,
@@ -90,6 +92,8 @@ class MeasureFacts:
     has_multirest: bool = False
     simile: int = 0
     has_tab_ink: bool = False
+    # 行首的谱头固定盖在画面左边，盖住了这一小节的开头。
+    covered: bool = False
 
 
 def _clean_measure_view(image: np.ndarray, record: dict, left: int | None = None, right: int | None = None):
@@ -242,7 +246,7 @@ def _extract_facts(
                 span = time_signature((255 - clean >= 110).astype(np.uint8), tab, bars, start=check_start)[1]
                 check_start = span[1] if span is not None else check_start
             tab_ink = bool(tab_digit_ink(clean, geo, check_start, (measure.repeat_start, bool(measure.repeat_times))))
-        facts.append(MeasureFacts(digits, cut, has_rest, simile, tab_ink))
+        facts.append(MeasureFacts(digits, cut, has_rest, simile, tab_ink, start is not None and _sticky_clef(item) is not None))
     return facts
 
 
@@ -267,6 +271,10 @@ def assemble_score(
         if trace is not None:
             trace(stage, measures)
 
+    for measure, fact in zip(measures, facts):
+        if fact.has_multirest:
+            # 粗横杠、大号数字会被认成音：合并休止格里没有音，先清掉，免得去连线、按符头补品位。
+            measure.notes, measure.meter = [], Fraction(0)
     _link_ties(measures)
     record("link_ties")
     # 滑音与弧线强顺序组：不可任意调换。
@@ -280,7 +288,7 @@ def assemble_score(
     record("merge_slurs")
     _link_bends(measures)
     record("link_bends")
-    _settle_meters(measures)
+    _settle_meters(measures, [fact.covered for fact in facts])
     record("settle_meters")
     if marks.key_guessed and opening is not None:
         marks.key, marks.key_guessed = opening, False
@@ -341,7 +349,12 @@ def read_job(
         images = [image for image in images if image is not None]
         clean = read_gray(job_dir / record["image"]) if record.get("raw") else None
         loaded.append(_LoadedMeasure(record, images, tab_staff(record), staff5(record), clean))
-    loaded = _cut_merged(loaded)
+    loaded = [
+        replace(item, images=[_without_cursor(image, item.staff, item.tab, item.record["bars"]) for image in item.images], clean=_without_cursor(item.clean, item.staff, item.tab, item.record["bars"]) if item.clean is not None else None)
+        if item.staff is not None and item.tab is not None
+        else item
+        for item in _cut_merged(loaded)
+    ]
     library = [item.record for item in loaded]
     starts = _content_starts(loaded)
     thick = _upscaled(job_dir)
@@ -488,6 +501,54 @@ def _upscaled(job_dir: Path) -> bool:
     return float(mode.get("scale", 1.0)) > 1.0
 
 
+def _without_cursor(image: np.ndarray, staff, tab, bars: Sequence[int]) -> np.ndarray:
+    """播放光标（同一列上贯穿五线谱、又贯穿 TAB，上下都伸出一截的竖线；只有一两帧原图时投票去不掉）压着音：
+    按两边的邻列补回去，明显比光标黑的像素是底下的符头、数字，留着。小节线、符干都不会上下都伸出谱表。"""
+    dark = 255 - image.astype(np.int16)
+    above = slice(max(0, int(staff.top - 1.5 * staff.spacing)), max(0, int(staff.top - 0.5 * staff.spacing)))
+    rows = np.r_[above.start : int(staff.bottom + 1.5 * staff.spacing), int(tab.top - 0.5 * tab.spacing) : int(tab.bottom + 0.5 * tab.spacing)]
+    full = (dark[rows[rows < len(dark)]] >= 110).all(axis=0)
+    margin = int(round(0.5 * staff.spacing))
+    full[: int(bars[0]) + margin] = full[int(bars[-1]) - margin :] = False
+    edges = np.flatnonzero(np.diff(np.concatenate(([0], full.astype(np.int8), [0]))))
+    for first, end in zip(edges[::2], edges[1::2]):
+        if end - first > margin:
+            continue
+        # 光标两边各有一两列半深的边，各列深浅不一样。
+        x0, x1 = first - 2, end + 2
+        level = np.median(dark[above, x0:x1], axis=0)
+        beside = np.minimum(dark[:, x0 - 1], dark[:, min(x1, dark.shape[1] - 1)])[:, None]
+        patch = dark[:, x0:x1]
+        patch[:] = np.where(patch > level + 25, patch, np.minimum(patch, beside))
+    return (255 - dark).astype(image.dtype) if len(edges) else image
+
+
+def _flag_tail(images: list[np.ndarray], tab, fret: FretNote) -> bool:
+    """第一弦上的数字其实是 TAB 上方节奏符尾的尖：真的数字骑在弦上，弦下面还有半个字；符尾的尖整个在弦上方，弦从它底下连着过去。"""
+    line = tab.lines[0]
+    rows = slice(int(round(line + 0.12 * tab.spacing)), int(round(line + 0.35 * tab.spacing)) + 1)
+    return fret.string == 1 and sum(bool(((255 - image[rows, fret.left : fret.right + 1]) >= 110).any()) for image in images) * 2 < len(images)
+
+
+def _right_paren(fret: FretNote, frets: list[FretNote], spacing: float) -> bool:
+    """带括号的数字右边，同一根弦上不到一个线距又冒出来的 1：是它的右括号。"""
+    return fret.fret == 1 and not fret.dead and any(other.paren and other.string == fret.string and 0 < fret.x - other.x <= spacing for other in frets)
+
+
+def _printed_rest(image: np.ndarray, staff, tab, x: float) -> bool:
+    """有的软件在 TAB 上也印休止符，八分休止像个 7：同一列上 TAB 里有和五线谱上休止符一模一样的字形，就不是品位。"""
+    spacing = staff.spacing
+    ink = (255 - image) >= 110
+    wide = int(round(0.7 * spacing))
+    x0, y0 = int(round(x)) - wide, int(round(staff.lines[1] - 0.6 * spacing))
+    glyph = _without_staff_lines(ink, list(staff.lines), spacing)[y0 : int(round(staff.lines[3] + 0.8 * spacing)), max(0, x0) : x0 + 2 * wide]
+    region = _without_staff_lines(ink, list(tab.lines), tab.spacing)[int(tab.top - 0.5 * tab.spacing) : int(tab.bottom + 0.5 * tab.spacing), max(0, x0 - 4) : x0 + 2 * wide + 4]
+    if not glyph.any() or glyph.shape[0] > region.shape[0] or glyph.shape[1] > region.shape[1]:
+        return False
+    # 一样的字形相关度在 0.8 以上，数字和休止符不到 0.5。
+    return float(cv2.matchTemplate(region.astype(np.float32), glyph.astype(np.float32), cv2.TM_CCOEFF_NORMED).max()) >= 0.7
+
+
 def _voted_stem(frames: list[np.ndarray], staff, bars: tuple[int, int], x: float, limit: tuple[float, float]) -> Event | None:
     """参考帧（第一张）上有符干时每帧都量，取多数帧的读法：背景里的暗影只在一两帧里压着符尾，时值和符头高度都会量错。一样多时信符杠符尾少的
     （影子只会添墨），还一样信参考帧。"""
@@ -534,6 +595,8 @@ def _read_measure(
         mark_arcs(clean, tab, frets, bars=(bars[0], bars[-1]))
     letters = [bass_attacks(frame, tab, (bars[0], bars[-1])) for frame in images + ([clean] if clean is not None and clean.shape == image.shape else [])]
     legato_letters(frets, letters, tab.spacing)
+    if staff is not None:
+        frets = [fret for fret in frets if not _flag_tail(images, tab, fret) and not _right_paren(fret, frets, tab.spacing)]
     groups = onsets(frets, tab.spacing)
     if staff is None:
         # 纯 TAB（Guitar Pro 那种）：节奏记号画在 TAB 下面。
@@ -603,6 +666,8 @@ def _read_measure(
     # 清洗图也当一帧读：只有一两帧原图时，原图上被背景盖住的音清洗图上常常是好的。
     frames = images + ([clean] if clean is not None and clean.shape == image.shape else [])
     results = [read_staff_rhythm(frame, staff, bars, limit=limit, thick=thick, reach=reach) for frame in frames]
+    rests = [event.x for event in results[0] if event.rest and event.duration < Fraction(1, 2)]
+    groups = [group for group in groups if not any(abs(x - group.x) <= 0.5 * tab.spacing and _printed_rest(image, staff, tab, x) for x in rests)]
     # 跳音的小点、重音记号、X 形符头按帧投票：背景里的碎块、连线的尖头只在一两帧里像个孤立的小点。重音取多数帧认出的那种。
     for attribute, absent in (("staccato", False), ("accent", None), ("x_head", False)):
         marked = [[(event.x, getattr(event, attribute)) for event in found if getattr(event, attribute)] for found in results]
@@ -805,16 +870,37 @@ def _content_starts(loaded: list[_LoadedMeasure]) -> list[int | None]:
         header = extract_header([_clean_measure_view(image, record) for record, image in usable[:3]])
     except (IndexError, ValueError):
         header = None
-    if header is None:
-        return [None] * len(loaded)
     starts: list[int | None] = []
     for item in loaded:
+        if header is None:
+            starts.append(None)
+            continue
         image = item.clean if item.clean is not None else (item.images[0] if item.images else None)
         try:
             starts.append(content_start(_clean_measure_view(image, item.record), header) if image is not None else None)
         except (IndexError, ValueError):
             starts.append(None)
-    return starts
+    if starts and starts[0] is None and sum(start is not None for start in starts) == 1:
+        # 只有切出行首那一段的那一格自己对得上，又不是第一格：切出来的不是谱头，是小节开头的音。
+        starts = [None] * len(starts)
+    return [start if start is not None else _sticky_clef(item) for start, item in zip(starts, loaded)]
+
+
+def _sticky_clef(item: _LoadedMeasure) -> int | None:
+    """行首的谱头固定盖在画面左边时，翻页后第一小节从它底下露出来：格子里头还有一条连着五线谱和 TAB 的竖线，后面跟着谱号。
+    返回谱号结束的列。左边线本身就是这条竖线的是普通的行首，不归这里管。"""
+    from video2score.header import _clef_end
+
+    image, staff, tab = item.clean if item.clean is not None else (item.images[0] if item.images else None), item.staff, item.tab
+    if image is None or staff is None or tab is None:
+        return None
+    left, right = int(item.record["bars"][0]), int(item.record["bars"][-1])
+    x0 = left + int(round(0.5 * staff.spacing))
+    band = (255 - image[int(staff.top) : int(tab.bottom), x0 : left + int(4 * staff.spacing)]) >= 110
+    whole = np.flatnonzero(band.mean(axis=0) >= 0.97) if band.size else np.array([], int)
+    end = _clef_end(image, list(staff.lines), staff.spacing, x0 + int(whole[-1]), right) if whole.size else None
+    # 谱号右边还有两个点；后面的音，中心离谱号总有大半个线距。更近的是被谱头盖得只剩一条边的数字。
+    return end + int(round(0.8 * staff.spacing)) if end is not None else None
 
 
 def _cut_merged(loaded: list[_LoadedMeasure]) -> list[_LoadedMeasure]:

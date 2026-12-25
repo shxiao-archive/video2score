@@ -312,7 +312,7 @@ def key_signature(image: np.ndarray, lines: list[float], spacing: float, x0: int
     - 降号是一道竖笔，下端往上 0.8 个线距是它的位置（圆肚的中间），右下方要有圆肚；
     - 一串还原号是取消旧调号，返回 0 个升降号；后面又跟着新调号的不认；
     - 最后一个后面空出半个线距以上（小节里临时升降号后面紧挨着音符）；谱线残留的一两行墨不算。
-    同一道竖笔被谱线断成上下两截的，先接回一根。
+    同一道竖笔被谱线断成上下两截的，先接回一根。照这样认不出的，再按粗体的大降号认一遍（_tall_flats）。
     """
     top = int(max(0, lines[0] - 2.0 * spacing))
     bottom = int(min(image.shape[0], lines[-1] + 2.0 * spacing))
@@ -342,7 +342,7 @@ def key_signature(image: np.ndarray, lines: list[float], spacing: float, x0: int
         else:
             merged.append(item)
     found = merged
-    clef = _clef_end(image, lines, spacing, x0, x1)
+    clef = printed_clef = _clef_end(image, lines, spacing, x0, x1)
     ink_full = image[top:bottom, x0:x1] < 200
     if clef is not None and found and found[0][0] - start <= 1.5 * spacing:
         # 小节线后面（或者谱号被裁在画面外时画面边上）的一串升降号、还原号挨得近，会连成又宽又高的一块，看着像谱号。
@@ -353,18 +353,17 @@ def key_signature(image: np.ndarray, lines: list[float], spacing: float, x0: int
     if clef is not None:
         start = max(start, float(clef - x0))
         found = [item for item in found if item[0] >= start]
-    # 谱号后面第一个升降号可以离得远些（有的谱空出近两个线距）；小节线后面紧挨着的才算，免得把音符当调号。
-    if not found or found[0][0] - start > (2.5 if clef is not None else 1.5) * spacing:
-        return None
-    chain = _chain(found, spacing)
-    ink = (image[int(lines[0]) : int(lines[-1]) + 1, x0:x1] < 128).astype(np.uint8)
-    ink = cv2.subtract(ink, cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, max(5, int(round(1.5 * spacing)))), np.uint8)))
+    symbols = (image[top:bottom, x0:x1] < 128).astype(np.uint8)
+    symbols = cv2.subtract(symbols, cv2.morphologyEx(symbols, cv2.MORPH_OPEN, np.ones((1, max(5, int(round(1.5 * spacing)))), np.uint8)))
+    ink = symbols[int(lines[0]) - top : int(lines[-1]) + 1 - top]
 
     def clear_after(right: int) -> bool:
         # 谱线抹不干净会留一两行残墨；后面紧挨着的音符是竖着好几行的墨。
         window = ink[:, right + 2 : right + 2 + int(round(0.5 * spacing))]
         return window.size > 0 and window.any(axis=1).sum() <= 2
 
+    # 谱号后面第一个升降号可以离得远些（有的谱空出近两个线距）；小节线后面紧挨着的才算，免得把音符当调号。
+    chain = _chain(found, spacing) if found and found[0][0] - start <= (2.5 if clef is not None else 1.5) * spacing else []
     sharps = _sharps(chain, spacing, bass)
     if sharps:
         count_sharps, right = sharps
@@ -378,7 +377,35 @@ def key_signature(image: np.ndarray, lines: list[float], spacing: float, x0: int
     cancelled = _naturals(chain, spacing, bass)
     if cancelled is not None and clear_after(cancelled):
         return 0, x0 + cancelled
+    if printed_clef is not None:
+        tall = _tall_flats(sorted(tuple(int(value) for value in item[:4]) for item in stats[1:]), symbols, printed_clef - x0, lines[0] - top, spacing, bass)
+        if tall and clear_after(tall[1]):
+            return -tall[0], x0 + tall[1]
     return None
+
+
+def _tall_flats(strokes: list[tuple[int, int, int, int]], ink: np.ndarray, start: int, first: float, spacing: float, bass: bool) -> tuple[int, int] | None:
+    """粗体手写风格的一串大降号：竖笔高近三个半线距（一般的降号两个半，再高的是小节线），圆肚也大，右边粗得像另一道竖笔。
+    位置看圆肚的上下正中，不按竖笔下端推。两个以上才认：单独一道这么高的竖笔是音符的符干。
+    strokes 是各道竖笔 (x, y, 宽, 高)，start 是谱号右端，第一条谱线在 ink 的第 first 行。返回 (个数, 右端)。"""
+    steps = _FLAT_STEPS[bass]
+    count = right = 0
+    last = start
+    for x, y, w, h in strokes:
+        if x < start or not 3.2 * spacing <= h <= 3.75 * spacing or w > 0.35 * spacing:
+            continue
+        if x - last > (1.4 if count else 2.5) * spacing or count >= len(steps):
+            break
+        # 圆肚：竖笔下面大半截右边的墨，从上到下连着。
+        low = y + h - int(round(2.4 * spacing))
+        rows = np.flatnonzero(ink[max(0, low) : y + h, x + w + 1 : x + w + 1 + int(round(0.4 * spacing))].sum(axis=1) >= 2)
+        if rows.size < 1.2 * spacing:
+            break
+        middle = (max(0, low) + (rows[0] + rows[-1]) / 2.0 - first) / spacing
+        if abs(middle - steps[count]) > 0.35:
+            break
+        count, last, right = count + 1, x, x + w + int(round(0.8 * spacing))
+    return (count, right) if count >= 2 else None
 
 
 def _chain(found: list[tuple[int, float, float]], spacing: float) -> list[tuple[int, float, float]]:

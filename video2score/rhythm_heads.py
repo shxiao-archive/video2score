@@ -32,11 +32,13 @@ def _noteheads(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int, s
         count, _labels, stats, centroids = cv2.connectedComponentsWithStats(solid, connectivity=8)
         for index in range(1, count):
             x, y, width, height, area = (int(value) for value in stats[index])
-            # 谱外的符头紧挨着加线时连着那一道加线，高出一道线的粗细。
-            if not 0.8 * spacing <= width <= 1.7 * spacing or not 0.5 * spacing <= height <= 1.3 * spacing:
+            # 谱外的符头紧挨着加线时连着那一道加线，高出一道线的粗细；间里的符头上下各连着一道发虚的谱线，再高一点（1.33 个线距）。
+            if not 0.8 * spacing <= width <= 1.7 * spacing or not 0.5 * spacing <= height <= 1.35 * spacing:
                 continue
             cx, cy = float(centroids[index][0]), float(centroids[index][1])
             if cx <= left_bar + 0.5 * spacing or cx >= right_bar - 0.3 * spacing:
+                continue
+            if _accidental_box(ink, cx, cy, spacing):
                 continue
             # 补的要是饱满的椭圆：符尾根部那一坨是三角形，只占外框六成。
             if source is rest or (area >= 0.68 * width * height and not any(abs(cx - hx) < spacing and abs(cy - hy) < spacing for hx, hy, _h in heads)):
@@ -59,15 +61,67 @@ def _noteheads(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int, s
             continue
         if cx <= left_bar + 0.5 * spacing or cx >= right_bar - 0.3 * spacing:
             continue
+        if _accidental_box(ink, cx, cy, spacing):
+            continue
         heads.append((cx, cy, True))
     return sorted(heads)
 
 
-def _small_head(ink: np.ndarray, stem: tuple[int, int, int], spacing: float) -> bool:
+def _accidental_box(ink: np.ndarray, cx: float, cy: float, spacing: float) -> bool:
+    """还原号中间的方框填上洞像空心符头，它的粗横挨着谱线时又像实心的：左竖往上、右竖往下都细细地伸出去一大截，加起来 2 个线距以上。
+    真的符头只有一根符干，朝上在右、朝下在左，正好相反；背景里的粗笔画伸出去的部分不细。"""
+    row, x = int(round(cy)), int(round(cx))
+    near, far = int(round(0.15 * spacing)), int(round(0.6 * spacing))
+    if x < far or not 0 <= row < ink.shape[0]:
+        return False
+
+    def run(line: np.ndarray) -> int:
+        return int(np.argmin(np.append(line, 0)))
+
+    def reach(half: np.ndarray, columns: range) -> int:
+        """half 从符头中心那一行往外：这几列里连着的墨最长有多长；0.5~0.9 个线距外没有一行是细细一道的不算。"""
+        best = 0
+        for column in columns:
+            beyond = half[int(0.5 * spacing) : int(0.9 * spacing) + 1]
+            if min((run(line[column::-1]) + run(line[column:]) - 1 for line in beyond if line[column]), default=spacing) <= 0.35 * spacing:
+                best = max(best, run(half[:, column]))
+        return best
+
+    up = reach(ink[: row + 1][::-1], range(x - far, x - near + 1))
+    down = reach(ink[row:], range(x + near, min(ink.shape[1], x + far + 1)))
+    return min(up, down) >= 0.7 * spacing and up + down >= 2.0 * spacing
+
+
+def _without_foreign_dots(ink: np.ndarray, heads: list[tuple[float, float, bool]], lines: Sequence[float], right_bar: int, spacing: float) -> np.ndarray:
+    """抹掉不是附点的小圆点，免得隔壁的音把它数成附点：正对着某个符头上方或下方的是那个音的跳音点；
+    紧挨右边小节线、上下对称夹着中线的两个是反复记号的。"""
+    _count, labels, stats, centroids = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
+    small = [
+        index
+        for index in range(1, len(stats))
+        if 0.15 * spacing <= max(stats[index, cv2.CC_STAT_WIDTH], stats[index, cv2.CC_STAT_HEIGHT]) <= 0.55 * spacing
+    ]
+
+    def foreign(index: int) -> bool:
+        x, y = centroids[index]
+        if any(abs(x - hx) <= 0.3 * spacing and 0.7 * spacing <= abs(y - hy) <= 1.6 * spacing for hx, hy, _hollow in heads):
+            return True
+        return 0 <= right_bar - x <= 1.5 * spacing and any(
+            abs(centroids[other][0] - x) <= 0.15 * spacing
+            and 0.7 * spacing <= abs(centroids[other][1] - y) <= 1.3 * spacing
+            and abs((centroids[other][1] + y) / 2.0 - lines[2]) <= 0.2 * spacing
+            for other in small
+        )
+
+    unwanted = [index for index in small if foreign(index)]
+    return ink & ~np.isin(labels, unwanted) if unwanted else ink
+
+
+def _small_head(ink: np.ndarray, stem: tuple[int, int, int], spacing: float, widest: float = 1.0) -> bool:
     """符干下端左边挂着小一号的实心符头（宽不到 1 个线距、高不到 0.8 个；正常的约 1.3 宽、1 高）：装饰音。
     紧挨着符头上面那半个线距里符干是细细一道：四分休止下面的弯钩也这么大，但上面连着粗的锯齿。
     符头贴着符干、占满外框近八成（椭圆）：X 形闷音符头压在加线上，交叉处也糊成这么大一团，但只占六成多，离符干还有一道缝。
-    ink 是没抹谱线的原图：压在线上的符头抹线后会从中间切开。装饰音的符干总是朝上。"""
+    ink 是没抹谱线的原图：压在线上的符头抹线后会从中间切开。装饰音的符干一般朝上；朝下的把图转半圈再量。widest：最宽几个线距。"""
     x, _y0, y1 = stem
     left, top = max(0, int(x - 1.8 * spacing)), max(0, int(y1 - 1.2 * spacing))
     patch = ink[top : int(y1 + 0.8 * spacing) + 1, left : int(x + 0.6 * spacing) + 1].astype(np.uint8)
@@ -77,7 +131,7 @@ def _small_head(ink: np.ndarray, stem: tuple[int, int, int], spacing: float) -> 
     for index in range(1, count):
         px, py, width, height, area = (int(value) for value in stats[index])
         if (
-            0.55 * spacing <= width <= 1.0 * spacing
+            0.55 * spacing <= width <= widest * spacing
             and 0.4 * spacing <= height <= 0.8 * spacing
             and area >= 0.7 * width * height
             and -0.25 * spacing <= x - (left + px + width) <= max(1, 0.1 * spacing)
@@ -184,13 +238,14 @@ def _hollow_heads_on_stems(
         inward, step = (0.4, 0.05) if thick else (0.2, 0.1)
         below = max(inward, 0.3)
         for side, end, shifts in ((1, y0, np.arange(-0.3, inward + 0.01, step)), (-1, y1, np.arange(-below, 0.31, step))):
-            for dx in np.arange(0.4, 0.8, step):
+            # 有的字体符头窄一点，中心离符干只有 0.3 个线距：这么近时别的笔画（拍号数字）也容易凑成环，符干够长、环更像才算。
+            for dx in np.arange(0.3 if y1 - y0 >= 2.5 * spacing else 0.4, 0.8, step):
                 for dy in shifts:
                     cx, cy = x + side * dx * spacing, end + dy * spacing
                     score = _ring_score(ink, grown, line_rows, cx, cy, spacing, floor=0.85)
-                    if score is not None and (best is None or score > best[0]):
+                    if score is not None and score >= (0.85 if dx > 0.39 else 0.92) and (best is None or score > best[0]):
                         best = (score, cx, cy)
-        if best is not None and best[0] >= 0.85:
+        if best is not None:
             found.append((best[1], best[2], True))
     return found
 

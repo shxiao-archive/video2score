@@ -2,7 +2,7 @@
 
 - 调弦：乐谱开头截到的那一段（measures/prefix.png）里，每条 TAB 线的高度上最靠右的那个字母（左边竖排的是乐器名）。
   字母按本机字体渲染的模板认，只在离标准调弦两个半音以内挑（Drop D 的最低弦是 D1）。
-- 速度：第一小节上方"♩ = 140"：找到等号（上下两道短横），读它右边那几位数字。
+- 速度：第一小节上方"♩ = 140"：找到等号（上下两道短横），读它右边那几位数字；"♩ = c. 100" 的"约"跳过去。
 """
 
 from __future__ import annotations
@@ -157,6 +157,7 @@ def read_tempo(image: np.ndarray, staff_top: float, spacing: float, bars: tuple[
     if equals is None:
         return None
     right, middle = equals
+    right = _after_circa(stats[1:], right, middle, spacing)
     digits = []
     for index in range(1, count):
         x, y, w, h, _area = (int(value) for value in stats[index])
@@ -199,6 +200,20 @@ def read_tempo(image: np.ndarray, staff_top: float, spacing: float, bars: tuple[
         return None
     value = int(text)
     return value if 20 <= value <= 400 else None
+
+
+def _after_circa(stats: np.ndarray, right: int, middle: float, spacing: float) -> int:
+    """等号和数字之间印着"约"（c. 或 ca.）的，返回句点的右端，从那里往后读数字；没印的原样返回 right。
+    认句点：和右边的数字落在同一条底线上的小点；它左边到等号之间全是矮一截的小写字母，才不是小数点。"""
+    line = sorted((int(x), int(y), int(w), int(h)) for x, y, w, h, _area in stats if right <= x <= right + 5.0 * spacing and abs(y + h / 2 - middle) <= 1.2 * spacing)
+    for index, (x, y, w, h) in enumerate(line[:4]):
+        if index == 0 or index + 1 == len(line) or max(w, h) > 0.5 * spacing:
+            continue
+        tall = line[index + 1][3]
+        level = abs((y + h) - (line[index + 1][1] + tall)) <= 0.15 * spacing
+        if level and h <= 0.4 * tall and all(0.4 * tall < height <= 0.85 * tall for _x, _y, _w, height in line[:index]):
+            return x + w
+    return right
 
 
 def read_repeat_times(left: np.ndarray, right: np.ndarray, tops: tuple[float, float], spacing: float, bars: tuple[int, int]) -> tuple[int, bool] | None:

@@ -413,7 +413,7 @@ def time_signature(
         return None, None
     if found is not None:
         upper, lower = halves(*found)
-        if _stem_half(upper, spacing) or _stem_half(lower, spacing):
+        if _stem_half(upper, spacing) or _stem_half(lower, spacing) or _stem_through(region[:, max(size, found[0] - size) : found[1] + size], middle):
             return None, None
         beats, beat_type = _scored_number(upper, _NUMERATORS), _scored_number(lower, _DENOMINATORS)
         if widen != (size, size) and (beats is None or beat_type is None or min(beats[1], beat_type[1]) < _SURE_NUMBER):
@@ -591,6 +591,13 @@ def _stem_half(mask: np.ndarray, spacing: float) -> bool:
     中线上的八分音符底下（上面）再有个跳音点时，符干连符头像分子、跳音点像分母。粗体数字没有这么长的单独一道细笔。"""
     thin = [np.count_nonzero(np.diff(np.concatenate(([0], row.astype(np.int8), [0]))) == 1) == 1 and row.sum() <= 0.3 * spacing for row in mask]
     return max(_runs(np.array(thin)), default=0) >= 1.2 * spacing
+
+
+def _stem_through(ink: np.ndarray, middle: float) -> bool:
+    """有一列墨从正中一直连到这一条带的上沿或下沿（谱表外 0.8 个线距）：是符干，两半是它的符头、跳音点和符尾。
+    拍号的两个数字各占谱表的半边，不伸出去。"""
+    row = int(round(middle))
+    return bool(ink[row:].all(axis=0).any() or ink[: row + 1].all(axis=0).any())
 
 
 def _read_number(mask: np.ndarray, allowed) -> int | None:

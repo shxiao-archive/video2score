@@ -9,6 +9,8 @@ from collections import Counter
 from copy import deepcopy
 from dataclasses import replace
 from fractions import Fraction
+from typing import Sequence
+
 import numpy as np
 from video2score.issues import classify_issue
 from video2score.tabrhythm import read_multirest
@@ -62,6 +64,10 @@ def _choose(candidates: list[list[tuple[int, ScoreMeasure]]]) -> list[ScoreMeasu
     chosen: list[ScoreMeasure] = []
     # 前面最近印过的拍号：9/8 这种不在"规整拍号"里，但这一段的小节都该是它。
     current: Fraction | None = None
+    # 一个拍号都没读到之前：六成以上的小节都是同一个规整拍号，就拿它比。
+    usual, count = Counter(measure.meter for measure in first).most_common(1)[0] if first else (None, 0)
+    if usual not in _METERS or count < max(3, 0.6 * len(first)):
+        usual = None
     for index, options in enumerate(candidates):
         context = {
             neighbour.meter
@@ -78,10 +84,21 @@ def _choose(candidates: list[list[tuple[int, ScoreMeasure]]]) -> list[ScoreMeasu
         # 只有清洗图读全了。票数最多的读法按拍号修得好（多一个附点、少一个休止这种）就还用它：
         # 少数帧碰巧凑满一小节的读法，内容常常更乱。
         top = max(options, key=lambda item: (item[0], -order[id(item[1])]))[1]
-        fits_first = current is not None and top.meter != current and not _repairable(top, current)
+        target = current if current is not None else usual
+
+        def twin(measure: ScoreMeasure) -> bool:
+            # 音一样多、最多一个音的时值不同：不是凑巧凑满的，是同一小节里某一帧读对了那个音（少数了一道符杠、多认了一个休止）。
+            mine, other = ([note.duration for note in item.notes if not note.rest and not note.grace] for item in (measure, top))
+            return len(mine) == len(other) and sum(a != b for a, b in zip(mine, other)) <= 1
+
+        def fits(measure: ScoreMeasure) -> bool:
+            return measure.meter == target and (not repairable or twin(measure))
+
+        repairable = target is not None and _repairable(top, target)
+        fits_first = target is not None and top.meter != target
         best = max(
             options,
-            key=lambda item: ((item[1].meter in context) if fits_first else 0, item[0], item[1].meter in context, clean(item[1]), -order[id(item[1])]),
+            key=lambda item: (fits(item[1]) if fits_first else 0, item[0], item[1].meter in context, clean(item[1]), -order[id(item[1])]),
         )
         chosen.append(best[1])
     return chosen
@@ -113,12 +130,13 @@ def _meter_outvoted(measures: list[ScoreMeasure], sounding: list[bool], index: i
     return old_count * 2 > len(totals) and new_count * 2 < old_count
 
 
-def _settle_meters(measures: list[ScoreMeasure]) -> None:
+def _settle_meters(measures: list[ScoreMeasure], covered: Sequence[bool] = ()) -> None:
     """每小节的拍号。不足的补休止。
 
     谱上印了拍号（GP 每次换拍号都印）就只在印拍号的小节换；印了但没读出来，用这一小节的时值总和。
     第一个读出来的拍号之前（谱头的拍号常挤在谱号、调号后面没读到），以及一个都没读到时：
     时值总和是规整拍号就用它，否则沿用最常见的拍号。只有休止的小节是整小节休止，不拿它的时值定拍号。
+    covered 标出开头被固定的谱头盖住的小节：少的时值在前面。
     """
     first = next((index for index, measure in enumerate(measures) if measure.signature), len(measures))
     sounding = [any(not note.rest for note in measure.notes) for measure in measures]
@@ -181,7 +199,9 @@ def _settle_meters(measures: list[ScoreMeasure]) -> None:
         elif measure.notes and total < current:
             # 延到下一小节的音一定顶到小节线：缺的时值补在它（连同紧挨在前面的装饰音）前面，补在后面会隔断延音线。
             at = len(measure.notes)
-            if not last.rest and last.frets and last.tie_to_next and last.tuplet is None:
+            if index < len(covered) and covered[index]:
+                at = 0
+            elif not last.rest and last.frets and last.tie_to_next and last.tuplet is None:
                 at -= 1
                 while at > 0 and measure.notes[at - 1].grace:
                     at -= 1

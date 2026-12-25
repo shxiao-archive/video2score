@@ -280,7 +280,7 @@ def rest_bar(dark: np.ndarray, top: int, bottom: int, need: float, thick: float,
             longest.append((row, int(edges[2 * index]), int(edges[2 * index + 1])))
     if len(longest) < thick:
         return False
-    _row, start, end = longest[len(longest) // 2]
+    _row, start, end = min(longest, key=lambda item: item[2] - item[1])  # 压着谱线的那几行会一直连到小节线
     # 从横杠往外，两头这几列里的墨连着伸出去多远。
     side = max(2, int(round(0.3 * spacing)))
     ends = np.concatenate((dark[:, max(0, start - 1) : start + side], dark[:, end - side : end + 1]), axis=1).any(axis=1)

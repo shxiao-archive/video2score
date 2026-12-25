@@ -82,6 +82,10 @@ class Measure:
     above: np.ndarray | None = field(repr=False, default=None)
     # 右边界是谱面框的右沿、不是小节线：这一格被截断了。
     cut: bool = False
+    # 整行被画面下沿截断，只露出上面的五线谱（_cut_row）：只给追踪当参照，自己不出小节。cut 也是 True。
+    clipped: bool = False
+    # 谱带视图里正在弹的那一格（_mark_playing）。
+    playing: bool = False
     # 追踪时读出的小节号和把握（track.Tracker 填写；读不出为 None）。
     number: int | None = None
     number_score: float = 0.0
@@ -119,6 +123,8 @@ class FrameMeasures:
     panel: bool = False
     # 盖着固定谱头、没有别的行时，罩住正在弹的那个音的色框（_beat_box）左边在哪一列。没有是 None。
     beat: float | None = None
+    # 只有一行谱时，竖着贯穿谱线的细彩线在哪几列（_tinted_lines）：播放光标，也可能有彩色的谱头线。
+    tinted_lines: tuple[float, ...] = ()
     # 整页视图里检出或残留但没收进小节的完整谱行数（只用于整首提醒，不改识别结果）。
     uncollected_rows: int = 0
 
@@ -154,6 +160,8 @@ def frame_measures(
         lines = [sum(staff.count for staff in system.staves) for system in systems]
         whole = [index for index, count in enumerate(lines) if count == max(lines)]
         systems = systems[whole[0] : whole[-1] + 1]
+    elif len(systems) > 1:
+        systems[-1] = _cut_row(systems, gray.shape[0])
     if not systems:
         return None
     if page:
@@ -180,6 +188,8 @@ def frame_measures(
         if rows.stop - rows.start >= 2 * spacing:
             pinned = read_pinned(darkness[rows, : int(round(8 * spacing))], spacing)
     uncollected_rows = _uncollected_page_rows(crop, gray, color, systems, measures) if page else 0
+    if not page:
+        _mark_playing(crop, box, measures)
     return FrameMeasures(
         frame=frame,
         box=box,
@@ -189,8 +199,42 @@ def frame_measures(
         pinned=pinned,
         panel=any(edge is not None for edge in panels),
         beat=beat,
+        tinted_lines=tuple(x + box[0] for x in _tinted_lines(tinted, systems[0])) if len(systems) == 1 else (),
         uncollected_rows=uncollected_rows,
     )
+
+
+def _cut_row(systems: list[System], height: int) -> System:
+    """谱带里最后一行只露出上半截（五线谱，或者连五线谱都缺了最下一条线，TAB 在画面外）时，按上面完整的一行补齐谱线，标成 clipped。
+    单独收的话，它是一排没有 TAB 的小节；整行出现以后又收一遍。补齐了，追踪才知道翻过去的是哪一行。"""
+    last = systems[-1]
+    whole = max(systems[:-1], key=lambda system: sum(staff.count for staff in system.staves))
+    first, model = last.staves[0], whole.staves[0]
+    if (
+        whole.kind != "staff+tab"
+        or sum(staff.count for staff in last.staves) >= sum(staff.count for staff in whole.staves)
+        or last.top + whole.bottom - whole.top < height
+        or abs(first.spacing - model.spacing) > 0.1 * model.spacing
+    ):
+        return last
+    down = first.top - model.top
+    staves = tuple(replace(staff, lines=tuple(y + down for y in staff.lines)) for staff in whole.staves)
+    return replace(last, staves=staves, edge=None, clipped=True)
+
+
+def _mark_playing(rgb: np.ndarray, box: tuple[int, int, int, int], measures: list[Measure]) -> None:
+    """整小节罩着一层淡色、标出正在弹的是哪一格：底色和别的格都不一样的那一格，记到 Measure.playing。"""
+    if len(measures) < 3:
+        return
+    paper = []
+    for measure in measures:
+        # 只看五线谱那几行：半截的谱行只露出这些。
+        top, bottom = int(measure.top) - box[1], int(measure.top + 3 * measure.spacing) - box[1]
+        paper.append(np.median(rgb[top:bottom, measure.left - box[0] : measure.right - box[0] : 6].reshape(-1, 3), axis=0))
+    apart = np.abs(np.stack(paper) - np.median(np.stack(paper), axis=0)).max(axis=1)
+    index = int(np.argmax(apart))
+    others = np.delete(apart, index)
+    measures[index].playing = bool(apart[index] >= 12 and others.max() <= 6)
 
 
 class MeasureFinder:
@@ -532,7 +576,8 @@ def _system_measures(
             layout=system.layout,
             lines=tuple(line - top for line in lines),
             darkness=np.zeros((1, 1), np.uint8),
-            cut=right == system.edge,
+            cut=right == system.edge or system.clipped,
+            clipped=system.clipped,
         )
         ox, oy = measure.origin
         width = measure.width + 2 * _MARGIN + 1
@@ -655,6 +700,15 @@ def _beat_box(tinted: np.ndarray | None, system: System) -> np.ndarray | None:
         if system.spacing <= stop - start <= 4.0 * system.spacing:
             veil[max(0, start - 3) : stop + 3] = True
     return veil if veil.any() else None
+
+
+def _tinted_lines(tinted: np.ndarray | None, system: System) -> list[float]:
+    """竖着贯穿谱线、不到半个线距宽的彩线，各在哪一列（中心）。"""
+    if tinted is None or not tinted.any():
+        return []
+    rows = (tinted[int(system.top) : int(np.ceil(system.bottom)) + 1] > 0).mean(axis=0) >= 0.9
+    edges = np.flatnonzero(np.diff(np.concatenate([[0], rows.astype(np.int8), [0]])))
+    return [(int(start) + int(stop)) / 2.0 for start, stop in zip(edges[::2], edges[1::2]) if stop - start <= 0.5 * system.spacing]
 
 
 def _pick_labels(labels: list) -> None:
@@ -1201,7 +1255,9 @@ def _row_span(left: Measure, right: Measure) -> tuple[int, int] | None:
     first = max(left.sig_rows[0], right.sig_rows[0])
     last = min(left.sig_rows[1], right.sig_rows[1], height)
     needed = int(round(_SIGNATURE_SPACING * 3.0))
-    if first > needed or last < height - needed:
+    # 半截的谱行（Measure.clipped）只露出五线谱：谱线那一段看到第四条线就比。
+    clipped = any(getattr(item, "clipped", False) for item in (left, right))
+    if first > needed or last < (2 * needed if clipped else height - needed):
         return None
     return first, last
 

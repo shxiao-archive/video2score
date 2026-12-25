@@ -12,6 +12,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
+import cv2
 import numpy as np
 
 from video2score.measures import Measure, loosely_same, same_measure
@@ -587,8 +588,9 @@ def _drop_redundant(slots: list[Slot], proven: Mapping[int, int | None] = Mappin
         assert before.number is not None and after.number is not None
 
         def alike(index: int) -> bool:
+            # 和它并排露过面的，长得再像也是另一个小节。
             slot = slots[index]
-            return loosely_same(before.latest, slot.latest) or loosely_same(after.latest, slot.latest)
+            return any(loosely_same(end.latest, slot.latest) and not _apart(end, slot) for end in (before, after))
 
         def redundancy(index: int) -> tuple[int, int, int]:
             # 只有被谱面框截断的观测的，是翻页前露了半截的那一份，先去。
@@ -635,7 +637,7 @@ def _leading_surplus(slots: list[Slot], first: int) -> list[int]:
 
 
 def is_multirest(measure: Measure) -> bool:
-    """多小节休止：第一组谱线中间有一道又粗又长的横杠。"""
+    """多小节休止：第一组谱线中间有一道又粗又长的横杠。横杠正压在中线上；四个十六分音符的粗连音横杠也够长，但偏在一边。"""
     from video2score.measures import PAD_ABOVE
 
     count = measure.layout[0][0] if measure.layout else 0
@@ -644,7 +646,10 @@ def is_multirest(measure: Measure) -> bool:
     spacing = measure.spacing
     middle = int(round(PAD_ABOVE * spacing + measure.lines[2]))
     # 粗横杠这几行里，墨迹连续铺开小节宽度的四分之一以上（号数大时小节宽、横杠相对短）。
-    return rest_bar(measure.darkness >= 150, middle - int(spacing), middle + int(spacing) + 1, 0.25 * measure.width, 0.4 * spacing, spacing)
+    return all(
+        rest_bar(measure.darkness >= 150, middle - reach, middle + reach + 1, 0.25 * measure.width, thick * spacing, spacing)
+        for reach, thick in ((int(spacing), 0.4), (int(round(0.4 * spacing)), 0.45))
+    )
 
 
 def _printed_rests(slot: Slot) -> int | None:
@@ -710,6 +715,7 @@ def _merge(slots: list[Slot]) -> tuple[list[Slot], int, int]:
     first: dict[int, tuple[int, Slot]] = {}
     result: list[Slot] = []
     merged = cleared = 0
+    edge = min((item.left for slot in slots for item in slot.observations), default=0)
     for slot in slots:
         if slot.number is None:
             result.append(slot)
@@ -725,6 +731,10 @@ def _merge(slots: list[Slot]) -> tuple[list[Slot], int, int]:
         # 号是唯一的。挨得近、号又读得很准，长相对不上（音符动画、背景）也是同一个小节。
         sure = min(earlier.number_score, slot.number_score) >= _SURE_MERGE
         if near and ((confident and loosely_same(earlier.latest, slot.latest)) or sure):
+            tail, whole = sorted((earlier, slot), key=lambda item: item.latest.left)
+            if not whole.glimpsed and _is_tail(tail.latest, whole.latest, edge):
+                # 和整格的混着清洗，音会洗掉或者错位；按拖影格算，合并时就不要它的画面。
+                tail.glimpsed = True
             earlier.absorb(slot)
             earlier.number_score = max(earlier.number_score, slot.number_score)
             merged += 1
@@ -737,6 +747,22 @@ def _merge(slots: list[Slot]) -> tuple[list[Slot], int, int]:
         cleared += 1
         result.append(slot)
     return result, merged, cleared
+
+
+def _is_tail(tail: Measure, whole: Measure, edge: int) -> bool:
+    """tail 在画面左沿（edge，花括号可能占掉两个多线距）、whole 在别处完整露过面，两格的右半截像、左半截不像：
+    翻页后行首只露出上一屏最后一格的尾巴（前面可能还压着固定的谱头），或者和前一格连成了一格。"""
+    if not tail.left <= edge + 3.0 * tail.spacing < whole.left:
+        return False
+    height = min(len(tail.darkness), len(whole.darkness))
+    half = min(tail.darkness.shape[1], whole.darkness.shape[1]) // 2
+
+    def alike(columns: slice) -> float:
+        a, b = (item.darkness[:height, columns] >= 128 for item in (tail, whole))
+        grown_a, grown_b = (cv2.dilate(image.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0 for image in (a, b))
+        return (np.count_nonzero(a & grown_b) + np.count_nonzero(b & grown_a)) / max(1, np.count_nonzero(a) + np.count_nonzero(b))
+
+    return alike(slice(-half, None)) >= alike(slice(0, half)) + 0.2
 
 
 def _absorb(

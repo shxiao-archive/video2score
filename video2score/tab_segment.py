@@ -325,7 +325,12 @@ def _split_run(
             return even
     gaps = [(b[0].x0 + b[0].x1) / 2.0 - (a[0].x0 + a[0].x1) / 2.0 for a, b in zip(segment, segment[1:])]
     cuts: set[int] = set()
-    for index in sorted(range(len(gaps)), key=lambda i: -gaps[i]):
+    order = sorted(range(len(gaps)), key=lambda i: -gaps[i])
+    if len(segment) == 3:
+        # 两处空隙差不多宽时，"911" 只能是 9 和 11，拆出 91 的不要。
+        labels = [label for _g, label, _s, _c in segment]
+        order.sort(key=lambda i: _split_count(labels[1:] if i == 0 else labels[:2]) == 1)
+    for index in order:
         cuts.add(index)
         pieces = [[segment[0]]]
         for position, item in enumerate(segment[1:]):

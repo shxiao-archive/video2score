@@ -23,9 +23,10 @@ import numpy as np
 
 # 下面这些名字搬到了子模块；这里照样导出，原来的导入路径都还能用。
 from video2score.rhythm_heads import (  # noqa: F401
-    _RING_ANGLES, _RING_COS, _RING_SIN, _TILT, _TILT_COS, _TILT_SIN, _X_ARMS, _X_BEYOND, _X_GAPS, _accent, _check_whole_heads,
-    _crosses, _dots, _fill_holes, _hollow_heads_on_stems, _ledger_dot, _ledgered, _line_rows, _longest_true_run,
-    _noteheads, _ring_score, _runs, _slashed_dot, _small_head, _staccato, _touching_dot, _wedge, _x_head_center, _x_shaped,
+    _RING_ANGLES, _RING_COS, _RING_SIN, _TILT, _TILT_COS, _TILT_SIN, _X_ARMS, _X_BEYOND, _X_GAPS, _accent, _accidental_box,
+    _check_whole_heads, _crosses, _dots, _fill_holes, _hollow_heads_on_stems, _ledger_dot, _ledgered, _line_rows, _longest_true_run,
+    _noteheads, _ring_score, _runs, _slashed_dot, _small_head, _staccato, _touching_dot, _wedge, _without_foreign_dots,
+    _x_head_center, _x_shaped,
 )
 
 from video2score.tidy import clusters
@@ -73,6 +74,8 @@ class Event:
     stem_up: bool | None = None
     # 和后面一个音之间有没有符杠连着；不知道是 None（写谱时按拍子分组）。
     beam_next: bool | None = None
+    # 符头小一号、符干朝下的装饰音（朝上的由 stem_event、TAB 的小号数字认）。
+    small: bool = False
     # 被当成空心符头找出来的 X 形闷音符头：符干接在 X 的尖上，符头中心比找到的位置再往外半个线距。
     crossed: bool = False
     # 符头画成 X（五线谱上的闷音；TAB 上可能照样印着品位数字）。
@@ -174,6 +177,7 @@ def _read_window(
     heads = _check_whole_heads(ink, heads, stems, lines, spacing)
     heads = sorted(heads + _hollow_heads_on_stems(ink, stems, heads, lines, spacing, thick))
     heads = [head for head in heads if _ledgered(ink, head, lines, spacing)]
+    dot_ink = _without_foreign_dots(crisp, heads, lines, right_bar, spacing)
     # 没找到符干的实心符头，再找一遍淡的符干：谱线清楚的谱用浅一些的门槛；谱线发虚的谱，符干深一行浅一行，按列断成几截，竖着接上。
     # 不到 2.5 个线距长的可能是休止符的斜杆。
     if crisp is ink:
@@ -183,7 +187,7 @@ def _read_window(
         faint_stems = _soft_stems(cv2.morphologyEx(no_lines.astype(np.uint8), cv2.MORPH_CLOSE, kernel), spacing, left_bar, right_bar)
     faint_stems = [stem for stem in faint_stems if stem[2] - stem[1] >= 2.5 * spacing]
     for head in heads:
-        event = _head_event(no_lines, crisp, head, stems, spacing, used, solid, lines) or _head_event(no_lines, crisp, head, faint_stems, spacing, used, solid, lines)
+        event = _head_event(no_lines, crisp, head, stems, spacing, used, solid, lines, dot_ink) or _head_event(no_lines, crisp, head, faint_stems, spacing, used, solid, lines, dot_ink)
         if event is not None:
             events.append(event)
     if not events:
@@ -201,6 +205,12 @@ def _read_window(
             event.x_head = any(_x_shaped(ink, line_rows, event.x, event.head_y + shift * spacing, spacing) for shift in outward)
     _link_beams(solid, events, spacing)
     graces = [stem for stem in stems if _small_head(ink, stem, spacing)]
+    height, width = ink.shape
+    for event in events:
+        if event.stem is not None and event.stem_up is False and event.beams and not event.x_head:
+            # 符干朝下的装饰音：转半圈就和朝上的一样，符头小一号、贴在符干上。
+            x, y0, y1 = event.stem
+            event.small = _small_head(ink[::-1, ::-1], (width - 1 - x, height - 1 - y1, height - 1 - y0), spacing, widest=1.05)
     events.extend(_rests(no_lines & crisp, lines, spacing, used, left_bar, right_bar, events, graces))
     events.sort(key=lambda event: event.x)
     events = _drop_crowded_wholes(events, spacing)
@@ -324,7 +334,10 @@ def _stems(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int) -> li
     pairs: list[tuple[int, int]] = []
     for i in range(len(stems) - 1):
         (xa, ya0, ya1), (xb, yb0, yb1) = stems[i], stems[i + 1]
-        if xb - xa < 0.6 * spacing and max(ya1 - ya0, yb1 - yb0) < 3.2 * spacing:
+        # 粗体字的还原号两竖隔 0.6~0.7 个线距：两头朝同一边错开得差不多多（左竖高、右竖低）才算。
+        slips = sorted((yb0 - ya0, yb1 - ya1))
+        wide = xb - xa <= 0.72 * spacing and 0.35 * spacing <= slips[0] and slips[1] <= 0.9 * spacing
+        if (xb - xa < 0.6 * spacing or wide) and max(ya1 - ya0, yb1 - yb0) < 3.2 * spacing:
             overlap = min(ya1, yb1) - max(ya0, yb0)
             if overlap > 0.5 * min(ya1 - ya0, yb1 - yb0):
                 pairs.append((abs(ya0 - yb0) + abs(ya1 - yb1), i))
@@ -434,8 +447,9 @@ def _head_event(
     used: np.ndarray,
     solid: np.ndarray | None = None,
     lines: Sequence[float] = (),
+    dot_ink: np.ndarray | None = None,
 ) -> Event | None:
-    """一个符头：找紧贴它的符干，数符杠，看附点。lines 是五线谱五条线的 y。"""
+    """一个符头：找紧贴它的符干，数符杠，看附点。lines 是五线谱五条线的 y。dot_ink 是抹掉别人的小圆点以后的图，只用来找附点。"""
     head_x, head_y, hollow = head
     middle = lines[2] if lines else None
     crossed = False
@@ -457,7 +471,7 @@ def _head_event(
     if stem is None and not hollow:
         return None
     # 附点用原图找：抹线后符尾的尖会断成一个小点，原图里它还连着符干，碰到框边就被排除。
-    dots = _dots(original, head_x, head_y, spacing, lines) or _slashed_dot(ink, head_x, head_y, spacing)
+    dots = _dots(original if dot_ink is None else dot_ink, head_x, head_y, spacing, lines) or _slashed_dot(ink, head_x, head_y, spacing)
     half_w = int(round(0.8 * spacing))
     used[
         max(0, int(head_y - 0.7 * spacing)) : int(head_y + 0.7 * spacing),
@@ -574,6 +588,8 @@ def _merge_chords(events: list[Event], spacing: float) -> list[Event]:
             if mine and other and (mine[1] > other[2] or other[1] > mine[2]) and mine[2] - mine[1] > other[2] - other[1]:
                 # 两根符干一上一下不挨着：短的那根是谱上方和弦名的竖笔。
                 merged[-1] = event
+            elif mine and mine == other and _on_free_end(merged[-1], event, spacing):
+                merged[-1] = event
             continue
         if merged and _on_flag(merged[-1], event, spacing):
             if not merged[-1].beams and not merged[-1].hollow:
@@ -582,6 +598,13 @@ def _merge_chords(events: list[Event], spacing: float) -> list[Event]:
             continue
         merged.append(event)
     return merged
+
+
+def _on_free_end(blob: Event, note: Event, spacing: float) -> bool:
+    """同一根符干两头各认出一个符头，blob 是符尾根上那一坨：note 摆法对（符干朝上符头在左、朝下在右），blob 贴着它的自由端
+    （1.5 个线距内）。和弦里另外的符头离自由端总有两个多线距。"""
+    x, y0, y1 = note.stem
+    return (x >= note.x) == note.stem_up and abs(blob.head_y - (y0 if note.stem_up else y1)) <= 1.5 * spacing
 
 
 def _on_flag(note: Event, other: Event, spacing: float) -> bool:
@@ -774,6 +797,10 @@ def _rests(
             continue
         fill = area / max(1, width * height)
         sixteenth = 2.2 * spacing <= height < 3.1 * spacing and 1.2 * spacing <= width <= 1.75 * spacing and fill < 0.42
+        # 有的字体十六分休止窄一点（1.1 个线距）：墨更稀、看得出两个圆头、右边沿一路往左收才算，不然是四分休止。
+        if 2.2 * spacing <= height < 3.1 * spacing and 1.0 * spacing <= width < 1.2 * spacing and fill < 0.4:
+            shape = labels[y : y + height, x : x + width] == index
+            sixteenth = _knobs(shape, spacing) >= 2 and _leans_left(shape)
         if crowded and not (sixteenth and _knobs(labels[y : y + height, x : x + width] == index, spacing) >= 2):
             continue
         if 0.8 * spacing <= width <= 1.6 * spacing and 0.3 * spacing <= height <= 0.7 * spacing and fill >= 0.7:
@@ -917,6 +944,13 @@ def _zigzag(mask: np.ndarray) -> bool:
     return bool(edges[int(0.3 * len(edges))] - edges[int(0.1 * len(edges))] >= 0.2 * mask.shape[1])
 
 
+def _leans_left(mask: np.ndarray) -> bool:
+    """右边沿从右上角起一路往左下收，不再伸出来：十六分休止的斜杆。四分休止的锯齿、升号的横杠下面会再往右伸一次。"""
+    edges = _right_edges(mask)
+    edges = edges[int(np.argmax(edges[: len(edges) // 4 + 1])) :]
+    return bool((edges - np.minimum.accumulate(edges)).max() <= 0.1 * mask.shape[1] and edges[0] - edges[-1] >= 0.3 * mask.shape[1])
+
+
 def _hooked_slash(mask: np.ndarray, spacing: float) -> bool:
     """八分休止：右上角起一道斜杆往左下走，上半截左边挂一个圆头，下半截只剩斜杆。滑音斜线上半截左边是空的。"""
     half = mask.shape[0] // 2
@@ -997,6 +1031,8 @@ def _apply_tuplets(
         label, score = ranked[0]
         span = _bracket(mask, thin, x, x + width, y, height, spacing)
         clear = label in "356" and score >= 0.6 and score - ranked[1][1] >= 0.05
+        # 粗斜体的 3 和模板差得远：正对着三个只互相连着符杠、一样长的音的正中时，分数放低一点。
+        clear = clear or (label == "3" and score >= 0.5 and score - ranked[1][1] >= 0.05 and _beamed_triple(events, cx, spacing))
         # 弧线上方的 H、P：弧线像括号，字母左边有一道贯通字高的竖笔，3、5、6 都没有。
         if not clear and (span is None or (labels[y : y + height, x : x + max(2, int(0.35 * width))] == index).mean(axis=0).max() >= 0.9):
             continue
@@ -1102,6 +1138,16 @@ def _number_like(
     if any(_two_to_one([a, b]) and abs((a.x + b.x) / 2.0 - cx) < 0.5 * spacing for a, b in zip(notes, notes[1:])):
         return False
     return min((abs(note.x - cx) for note in notes if note.stem is not None), default=np.inf) > 1.2 * spacing
+
+
+def _beamed_triple(events: list[Event], x: float, spacing: float) -> bool:
+    """x 正对着三个一样长、只互相连着符杠的音的正中。"""
+    group = _nearest_run(events, x, 3)
+    if not group or any(event.rest or not event.beams or event.stem is None for event in group) or len({event.duration for event in group}) > 1:
+        return False
+    first = next(index for index, event in enumerate(events) if event is group[0])
+    alone = (first == 0 or not events[first - 1].beam_next) and not group[2].beam_next
+    return alone and bool(group[0].beam_next and group[1].beam_next) and abs((group[0].stem[0] + group[2].stem[0]) / 2.0 - x) <= 0.6 * spacing
 
 
 def _two_to_one(pair: list[Event]) -> bool:
@@ -1215,7 +1261,8 @@ def stem_event(
     no_lines = _without_staff_lines(ink, lines, spacing)
     crisp = _without_soft_lines(ink, (255 - image[top:bottom]).astype(np.int16), lines, spacing)
     all_stems = _stems(no_lines, spacing, *bars) if crisp is ink else _soft_stems(no_lines, spacing, *bars)
-    stems = [stem for stem in all_stems if abs(stem[0] - x) <= 0.8 * spacing]
+    # TAB 数字和符干一般错开不到 0.8 个线距；粗体的 X 宽，能到 1 个。
+    stems = [stem for stem in all_stems if abs(stem[0] - x) <= 0.8 * spacing] or [stem for stem in all_stems if abs(stem[0] - x) <= spacing]
     # 有碰着谱表的，就不看整根在谱表上方的：那是和弦名、段落名的竖笔。
     stems = [stem for stem in stems if stem[2] > lines[0]] or stems
     if not stems:
