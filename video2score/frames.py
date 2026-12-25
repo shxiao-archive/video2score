@@ -188,8 +188,16 @@ def _band_box(
     bottom_pad = max(8, int(round(cluster[-1][2] * below)))
     y0 = max(0, int(top - top_pad))
     limit = max(0, int(top - extra))
-    while y0 > limit and float(np.median(gray[y0 - 1])) >= 190:
-        y0 -= 1
+    # 房子记号的横线只是一道细线，越过去还是同样的白纸：停在线下面，会把线上方的速度切掉。
+    thin = max(4, int(round(spacing * 0.3)))
+    while y0 > limit:
+        if float(np.median(gray[y0 - 1])) >= 190:
+            y0 -= 1
+            continue
+        outside, inside = float(np.median(gray[max(limit, y0 - 1 - thin)])), float(np.median(gray[y0 : y0 + thin]))
+        if outside < 190 or abs(outside - inside) > 6:
+            break
+        y0 = max(limit, y0 - 1 - thin)
     y1 = min(height, int(bottom + bottom_pad) + 1)
     return (0, y0, width, y1)
 

@@ -29,6 +29,27 @@ def _looks_like_rest(glyph: _Glyph) -> bool:
     return filled >= 0.55
 
 
+def _mend(glyph: _Glyph, region: np.ndarray, typical: float) -> _Glyph | None:
+    """淡而细的数字，笔画最淡的地方不到墨的门槛（110），断成几块。门槛放到 80 再看：它和旁边的碎块连成一整块、
+    正好一个数字那么大，就用那一整块；本来就没断的、连上别的东西的返回 None。"""
+    x0, y0 = max(0, int(glyph.x0 - typical)), max(0, int(glyph.y0 - 0.5 * typical))
+    area = region[y0 : int(glyph.y1 + 0.5 * typical), x0 : int(glyph.x1 + typical)]
+    _count, labels, stats, _centroids = cv2.connectedComponentsWithStats((area >= 80).astype(np.uint8), connectivity=8)
+    own = labels[glyph.y0 - y0 : glyph.y1 - y0, glyph.x0 - x0 : glyph.x1 - x0][glyph.mask]
+    own = own[own > 0]
+    if own.size == 0:
+        return None
+    index = int(np.bincount(own).argmax())
+    x, y, width, height, _area = (int(value) for value in stats[index])
+    # 字高是连着碎块一起量的，会偏小：上限放宽一点。
+    if not 0.85 * typical <= height <= 1.25 * typical or not 0.5 * height <= width <= 0.85 * height:
+        return None
+    mask = labels[y : y + height, x : x + width] == index
+    if cv2.connectedComponents((mask & (area[y : y + height, x : x + width] >= 110)).astype(np.uint8), connectivity=8)[0] < 3:
+        return None
+    return _Glyph(x0 + x, y0 + y, x0 + x + width, y0 + y + height, mask, glyph.string)
+
+
 def _in_symbol(glyph: _Glyph, region: np.ndarray, typical: float) -> bool:
     """认得没把握的“1”“7”是不是画在 TAB 里的大记号（休止符、滑落的弧线、残留的符干）被弦线切下的一截：
     弦线去掉（和竖向笔画交叉的地方留着）以后，它所在的那一整块墨有 1.6 个字高以上、又不比高宽多少（又宽又扁的是搭在数字上的延音弧）。
@@ -67,16 +88,17 @@ def _segments(
             segments.append([])
             slides.append(None)
             continue
-        # 左括号开始一个新音，右括号结束一个音："(11)11" 是两个音。
-        if item[1] == "(" and segments[-1]:
+        # 左括号开始一个新音，右括号结束一个音："(11)11" 是两个音。闷音的 X 自己就是一个音，不和数字拼。
+        crossed = any((part[1] in ("x", "X") or item[1] in ("x", "X")) and part[1] != "(" for part in segments[-1]) and item[1] != ")"
+        if item[1] == "(" and segments[-1] or crossed:
             segments.append([])
             slides.append(None)
         current = segments[-1]
         # 品位最多两位："(" 后面的第三个字只能是右括号（它常被认成 1）。
         if current and current[0][1] == "(" and len(current) == 3 and item[1] != ")":
             item = (item[0], ")", item[2], item[3])
-        # 品位不以 0 开头："(0" 后面紧跟的 "1" 是右括号。
-        if len(current) == 2 and current[0][1] == "(" and current[1][1] == "0" and item[1] == "1":
+        # 品位不以 0 开头、不超过 24："(0"、"(6" 后面紧跟的 "1" 是右括号。
+        if len(current) == 2 and current[0][1] == "(" and current[1][1] in tuple("03456789") and item[1] == "1":
             item = (item[0], ")", item[2], item[3])
         current.append(item)
         if item[1] == ")":
@@ -178,7 +200,7 @@ def _split_slash(glyph: _Glyph, region: np.ndarray, bank: Bank, tall: float = 0.
             if digit_part.height < tall:
                 continue
             stub = slash_part.height < 0.5 * tall and int(slash_part.mask.sum(axis=0).max()) <= 0.35 * tall
-            direction = _slash_direction(slash_part) if stub or _single_stroke(slash_part) else None
+            direction = _slash_direction(slash_part) if stub or _single_stroke(slash_part) or tall and _thick_stroke(slash_part, tall) else None
             if direction is None:
                 continue
             label, score, canvas = _read_glyph(digit_part, region, bank)
@@ -367,6 +389,18 @@ def _single_stroke(glyph: _Glyph) -> bool:
     runs = [int(np.count_nonzero(np.diff(np.concatenate(([0], row.astype(np.int8), [0]))) == 1)) for row in mask]
     busy = sum(1 for count in runs if count > 1)
     return busy <= 0.15 * len(runs)
+
+
+def _thick_stroke(glyph: _Glyph, tall: float) -> bool:
+    """一道粗斜笔（粗的滑音线截下一截，墨不稀了）：几乎每一行只有一段墨，而且都不到半个字高长。2、5、7 的横笔比这长。
+    先去掉一行里不到三个像素宽的（圈起来的数字后面，斜线上还粘着一点圈边）。"""
+    mask = np.pad(glyph.mask.astype(np.uint8), ((0, 0), (2, 2)))  # 图边上的不补白滤不掉
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((1, 3), np.uint8)).astype(np.int8)
+    mask = mask[mask.any(axis=1)]
+    if len(mask) < 0.7 * glyph.height:
+        return False
+    runs = (np.diff(np.pad(mask, ((0, 0), (1, 1))), axis=1) == 1).sum(axis=1)
+    return bool(((runs > 1) | (mask.sum(axis=1) > 0.5 * tall)).mean() <= 0.15)
 
 
 def _slash_direction(glyph: _Glyph) -> str | None:

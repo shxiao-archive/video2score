@@ -62,7 +62,7 @@ from video2score.tabscore_meter import (  # noqa: F401
 )
 from video2score.tabscore_link import (  # noqa: F401
     _from_reserve, _link_across_bars, _link_arcs, _link_bends, _link_filled, _link_slides, _link_ties, _link_vibrato, _merge_slurs,
-    _PAIRS, _pair, _repair_pairs, _score_note, _slide_owners, _tie_arcs,
+    _PAIRS, _pair, _repair_pairs, _score_note, _slide_owners, _tie_arcs, _x_frets,
 )
 from video2score.tabscore_xml import (  # noqa: F401
     _LEVELS, _articulations_xml, _attributes, _beams, _mark_xml, _note_xml, _ornaments_xml, _spell,
@@ -603,14 +603,16 @@ def _read_measure(
     # 清洗图也当一帧读：只有一两帧原图时，原图上被背景盖住的音清洗图上常常是好的。
     frames = images + ([clean] if clean is not None and clean.shape == image.shape else [])
     results = [read_staff_rhythm(frame, staff, bars, limit=limit, thick=thick, reach=reach) for frame in frames]
-    # 跳音的小点、重音记号按帧投票：背景里的碎块、连线的尖头只在一两帧里像个孤立的小点。重音取多数帧认出的那种。
-    for attribute, absent in (("staccato", False), ("accent", None)):
+    # 跳音的小点、重音记号、X 形符头按帧投票：背景里的碎块、连线的尖头只在一两帧里像个孤立的小点。重音取多数帧认出的那种。
+    for attribute, absent in (("staccato", False), ("accent", None), ("x_head", False)):
         marked = [[(event.x, getattr(event, attribute)) for event in found if getattr(event, attribute)] for found in results]
         for found in results:
             for event in found:
                 near = [next((value for x, value in frame if abs(x - event.x) < 0.5 * staff.spacing), None) for frame in marked]
                 seen = [value for value in near if value]
-                setattr(event, attribute, Counter(seen).most_common(1)[0][0] if len(seen) * 2 > len(results) else absent)
+                # X 有时整个音都没认出来：没认出这个音的帧不投票。
+                voters = len(results) if attribute != "x_head" else sum(any(abs(other.x - event.x) < 0.5 * staff.spacing and not other.rest for other in frame) for frame in results)
+                setattr(event, attribute, Counter(seen).most_common(1)[0][0] if len(seen) * 2 > voters else absent)
     waves = [vibratos(frame, tab, (bars[0], bars[-1])) for frame in frames]
     holds = [fermatas(frame, staff, (bars[0], bars[-1])) for frame in frames]
     ceiling = staff.bottom + 0.6 * staff.spacing
@@ -768,9 +770,10 @@ def _vibrato_notes(notes: list[ScoreNote], waves: list[list[tuple[float, float]]
     if not waves:
         return
     for note in notes:
-        if note.rest or not note.frets:
+        if note.rest or not (note.frets or note.tie_from_previous):
             continue
-        x = note.frets[0].x
+        # 延音在 TAB 上常不写数字：按符头的位置看。
+        x = note.frets[0].x if note.frets else note.x
 
         def under(left: float, right: float) -> bool:
             return abs(left - x) <= 0.8 * spacing or (note.tie_from_previous and left - 0.8 * spacing <= x <= right)
@@ -954,6 +957,10 @@ def _notes_from_heads(measures: list[ScoreMeasure], marks: Marks) -> None:
             order = sorted(range(len(measure.notes)), key=lambda other: (abs(other - index), other > index))
             near = [measure.notes[other].frets[0].string for other in order if other != index and measure.notes[other].frets and not measure.notes[other].rest]
             candidates = ([near[0]] if near else []) + [string for string in range(strings, 0, -1) if not near or string != near[0]]
+            if not near and neighbours:
+                # 整小节就这一个音：挑离前后小节的把位最近的弦。
+                hand = float(np.median([item.fret for item in neighbours]))
+                candidates.sort(key=lambda string: abs((_fret_from_head(note.staff_y, string, tuning, fifths, bass) or 99) - hand))
             # 前后小节里弹过同一个音高的，照用它的弦和品。
             pitch = None
             for string in range(1, strings + 1):

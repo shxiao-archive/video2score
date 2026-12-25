@@ -310,6 +310,7 @@ def find_systems(
                 found.append(x)
             found.sort()
         if found:
+            found = [_beside_outline(ink, chosen, x) for x in found]
             # 播放光标从上到下贯穿整条谱带，小节线只画在谱线之间：最上面一条线往上、最下面一条线往下都还连着的是光标。
             found = [x for x in found if not _through_band(columns3, gray, chosen, x)]
             found = [bar for x in found if (bar := _beside_box(rgb, gray, chosen, x)) is not None]
@@ -343,6 +344,24 @@ def _through_band(thin: np.ndarray, gray: np.ndarray, staves: list[Staff], x: in
         outside.append(gray[y0:y1, columns].min(axis=1))
     rows = [row for staff in staves for row in range(int(staff.top) + 1, int(staff.bottom)) if all(abs(row - line) > 2 for line in staff.lines)]
     return not rows or float(np.median(gray[rows, columns].min(axis=1))) >= float(np.median(np.concatenate(outside))) - 40
+
+
+def _beside_outline(ink: np.ndarray, staves: list[Staff], x: int) -> int:
+    """x 处并成一条的几道竖线里去掉播放位置的描边框（框住正在弹的那一小节），返回小节线的位置。
+    小节线只画在谱线之间；框边上下都伸出谱线，紧贴在小节线里侧。两条取了中间，框每走一格小节就挪几像素，
+    画面没动也像换了一页。没有伸出去的、或者全都伸出去的（光标正压在小节线上），x 不变。"""
+    first, last = min(staves, key=lambda staff: staff.top), max(staves, key=lambda staff: staff.bottom)
+    x0 = max(0, x - 14)
+    window = ink[:, x0 : x + 15] > 0
+    spans = [window[int(round(staff.top)) : int(round(staff.bottom)) + 1].mean(axis=0) >= 0.85 for staff in staves]
+    edges = np.flatnonzero(np.diff(np.concatenate([[0], np.all(spans, axis=0).astype(np.int8), [0]])))
+    lines = list(zip(edges[::2], edges[1::2]))
+    above = slice(max(0, int(round(first.top - 0.7 * first.spacing))), max(0, int(round(first.top - 0.2 * first.spacing))))
+    below = slice(int(round(last.bottom + 0.2 * last.spacing)), int(round(last.bottom + 0.7 * last.spacing)))
+    if above.stop <= above.start or below.stop > ink.shape[0]:
+        return x
+    kept = [(a, b) for a, b in lines if not all(window[rows, a:b].any(axis=1).mean() >= 0.9 for rows in (above, below))]
+    return x if len(kept) in (0, len(lines)) else x0 + int(round((kept[0][0] + kept[-1][1] - 1) / 2))
 
 
 def _beside_box(rgb: np.ndarray, gray: np.ndarray, staves: list[Staff], x: int) -> int | None:

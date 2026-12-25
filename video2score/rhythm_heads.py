@@ -5,14 +5,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import cv2
 import numpy as np
 
 
-def _noteheads(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int) -> list[tuple[float, float, bool]]:
+def _noteheads(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int, soft: bool = False) -> list[tuple[float, float, bool]]:
     """符头：去掉竖线后剩下的椭圆块，约 1.1~1.6 个线距宽、0.6~1.1 个线距高。返回 (x, y, 空心)。
 
     升号、还原号没有这样的实心椭圆；符杠比符头长得多；都排除在外。
+    soft：谱线、笔画又粗又虚的谱（小谱面放大过）。
     """
     tall = max(9, int(round(1.5 * spacing)))
     vertical = cv2.morphologyEx(
@@ -21,18 +24,23 @@ def _noteheads(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int) -
     rest = cv2.subtract(ink.astype(np.uint8), vertical)
     # 实心符头：用半个线距的圆盘开运算，细笔画（符尾、升号的横杠、连线）去掉，实心块留下。
     disk = max(3, int(round(0.45 * spacing)) | 1)
-    solid = cv2.morphologyEx(rest, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (disk, disk)))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (disk, disk))
     heads: list[tuple[float, float, bool]] = []
-    count, _labels, stats, centroids = cv2.connectedComponentsWithStats(solid, connectivity=8)
-    for index in range(1, count):
-        x, y, width, height, area = (int(value) for value in stats[index])
-        # 谱外的符头紧挨着加线时连着那一道加线，高出一道线的粗细。
-        if not 0.8 * spacing <= width <= 1.7 * spacing or not 0.5 * spacing <= height <= 1.3 * spacing:
-            continue
-        cx, cy = float(centroids[index][0]), float(centroids[index][1])
-        if cx <= left_bar + 0.5 * spacing or cx >= right_bar - 0.3 * spacing:
-            continue
-        heads.append((cx, cy, False))
+    # 笔画粗的谱，朝下的符尾尖够得到符头底下，那几列也成了长竖线，去掉后符头只剩半边：没去竖线的再找一遍补上。
+    for source in (rest, ink.astype(np.uint8)) if soft else (rest,):
+        solid = cv2.morphologyEx(source, cv2.MORPH_OPEN, kernel)
+        count, _labels, stats, centroids = cv2.connectedComponentsWithStats(solid, connectivity=8)
+        for index in range(1, count):
+            x, y, width, height, area = (int(value) for value in stats[index])
+            # 谱外的符头紧挨着加线时连着那一道加线，高出一道线的粗细。
+            if not 0.8 * spacing <= width <= 1.7 * spacing or not 0.5 * spacing <= height <= 1.3 * spacing:
+                continue
+            cx, cy = float(centroids[index][0]), float(centroids[index][1])
+            if cx <= left_bar + 0.5 * spacing or cx >= right_bar - 0.3 * spacing:
+                continue
+            # 补的要是饱满的椭圆：符尾根部那一坨是三角形，只占外框六成。
+            if source is rest or (area >= 0.68 * width * height and not any(abs(cx - hx) < spacing and abs(cy - hy) < spacing for hx, hy, _h in heads)):
+                heads.append((cx, cy, False))
     # 空心符头（二分、全音符）：闭合的小椭圆环，填上洞以后符合符头大小，而且原来中间是空的。
     filled = _fill_holes(rest)
     ring = cv2.morphologyEx(filled, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (disk, disk)))
@@ -329,7 +337,7 @@ def _runs(profile: np.ndarray) -> list[int]:
     return list(ends - starts)
 
 
-def _dots(ink: np.ndarray, head_x: float, head_y: float, spacing: float) -> int:
+def _dots(ink: np.ndarray, head_x: float, head_y: float, spacing: float, lines: Sequence[float] = ()) -> int:
     """符头右边、同一高度附近的小圆点：又小又圆又实，不碰别的笔画。"""
     # 符头在间里时附点和它同高；压在线上时附点写在上面的间里（高出约 0.6 个线距），从不写在下面。所以圆点中心
     # 只收符头上方 0.95、下方 0.4 个线距以内的；窗口上下各看 1.3 个线距，附点上沿够到 0.95 时不会碰框边被当成伸进来的笔画。
@@ -351,14 +359,38 @@ def _dots(ink: np.ndarray, head_x: float, head_y: float, spacing: float) -> int:
             continue
         if not -0.95 * spacing <= centroids[index][1] - centre_y <= 0.4 * spacing:
             continue
+        # 附点写在间里，中心离谱线半个线距；中心就在谱线上的是谱线的碎块。
+        if any(abs(centroids[index][1] + max(0, y0) - line) < 0.2 * spacing for line in lines):
+            continue
         round_enough = 0.6 <= width / max(1, height) <= 1.6
         if 0.2 * spacing <= max(width, height) <= 0.55 * spacing and round_enough and area >= 0.55 * width * height:
             dots += 1
+    if not dots and lines:
+        dots = _ledger_dot(patch, [line - max(0, y0) for line in lines], spacing)
     if not dots:
         # 贴着竖笔的附点只在符头上下 0.95 个线距里找：窗口再高，还原号、升号的粗横笔开运算后也像个圆块。
         near = ink[max(0, int(round(head_y - 0.95 * spacing))) : max(0, int(round(head_y + 0.95 * spacing))), max(0, x0) : max(0, x1)]
         dots = _touching_dot(near.astype(np.uint8), head_x - max(0, x0), spacing) if near.size else 0
     return min(dots, 2)
+
+
+def _ledger_dot(patch: np.ndarray, lines: list[float], spacing: float) -> int:
+    """附点粘在加线的右端上：把从左边框伸进来的那一小截加线抹掉（上下都有墨的地方留着），剩下一个骑在加线上的小圆块。lines：五线在 patch 里的行。"""
+    rows = np.concatenate(([0], patch[:, : max(2, int(0.2 * spacing))].all(axis=1).astype(np.int8), [0]))
+    for first, last in zip(*(np.flatnonzero(np.diff(rows) == step) for step in (1, -1))):
+        middle = (first + last - 1) / 2.0
+        beyond = max(lines[0] - middle, middle - lines[-1]) / spacing
+        if beyond < 0.8 or abs(beyond - round(beyond)) > 0.2 or last - first > 0.25 * spacing or first == 0 or last == patch.shape[0]:
+            continue
+        cleared = patch.copy()
+        cleared[first:last] &= patch[first - 1] & patch[last]
+        count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(cleared, connectivity=8)
+        for x, y, width, height, area in stats[1:].tolist():
+            if x == 0 or y == 0 or x + width >= patch.shape[1] or y + height >= patch.shape[0] or not y < first or not last < y + height:
+                continue
+            if 0.2 * spacing <= max(width, height) <= 0.55 * spacing and 0.6 <= width / height <= 1.6 and area >= 0.55 * width * height:
+                return 1
+    return 0
 
 
 def _touching_dot(patch: np.ndarray, head_x: float, spacing: float) -> int:
@@ -381,6 +413,9 @@ def _touching_dot(patch: np.ndarray, head_x: float, spacing: float) -> int:
             continue
         # 开运算会把圆块削小一圈：隔开一列再看左边。
         if ink[y : y + height, max(0, x - 4) : max(0, x - 1)].sum() > 1:
+            continue
+        # 圆块左边沿就是一道长竖笔的，是还原号左边那一竖和上面那道粗横笔的接头。
+        if max(_longest_true_run(column) for column in ink[:, x : x + max(1, width // 3)].T) >= 1.0 * spacing:
             continue
         # 竖笔可能就压在圆块右半边上（开运算后圆块连着一截竖笔），从圆块中间往右看。
         columns = ink[:, x + width // 2 : x + width + reach]
@@ -425,6 +460,52 @@ def _slashed_dot(no_lines: np.ndarray, head_x: float, head_y: float, spacing: fl
 def _longest_true_run(values: np.ndarray) -> int:
     runs = _runs(values)
     return max(runs) if runs else 0
+
+
+# X 形符头的采样点，按半宽、半高算：四条斜臂各四个点（要有墨），上下左右四个缺口各四个点（要空着），
+# 四条斜臂尖上再往外竖着各三个点（最多一条接着符干）。
+_X_ARMS = np.array([[(sx * t, sy * t) for t in (0.3, 0.45, 0.65, 0.9)] for sx in (-1, 1) for sy in (-1, 1)])
+_X_GAPS = np.array(
+    [[(0, sy * 0.65), (0, sy * 0.95), (-0.3, sy * 0.9), (0.3, sy * 0.9)] for sy in (-1, 1)]
+    + [[(sx * 0.7, 0), (sx, 0), (sx * 0.85, -0.3), (sx * 0.85, 0.3)] for sx in (-1, 1)]
+)
+_X_BEYOND = np.array([[(sx * 0.9, sy * t) for t in (1.4, 1.7, 2.0)] for sx in (-1, 1) for sy in (-1, 1)])
+
+
+def _x_shaped(ink: np.ndarray, line_rows: np.ndarray, x: float, y: float, spacing: float) -> bool:
+    """(x, y) 左右上下 0.3 个线距内有没有一个 X 形的符头（五线谱上的闷音）：正中有墨，四条斜臂都到头，上下左右四个缺口都空。
+    谱线那几行不看。实心、空心的椭圆符头缺口那儿有墨；符杠交叉处的斜臂不全；升号、还原号至少两头接着竖笔，X 最多一头接着符干。"""
+    pad = int(2 * spacing)
+    height, width = ink.shape
+    if not (0 <= x < width and 0 <= y < height):
+        return False
+    y0, y1, x0, x1 = int(y) - pad, int(y) + pad + 1, int(x) - pad, int(x) + pad + 1
+    patch = np.zeros((y1 - y0, x1 - x0), bool)
+    rows = np.ones(y1 - y0, bool)
+    inside = (slice(max(0, -y0), min(height, y1) - y0), slice(max(0, -x0), min(width, x1) - x0))
+    patch[inside] = ink[max(0, y0) : y1, max(0, x0) : x1]
+    rows[inside[0]] = line_rows[max(0, y0) : y1]
+    grown = cv2.dilate(patch.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    steps = np.arange(-0.3, 0.31, 0.1) * spacing
+    xs, ys = (values.ravel()[:, None, None] for values in np.meshgrid(x - x0 + steps, y - y0 + steps))
+
+    def filled(mask: np.ndarray, points: np.ndarray, half_w: float, half_h: float) -> np.ndarray:
+        row = np.round(ys + points[..., 1] * half_h * spacing).astype(int)
+        column = np.round(xs + points[..., 0] * half_w * spacing).astype(int)
+        seen = ~rows[row]
+        return (mask[row, column] & seen).sum(axis=2) / np.maximum(1, seen.sum(axis=2))
+
+    # 还原号两竖的间隔有宽有窄：竖笔横着放宽 0.3 个线距。
+    tall = cv2.dilate(patch.astype(np.uint8), np.ones((1, 2 * int(round(0.3 * spacing)) + 1), np.uint8)) > 0
+    middle = grown[np.round(ys[:, 0, 0]).astype(int), np.round(xs[:, 0, 0]).astype(int)]
+    return any(
+        bool((
+            middle
+            & (filled(grown, _X_ARMS, half_w, half_h).min(axis=1) - filled(patch, _X_GAPS, half_w, half_h).max(axis=1) >= 0.9)
+            & ((filled(tall, _X_BEYOND, half_w, half_h) >= 0.9).sum(axis=1) <= 1)
+        ).any())
+        for half_w, half_h in ((0.5, 0.4), (0.6, 0.45), (0.6, 0.55))
+    )
 
 
 def _x_head_center(no_lines: np.ndarray, stem_x: int, end: int, stem_up: bool, spacing: float) -> float | None:

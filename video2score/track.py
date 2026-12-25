@@ -372,6 +372,9 @@ class Tracker:
         至少要连着对上两个小节。只对上一个时，多半是新页恰好以一样的小节开头。single：整帧只有一个小节时，对上一个也算。
         """
         tail = self.slots[-_TAIL:]
+        shown = self._history[-1][1] if self._history else []
+        run_old = {shown[index].id: number for index, number in _number_run([slot.latest for slot in shown]).items()}
+        run_new = _number_run(measures)
         best: tuple[int, int] | None = None
         for start in range(len(tail)):
             span = min(len(measures), len(tail) - start)
@@ -382,6 +385,7 @@ class Tracker:
                 and labels_agree(tail[start + k].latest, measures[k])
                 and not numbers_conflict(tail[start + k].latest, measures[k])
                 and not slot_conflict(tail[start + k], measures[k])
+                and (tail[start + k].id not in run_old or k not in run_new or _same_number(run_old[tail[start + k].id], run_new[k]))
                 for k in range(span)
             ) and not self._other_numbers(tail[start : start + span], measures):
                 if best is None or span > best[1]:
@@ -455,6 +459,7 @@ def _match_motion(
         return None
     # 两边最左一格的号都读得很准、后来的大 jump：号一格加一，它该落在前一屏的第 jump 格上。
     jump = new[0].number - old[0].number if numbers_conflict(old[0], new[0]) else 0
+    run_old, run_new = _number_run(old), _number_run(new)
     # 相近的位移只算一次。
     offsets: list[tuple[float, float]] = []
     for candidate in sorted(candidates, key=lambda item: abs(item[0]) + abs(item[1])):
@@ -486,6 +491,8 @@ def _match_motion(
         refuted = 0
         # 钉着“#29”时，最左边配上的那一对，两边数出来的“第几小节”差多少。只看最左边的：少认一根小节线，它后面的都差一格。
         slip = 0
+        # 两屏各自连成一串的号（_number_run），按这个位移有一对对不上。
+        misnumbered = False
         used: set[int] = set()
         for j, b in enumerate(new):
             left = b.left - dx
@@ -507,6 +514,8 @@ def _match_motion(
                 ):
                     used.add(position)
                     support += 1
+                    if position in run_old and j in run_new and not _same_number(run_old[position], run_new[j]):
+                        misnumbered = True
                     if support == 1 and current.pinned is not None and previous_slots[position].ordinals:
                         slip = abs(previous_slots[position].ordinals.most_common(1)[0][0] - (current.pinned + 1 + j))
                     if _numbers_differ(a, b) or (not labels_agree(a, b) and not _numbers_same(a, b)):
@@ -518,7 +527,7 @@ def _match_motion(
                         agree += same
                         disagree += not same
                     break
-        if support == 0 or support < 0.6 * expected:
+        if support == 0 or support < 0.6 * expected or misnumbered:
             continue
         # 两小节一循环的段落、一长串空小节，长相分不出错开了几格。
         if slip >= 2:
@@ -583,6 +592,21 @@ def _match_motion(
                 used.add(position)
                 break
     return (dx, dy), assigned
+
+
+def _number_run(measures: list[Measure]) -> dict[int, int]:
+    """一屏里读出来的号正好一格加一（两个以上、没有一个例外）：返回第几格是几号，只到头尾两个读出来的号为止。
+    单看一格把握不够时（122～125 翻到 126～129，每格的音又都一样），连成一串就很确凿。读错一个、中间有合并休止、
+    小节线多认少认，都连不成一串，不下结论。被压住一位的（118 读成 18，147 读成 14）按最大的那个号补齐。"""
+    read = [(index, item.number) for index, item in enumerate(measures) if item.number is not None]
+    if not read:
+        return {}
+    at, longest = max(read, key=lambda item: item[1])
+    first = longest - at
+    ends = [str(first + index).endswith(str(number)) for index, number in read]
+    if sum(ends) < 2 or not all(end or str(first + index).startswith(str(number)) for end, (index, number) in zip(ends, read)):
+        return {}
+    return {index: first + index for index in range(read[0][0], read[-1][0] + 1)}
 
 
 def _lands_short(old: list[Measure], first: Measure, dx: float, dy: float, jump: int, tol_x: float, tol_y: float) -> bool:

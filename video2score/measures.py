@@ -415,6 +415,11 @@ def _band_edges(gray: np.ndarray, system: System, upper: float, lower: float) ->
     step = np.diff(strip, axis=0)
     # 同一行上大多数列都朝同一个方向变亮或变暗，才是横贯的边，不是音符、数字或插画线条。
     edge = np.maximum((step > 6).mean(axis=1), (step < -6).mean(axis=1)) >= 0.5
+    # 谱带的边两侧深浅一直不同；房子记号、边框是一道细线，越过去又回到原来的深浅，不是边。
+    reach = max(4, int(round(0.3 * spacing)))
+    for index in np.flatnonzero(edge):
+        outside, inside = strip[max(0, index - reach)], strip[min(len(strip) - 1, index + 1 + reach)]
+        edge[index] = (np.abs(inside - outside) > 6).mean() >= 0.5
     rows = gray.shape[0] - 1
     start = int(round(system.top - 1.2 * spacing)) - 1
     stop = max(int(upper), 0)
@@ -500,7 +505,9 @@ def _system_measures(
     found: list[Measure] = []
     # 谱行开头只有谱号、调号、拍号的那一段（后面紧跟反复线）不算小节，并进第一小节左边的前缀图。
     head_left: int | None = None
+    header_left: int | None = None  # 只有谱头的那一段的左边：有的谱把行首的号印在这儿，不在反复线上方
     bars = _clef_edge(system, darkness) + list(system.bars)
+    _erase_outline(darkness, system, bars)
     label_ink = _label_ink(darkness, tinted, system)
     labels: list = []
     for left, right in zip(bars, bars[1:]):
@@ -558,7 +565,7 @@ def _system_measures(
             end = _header_end(patch, measure)
             # 只有 TAB 的谱行开头是“TAB”字样加拍号，后面的空小节也像只有谱头：要有五线谱才认。
             if end is not None and measure.layout and measure.layout[0][2] == "staff" and _header_only(patch, measure, end):
-                head_left = left
+                head_left = header_left = left
                 continue
             if end is not None:
                 # 右边不能伸到下一小节的号上。
@@ -566,6 +573,9 @@ def _system_measures(
                 span = (int(round(end - HEAD_LABEL_LEFT * spacing)), int(round(right_edge)))
                 if span[1] - span[0] >= 2.0 * spacing:
                     labels.append((measure, "head_label", _label_patch(darkness, measure, box, span), _label_patch(label_ink, measure, box, span)))
+        if not found and header_left is not None:
+            span = (int(round(header_left + dx - HEAD_LABEL_LEFT * spacing)), int(round(header_left + dx + HEAD_LABEL_RIGHT * spacing)))
+            labels.append((measure, "head_label", _label_patch(darkness, measure, box, span), _label_patch(label_ink, measure, box, span)))
         found.append(measure)
     _pick_labels(labels)
     veil = _beat_box(tinted, system)
@@ -577,6 +587,60 @@ def _system_measures(
             columns = np.clip(np.arange(left, left + measure.label_valid.shape[1]), 0, len(veil) - 1)
             measure.head_valid = measure.label_valid & ~veil[columns]
     return found
+
+
+def _erase_outline(darkness: np.ndarray, system: System, bars: list) -> None:
+    """就地去掉框住正在弹的那一小节的描边框。
+    框走到哪一格，哪一格就多出两横两竖：音少的小节变得不像它自己，框边穿过小节号，号也读不出。
+    框的两条竖边紧挨着两边的小节线，上下都伸出谱线，顶上或底下有横边把它们连起来。"""
+    spacing, reach = system.spacing, int(round(1.5 * system.spacing))
+    above = slice(int(round(system.top - 0.7 * spacing)), int(round(system.top - 0.2 * spacing)))
+    below = slice(int(round(system.bottom + 0.2 * spacing)), int(round(system.bottom + 0.7 * spacing)))
+    if above.start < 0 or below.stop > darkness.shape[0]:
+        return
+    out = (darkness[above] >= 100).all(axis=0) & (darkness[below] >= 100).all(axis=0)
+    out[out] = (darkness[above.start : below.stop, out] >= 100).mean(axis=0) >= 0.9
+    columns = np.flatnonzero(out)
+    for left, right in zip(bars, bars[1:]):
+        starts = columns[(columns > left - reach // 2) & (columns < left + reach)]
+        stops = columns[(columns > right - reach) & (columns < right + reach // 2)]
+        if right - left < 4 * reach or not starts.size or not stops.size:
+            continue
+        x0, x1 = int(starts[0]), int(stops[-1])
+        # 竖边伸到哪一行：和框边同列的小节号会把它接长，取两条里短的。
+        paper = darkness[:, [x0, x1]] < 100
+        y0 = max(int(np.flatnonzero(up)[-1]) + 1 if up.any() else 0 for up in paper[: above.start].T)
+        y1 = below.stop - 1 + min(int(np.flatnonzero(down)[0]) if down.any() else len(down) for down in paper[below.stop :].T)
+        inner = np.median(darkness[:, int(starts[-1]) + 1 : int(stops[0])], axis=1)
+        if max(inner[max(0, y0 - 2) : y0 + 3].max(), inner[y1 - 2 : y1 + 3].max()) < 100:
+            continue
+        for y in (y0, y1):
+            _wipe_line(darkness[:, max(0, x0 - 2) : x1 + 3], inner, y)
+        beside = np.minimum(np.median(darkness[above], axis=0), np.median(darkness[below], axis=0))
+        for x in (x0, x1):
+            _wipe_line(darkness[y0 : y1 + 1].T, beside, x)
+
+
+def _wipe_line(view: np.ndarray, profile: np.ndarray, at: int) -> None:
+    """就地擦掉 view 第 at 行附近（差两行以内）那道细线，连两侧的淡边。profile 是各行的深浅。
+    线两侧还有墨的那几列是音符、数字、谱线穿过来的，原样留着。"""
+    near = range(max(0, at - 2), min(len(profile), at + 3))
+    first = last = max(near, key=lambda row: profile[row])
+    if profile[first] < 100:
+        return
+    while first > 0 and profile[first - 1] >= 100:
+        first -= 1
+    while last + 1 < len(profile) and profile[last + 1] >= 100:
+        last += 1
+    clear = np.ones(view.shape[1], bool)
+    for row in (first - 1, last + 1):
+        if 0 <= row < len(view):
+            clear &= view[row] < 128
+    while first > 0 and profile[first - 1] >= 20:
+        first -= 1
+    while last + 1 < len(profile) and profile[last + 1] >= 20:
+        last += 1
+    view[first : last + 1, clear] = 0
 
 
 def _beat_box(tinted: np.ndarray | None, system: System) -> np.ndarray | None:
@@ -871,7 +935,7 @@ def _header_end(patch: np.ndarray, measure: Measure) -> int | None:
     if symbols is None:
         return None
     start = measure.left - ox + max(2, int(round(0.25 * spacing)))
-    stop = measure.right - ox
+    stop = _right_bar(symbols, measure)
     if stop - start < 4:
         return None
     segments = _segments(symbols[:, start:stop].sum(axis=0) > 0, max(1, int(round(0.3 * spacing))))
@@ -908,7 +972,23 @@ def _staff_symbols(patch: np.ndarray, measure: Measure, group: int = 0) -> np.nd
         return None
     ink = (patch[y0:y1] >= 128).astype(np.uint8)
     lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, max(5, int(round(1.5 * spacing)))), np.uint8))
-    return cv2.subtract(ink, lines)
+    symbols = cv2.subtract(ink, lines)
+    # 谱线深浅不匀时断成一截截短的，上面抹不掉，剩下一两个像素高的碎段，会把隔开的两个符号连成一段。
+    solid = cv2.morphologyEx(symbols, cv2.MORPH_OPEN, np.ones((3, 1), np.uint8))
+    for y in ys:
+        rows = slice(max(0, int(round(y)) - y0 - 1), int(round(y)) - y0 + 2)
+        symbols[rows] = solid[rows]
+    return symbols
+
+
+def _right_bar(symbols: np.ndarray, measure: Measure) -> int:
+    """右边那道小节线的左沿（symbols 的列号，symbols 见 _staff_symbols）。反复线粗细两条并成一条，measure.right 在两条中间，
+    粗线的左沿能到它左边近一个线距，不减掉会被当成粗体的拍号。"""
+    spacing, lines = measure.spacing, measure.lines[: int(measure.layout[0][0]) if measure.layout else 5]
+    stop = measure.right - measure.origin[0]
+    first = max(0, stop - int(round(1.2 * spacing)))
+    whole = np.flatnonzero(symbols[:, first:stop].sum(axis=0) >= 0.7 * (lines[-1] - lines[0]))
+    return first + int(whole[0]) - max(2, int(round(0.1 * spacing))) if whole.size else stop
 
 
 def _header_only(patch: np.ndarray, measure: Measure, end: int) -> bool:
@@ -922,9 +1002,13 @@ def _header_only(patch: np.ndarray, measure: Measure, end: int) -> bool:
     spacing = measure.spacing
     ox, _oy = measure.origin
     x0 = end - ox + int(round(0.3 * spacing))
-    x1 = measure.right - ox - int(round(0.7 * spacing))  # 反复线的粗线比细小节线宽，抗锯齿的边会伸过来
     staff = _staff_symbols(patch, measure)
-    if staff is None or x1 <= x0:
+    if staff is None:
+        return False
+    # 反复线的粗线比细小节线宽，抗锯齿的边会伸过来
+    x1 = min(measure.right - ox - int(round(0.7 * spacing)), _right_bar(staff, measure))
+    # 谱头后面紧跟着小节线。空出一大截的是真的小节：连进来的延音弧和淡色的音和升号粘成一段，也算成了谱头。
+    if not 0 < x1 - x0 <= 4 * spacing:
         return False
     segments = _segments(staff[:, x0:x1].sum(axis=0) > 0, max(1, int(round(0.3 * spacing))))
     for a, b in segments:

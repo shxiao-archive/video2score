@@ -199,7 +199,7 @@ def _settle_meters(measures: list[ScoreMeasure]) -> None:
 def _fit_meter(notes: list[ScoreNote], meter: Fraction) -> tuple[list[ScoreNote], str] | None:
     """一小节的时值超出拍号：依次试几种改动，正好填满就用。返回改好的音符和改了什么；都不行返回 None。
 
-    1. 去掉占位休止（五线谱上多认出的符头）；
+    1. 去掉占位休止（五线谱上多认出的符头）；只有一个音、它自己就填满一小节的，休止全去掉；
     2. 连着符杠、却读成四分或更长的音改成八分（符杠连着的音不会比八分长）；
     以下几种只在恰好一处能填满时才改：
     3. 去掉一个附点；4. 去掉一个休止；5. 连着三个一样长的音改成三连音；6. 把一个音减半（少数了一道符杠）。
@@ -213,6 +213,10 @@ def _fit_meter(notes: list[ScoreNote], meter: Fraction) -> tuple[list[ScoreNote]
     trial = [note for note in notes if not note.placeholder]
     if len(trial) < len(notes) and total(trial) == meter:
         return trial, "去掉五线谱上多认出的音"
+    # 1b. 只有一个音、它自己就填满一小节：读到的休止都是假的（行首调号的升降号）。
+    alone = [index for index in main if not notes[index].rest]
+    if len(alone) == 1 and notes[alone[0]].duration == meter:
+        return [note for index, note in enumerate(notes) if note.grace or index == alone[0]], "去掉和全音符挤在一起的休止"
     # 2. 符杠连着的长音。
     linked = set()
     for a, b in zip(main, main[1:]):

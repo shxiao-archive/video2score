@@ -319,8 +319,9 @@ def _joined_sl(mask: np.ndarray, box: tuple[int, int, int, int, int], spacing: f
     return bool(low[:left].all() and (part[:, left:].sum(axis=0) >= 0.7 * height).any() and (tops[left:] <= 0.15 * height).any())
 
 
-def _arcs(window: np.ndarray, side: int, spacing: float, min_width: float = 1.0, along: bool = False) -> list[tuple[int, int]]:
-    """带里弯的细墨块的左右范围。min_width：至少多宽（线距）。along：粗细按外沿弧长算（五线谱延音线），否则按宽算（TAB 击勾弦）。"""
+def _arcs(window: np.ndarray, side: int, spacing: float, min_width: float = 1.0, along: bool = False, stroke: float = 0.25) -> list[tuple[int, int]]:
+    """带里弯的细墨块的左右范围。min_width：至少多宽（线距）。along：粗细按外沿弧长算（五线谱延音线），否则按宽算（TAB 击勾弦）。
+    stroke：平均最多多粗（线距）。"""
     out: list[tuple[int, int]] = []
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(window.astype(np.uint8), connectivity=8)
     for index in range(1, count):
@@ -333,11 +334,11 @@ def _arcs(window: np.ndarray, side: int, spacing: float, min_width: float = 1.0,
         centres = np.array([pick(np.flatnonzero(column)) for column in mask.T if column.any()], float)
         if centres.size < 6:
             continue
-        # 细：平均粗不到 0.25 个线距。五线谱的延音线按外沿的弧长算：又短又陡的连线（两头都在加线外的符头）弧长比宽长一截，
+        # 细：平均粗不到 stroke（0.25）个线距。五线谱的延音线按外沿的弧长算：又短又陡的连线（两头都在加线外的符头）弧长比宽长一截，
         # 按宽算会显得太粗。TAB 上按宽算：背景色块、锯齿杂块的外沿逐列折线长会把它们算细（按弧长约 0.18 以上）；
         # 弧顶粘着 H、P 字母的真弧线按宽算偏粗，按弧长只有 0.13 上下，不到 0.16 也算。
         length = float(np.hypot(1.0, np.diff(centres)).sum() + 1.0)
-        if area > 0.25 * spacing * (length if along else w) and (along or area > 0.16 * spacing * length):
+        if area > stroke * spacing * (length if along else w) and (along or area > 0.16 * spacing * length):
             continue
         quarter = centres.size // 4
         ends = (centres[:quarter].mean() + centres[-quarter:].mean()) / 2.0

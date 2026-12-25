@@ -18,15 +18,15 @@ from video2score.ocr import _font_paths, fit_gray
 # 下面这些名字搬到了子模块；这里照样导出，原来的导入路径都还能用。
 from video2score.tab_glyph import (  # noqa: F401
     _CLEAR_MARGIN, _EXTRA, _TWIN, MIN_MARGIN, MIN_SCORE, _Glyph, Bank, FretNote, Onset, TabStaff,
-    _chamfer_decide, _circle_digit, _claim, _cluster, _columns, _digit_scores, _distinct, _glyphs, _keep_brackets,
+    _chamfer_decide, _circle_digit, _claim, _cluster, _columns, _digit_scores, _distinct, _end_height, _glyphs, _keep_brackets,
     _longest_run, _on_string, _open_circle, _ranked, _rejoin, _render, _shifted_corr,
     _tab_bank_from_fonts, _through_line, _trim_line_stubs, _union, _unit_rows, _widen,
     adapted_tab_bank, classify, tab_bank,
 )
 from video2score.tab_segment import (  # noqa: F401
     _MAX_SPLITS, _arc_side, _below_arc, _crop, _even_split, _join_slash, _largest_part, _looks_like_rest,
-    _cut_digit, _in_symbol, _looks_like_x, _narrow, _paren_side, _read_glyph, _segment_note, _segments, _single_stroke,
-    _slash_direction, _slash_prefix, _split_count, _split_run, _split_slash, _top_bar,
+    _cut_digit, _in_symbol, _looks_like_x, _mend, _narrow, _paren_side, _read_glyph, _segment_note, _segments, _single_stroke,
+    _slash_direction, _slash_prefix, _split_count, _split_run, _split_slash, _thick_stroke, _top_bar,
     _trim_sparse_edges, _without_tails, _x_beside,
 )
 from video2score.tab_marks import (  # noqa: F401
@@ -92,7 +92,9 @@ def read_frets(
     # 断成两截的斜线先拼回去再量字高：音少的小节里几截斜线会把字高拉低一截。
     tall = float(np.percentile([glyph.height for glyph in glyphs], 90))
     rows = [_join_slash(sorted((glyph for glyph in glyphs if glyph.string == string), key=lambda glyph: glyph.x0), tall) for string in range(staff.strings)]
-    typical = _digit_height([glyph.height for glyph in glyphs if not 0 <= glyph.string < staff.strings] + [glyph.height for row in rows for glyph in row], spacing)
+    heights = [glyph.height for glyph in glyphs if not 0 <= glyph.string < staff.strings] + [glyph.height for row in rows for glyph in row]
+    # 比弦距高出三成以上的不是字（休止符、弧线被弦线切下的一截），字少的小节里会把字高拉高：有一个字那么高的块就只看它们。
+    typical = _digit_height([height for height in heights if 0.6 * spacing <= height <= 1.3 * spacing] or heights, spacing)
     notes: list[FretNote] = []
     for string, row in enumerate(rows):
         found: list[FretNote] = []
@@ -133,13 +135,15 @@ def read_frets(
 
 def _groups(row: list[_Glyph], typical: float, region: np.ndarray, line: float) -> list[list[_Glyph]]:
     """同一根弦上左右紧挨着的几个字是一个品位（10、12、17），括号也并进来。
-    等宽字体的 1 很窄、两边留白多，按边量显得隔得远：中心距不到 1.15 个字高、中间又看不到弦线（一个数垫着一整块白底）的也算紧挨着。"""
+    等宽字体的 1 很窄、两边留白多，按边量显得隔得远：中心距不到 1.15 个字高、中间又看不到弦线（一个数垫着一整块白底）的也算紧挨着。
+    中心按字身量：2 后面粘着的一截平斜线不算。"""
     groups: list[list[_Glyph]] = []
     for glyph in row:
         if groups:
             last = groups[-1][-1]
             near = glyph.x0 - last.x1 <= 0.55 * typical
-            if not near and min(last.width, glyph.width) <= 0.35 * typical and (glyph.x0 + glyph.x1 - last.x0 - last.x1) / 2.0 <= 1.15 * typical:
+            left, right = (_without_tails(item, typical) or item for item in (last, glyph))
+            if not near and min(last.width, glyph.width) <= 0.35 * typical and (right.x0 + right.x1 - left.x0 - left.x1) / 2.0 <= 1.15 * typical:
                 row_y = int(round(line))
                 near = bool((region[max(0, row_y - 2) : row_y + 3, last.x1 + 1 : glyph.x0 - 1].max(axis=0) < 60).mean() > 0.7)
             if near:
@@ -168,6 +172,9 @@ def _read_group(
         # 一两像素宽的细条（斜线、弦线抹剩的边）不是字，也不能把 "11" 隔成两个 "1"。
         if typical and glyph.width < 0.15 * typical:
             continue
+        # 已经拼进前一个数字里的碎块。
+        if read and read[-1][0].x0 <= glyph.x0 and glyph.x1 <= read[-1][0].x1 and glyph is not read[-1][0]:
+            continue
         # 左右大半落在同组另一个更宽的块里的小块，是那个字（X、0）被切下来的一笔，不是斜线，也不单独算字。
         if any(
             other is not glyph and other.width > glyph.width and min(glyph.x1, other.x1) - max(glyph.x0, other.x0) >= 0.6 * glyph.width
@@ -182,6 +189,15 @@ def _read_group(
             read.append((glyph, slash, 0.0, np.zeros((20, 12), np.float32)))
             continue
         label, score, canvas = _read_glyph(glyph, region, bank)
+        whole = _mend(glyph, region, typical) if typical and (label is None or score < 0.8) else None
+        if whole is not None:
+            whole_label, whole_score, whole_canvas = _read_glyph(whole, region, bank)
+            if whole_label is not None and whole_label.isdigit() and whole_score >= 0.75 and whole_score > score:
+                # 前面已经单独读过的左半截并进来了。
+                while read and whole.x0 <= read[-1][0].x0 and read[-1][0].x1 <= whole.x1:
+                    read.pop()
+                read.append((whole, whole_label, whole_score, whole_canvas))
+                continue
         # 被弦线穿过的半截斜线也像 X：没把握、又看不出两道交叉斜笔的不算 X。
         if label in ("x", "X") and score < 0.7 and not _looks_like_x(glyph):
             label = None
@@ -203,19 +219,21 @@ def _read_group(
         # 滑出的斜线（数字后面拖着的"\\"、"/"）和数字差不多高。认不成有把握的数字、又像斜线，就是它。
         # 闷音的 X 也是斜笔，认成 X 的不算。
         if typical and glyph.height < 1.15 * typical and glyph.width < 1.6 * typical and label not in ("x", "X") and (label is None or score < 0.7):
-            slash = _slash_direction(glyph) if _single_stroke(glyph) else None
+            slash = _slash_direction(glyph) if _single_stroke(glyph) or _thick_stroke(glyph, typical) and not _top_bar(glyph) else None
             if slash is not None:
                 read.append((glyph, slash, 0.0, np.zeros((20, 12), np.float32)))
                 continue
         if label is None and glyph.trimmed is not None and glyph.trimmed is not glyph and glyph.trimmed.height >= 0.5 * typical:
             label, score, canvas = _read_glyph(glyph.trimmed, region, bank)
-        if label is None and typical and glyph.height > 1.25 * typical:
-            # 击勾弦的弧线从上面搭在数字上，连成一个高块：只留下面一个字高再认。
+        if (label is None or label.isdigit() and score < 0.75) and typical and glyph.height > 1.25 * typical:
+            # 击勾弦的弧线从上面搭在数字上，连成一个高块：只留下面一个字高再认。已经勉强认成数字的，要认得准得多才换。
             cut = _below_arc(glyph, typical)
             if cut is not None:
                 cut_label, cut_score, cut_canvas = _read_glyph(cut, region, bank)
-                if cut_label is not None and cut_label.isdigit():
-                    arcs[id(cut)] = _arc_side(glyph, cut)
+                if cut_label is not None and cut_label.isdigit() and (label is None or cut_score >= max(0.85, score + 0.1)):
+                    # 切出来的数字都读不太准，多半是压着背景的碎块，上面那截不当弧线；整块就认得出的只是蹭到弧线的一头，看不出往哪边伸。
+                    if label is None and cut_score >= 0.7:
+                        arcs[id(cut)] = _arc_side(glyph, cut)
                     glyph, label, score, canvas = cut, cut_label, cut_score, cut_canvas
         # 整块有半个高那么宽：括号和 1 都没这么宽（弧线的一头断开挂在 4 的脚下，整块会认成 1）。
         wide = glyph.width > 0.5 * glyph.height

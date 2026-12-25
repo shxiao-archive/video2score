@@ -192,7 +192,9 @@ def _glyphs(region: np.ndarray, lines: list[float], spacing: float) -> list[_Gly
             keep = int(round(1.25 * spacing))
             block = labels[y : y + height, x : x + width] == index
             digit = int(round(0.6 * spacing))
-            left_tall, right_tall = (np.count_nonzero(end.any(axis=1)) >= 0.7 * spacing for end in (block[:, :digit], block[:, -digit:]))
+            left_tall, right_tall = (
+                _end_height(cleaned, band, y, y + height, start, start + digit) >= 0.7 * spacing for start in (x, x + width - digit)
+            )
             spans = [(0, keep)] if left_tall or not right_tall else []
             if right_tall:
                 spans.append((max(keep if left_tall else 0, width - keep), width))
@@ -228,6 +230,22 @@ def _glyphs(region: np.ndarray, lines: list[float], spacing: float) -> list[_Gly
         glyph.string = string
         kept.append(glyph)
     return kept
+
+
+def _end_height(cleaned: np.ndarray, band: np.ndarray, y0: int, y1: int, x0: int, x1: int) -> int:
+    """一块（y0～y1 行）在 x0～x1 这一头有几行墨。隔着抹掉的弦线正对着的另一截也算：
+    12 后面拖着滑落的弧线时，弧线只连着 2 的下半截，光看这半截不到一个字高。"""
+    used = cleaned[:, x0:x1].any(axis=1)
+    rows = int(np.count_nonzero(used[y0:y1]))
+    for edge, step in ((y0 - 1, -1), (y1, 1)):
+        gap = 0
+        while 0 <= edge < len(used) and band[edge, 0] and not used[edge]:
+            edge, gap = edge + step, gap + 1
+        half = 0
+        while 0 <= edge < len(used) and used[edge]:
+            edge, half = edge + step, half + 1
+        rows += gap + half if gap and half else 0
+    return rows
 
 
 def _keep_brackets(stems: np.ndarray, ink: np.ndarray, spacing: float) -> None:
