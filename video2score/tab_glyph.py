@@ -231,13 +231,18 @@ def _glyphs(region: np.ndarray, lines: list[float], spacing: float) -> list[_Gly
 
 
 def _keep_brackets(stems: np.ndarray, ink: np.ndarray, spacing: float) -> None:
-    """字体的括号高、中段又直，那一段会被当成符干抹掉，只剩两条边：单独一块、高 1.1～1.4 个线距、比自己的笔画宽一倍左右的弯笔不抹。"""
+    """字体的括号高、中段又直，那一段会被当成符干抹掉，只剩两条边：单独一块、高 1.1～1.4 个线距、比自己的笔画宽一倍左右的弯笔不抹。
+    字比弦距还高一点时（1.1～1.2 个线距），4 的竖笔也够长：单独一块、有一个字宽（0.5～0.9 个线距）的也不抹。"""
     if not stems.any():
         return
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(ink, connectivity=8)
     for index in range(1, count):
         x, y, width, height, area = (int(value) for value in stats[index])
-        if 1.1 * spacing <= height <= 1.4 * spacing and 1.8 * area / height <= width <= 0.5 * spacing:
+        bracket = height <= 1.4 * spacing and 1.8 * area / height <= width <= 0.5 * spacing
+        digit = height <= 1.2 * spacing and 0.5 * spacing < width <= 0.9 * spacing
+        # 顶着上下沿的是截短的符干（线脚上还粘着一点弦线，显得有笔画两倍宽），不是括号。
+        inside = 0 < y and y + height < ink.shape[0]
+        if inside and height >= max(9, int(round(1.1 * spacing))) and (bracket or digit):
             stems[y : y + height, x : x + width][labels[y : y + height, x : x + width] == index] = 0
 
 

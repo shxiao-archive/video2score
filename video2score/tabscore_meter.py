@@ -140,6 +140,16 @@ def _settle_meters(measures: list[ScoreMeasure]) -> None:
         elif index > 0 and measure.signature and measure.signature != current and _meter_outvoted(measures, sounding, index, measure.signature, current):
             # 误读的拍号常把读错的那个音删掉，这一小节时值反倒对上了：看后面的小节还是不是原来的拍号。
             measure.issues.append(f"读到拍号 {measure.signature}，后面的小节还是 {current}，没采用")
+        elif (
+            index > 0
+            and measure.signature == current != total
+            and total in _METERS
+            and index + 1 < len(measures)
+            and measures[index + 1].signature == current
+        ):
+            # 拍号没变不会印，下一小节又印了一遍原来的：这一小节临时换了拍，印的数字读错了（被延音线横穿的 2 像 4），按时值算。
+            measure.issues.append(f"读到拍号 {current}，和时值 {total} 对不上、下一小节又印了 {current}：按时值算")
+            current = total
         elif measure.signature:
             current = measure.signature
         elif measure.new_meter and total in _METERS:
@@ -337,6 +347,9 @@ def _expand_multirests(
     learned = _learn_rest_digits(measures, digits)
     for index in unresolved:
         count = read_multirest(digits[index], learned, cut[index]) if index < len(digits) else None
+        if count is not None and count == measures[index].number and not (rests and rests[index]):
+            # 没有粗横杠，上面的数字又就是它自己的号：是印得粗的小节号，普通的一小节休止。
+            continue
         if count is not None:
             measures[index].rests_after = count - 1
             if cut[index]:

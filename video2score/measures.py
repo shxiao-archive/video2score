@@ -257,28 +257,32 @@ def join_turn(before: FrameMeasures, after: FrameMeasures, finder: MeasureFinder
     有的视频翻页后从截断处或更早接着显示，两截有一段重叠：在重叠里找出两页差多少，把两帧左右接成一张宽图，
     照常切小节，跨过接缝的那一格就是它。找不到重叠（翻页后真的少了一截）就不拼。
     """
-    if finder.scale != 1.0 or finder.page or any(value is not None for value in finder.ratios):
-        # shortcut: 放大、整页视图、手动框谱面时不拼（框和坐标要另算），遇到这样翻页的视频再补。
+    if finder.page or any(value is not None for value in finder.ratios):
+        # shortcut: 整页视图、手动框谱面时不拼（框和坐标要另算），遇到这样翻页的视频再补。
         return None
     if len(before.rows) != 1 or len(after.rows) != 1 or not before.measures or not after.measures:
         return None
-    spacing = before.spacing
-    if abs(after.spacing - spacing) > 0.06 * spacing or abs(after.rows[0] - before.rows[0]) > 0.3 * spacing:
+    if abs(after.spacing - before.spacing) > 0.06 * before.spacing or abs(after.rows[0] - before.rows[0]) > 0.3 * before.spacing:
         return None
-    last = max(measure.right for measure in before.measures)
-    first = min(measure.left for measure in after.measures)
-    end, start = before.box[2], after.box[0]
+    # 小节坐标是放大后的，画面没放大：都换回画面上的像素来比、来接，接好的图再照样放大切小节。
+    scale = finder.scale
+    spacing = before.spacing / scale
+    lines = [(before.measures[0].top + line) / scale for line in before.measures[0].lines]
+    last = int(round(max(measure.right for measure in before.measures) / scale))
+    first = int(round(min(measure.left for measure in after.measures) / scale))
+    end = int(round(before.box[2] / scale))
+    start = _faded_until(after.frame.rgb, lines, spacing, int(round(after.box[0] / scale)), first)
     need = int(round(2.0 * spacing))
     if end - last < need or first - start < need:
         return None
     # 只比谱线那几行：上面的小节号、下面的符干在两页里露出的多少不一样。
-    top = before.measures[0].top
-    y0 = max(0, int(round(top - 0.5 * spacing)))
-    y1 = int(round(top + before.measures[0].lines[-1] + 0.5 * spacing))
+    y0 = max(0, int(round(lines[0] - 0.5 * spacing)))
+    y1 = int(round(lines[-1] + 0.5 * spacing))
     a, b = _glyph_mask(before.frame.rgb[y0:y1], spacing), _glyph_mask(after.frame.rgb[y0:y1], spacing)
-    found_shift = None
+    best: tuple[float, int] | None = None
     # 翻页后的左沿落在截断那一格里（last 到 end 之间），那一格的右线在翻页前的画面外。
-    # 从重叠最长的试起，取第一个对得上的：一拍一个同样的和弦时，错开一拍也对得上，翻页后多半从那一格开头附近接着显示。
+    # 从重叠最长的试起，取第一个对得上的（挨着的几个像素都对得上时取最准的）：
+    # 一拍一个同样的和弦时，错开一拍也对得上，翻页后多半从那一格开头附近接着显示。
     for shift in range(last - start + 1, end - start - need + 1):
         if first + shift <= end:
             continue
@@ -286,20 +290,37 @@ def join_turn(before: FrameMeasures, after: FrameMeasures, finder: MeasureFinder
         pa, pb = a[:, left:end], b[:, left - shift : end - shift]
         if pa.sum() + pb.sum() < 0.5 * spacing * spacing:  # 重叠里至少有一两个字
             continue
-        if signature_distance(pa, pb) <= _JOIN_DISTANCE:
-            found_shift = shift
+        distance = signature_distance(pa, pb)
+        if best is not None and distance >= best[0]:
             break
-    if found_shift is None:
+        if distance <= _JOIN_DISTANCE:
+            best = (distance, shift)
+    if best is None:
         return None
-    shift = found_shift
+    shift = best[1]
     seam = (start + shift + end) // 2
     rgb = np.concatenate([before.frame.rgb[:, :seam], after.frame.rgb[:, seam - shift :]], axis=1)
-    found = frame_measures(Frame(before.frame.index, before.frame.seconds, rgb))
+    found = frame_measures(Frame(before.frame.index, before.frame.seconds, rgb), scale=scale)
     tolerance = max(3.0, 0.3 * spacing)
     for measure in found.measures if found is not None else []:
-        if abs(measure.left - last) <= tolerance and abs(measure.right - (first + shift)) <= tolerance:
+        if abs(measure.left / scale - last) <= tolerance and abs(measure.right / scale - (first + shift)) <= tolerance:
             return measure
     return None
+
+
+def _faded_until(rgb: np.ndarray, lines: list[float], spacing: float, left: int, first: int) -> int:
+    """有的软件翻页后把谱头淡淡地钉在画面左边，盖住滚到它底下的谱：谱线从 left 起一路是淡的，过了谱头才变回正常的深浅。
+    返回谱头盖到哪一列；左边没有淡掉的一截返回 left。first 是第一根小节线，它右边的谱线拿来当正常的深浅。"""
+    y0 = max(0, int(lines[0] - spacing))
+    ink = darkness_map(rgb[y0 : int(lines[-1] + spacing) + 1])
+    rows = [int(round(line)) - y0 for line in lines]
+    profile = np.median([ink[max(0, row - 1) : row + 2].max(axis=0) for row in rows], axis=0).astype(np.uint8)
+    # 谱线被谱号、音符压着的几列忽深忽浅，半个线距里取中位数。
+    profile = cv2.medianBlur(profile[None, :], 2 * max(1, int(round(0.25 * spacing))) + 1)[0]
+    faint = np.flatnonzero(profile[left:first] < 0.7 * np.median(profile[first:]))
+    if not faint.size or len(faint) < 0.7 * (faint[-1] + 1):
+        return left
+    return left + int(faint[-1]) + 1
 
 
 def _glyph_mask(rgb: np.ndarray, spacing: float) -> np.ndarray:
@@ -435,6 +456,28 @@ def _panel_edge(gray: np.ndarray, system: System) -> int | None:
     return None
 
 
+def _rest_left(darkness: np.ndarray, system: System, panel: int, right: int) -> int | None:
+    """钉住的谱头右沿 panel 和第一根小节线 right 之间，正好露着一整格的整小节休止：返回这一格的左边界，不是返回 None。
+    整小节休止画在小节正中，按它到右小节线的距离翻到左边就是左边界；没伸到谱头底下、那里又没有小节线，就是全曲第 1 小节：
+    它的谱头正好是钉住的那块，左边本来没有小节线。有音的第 1 小节看不出左边有没有被盖住，不认。"""
+    staff, spacing = system.staves[0], system.spacing
+    x0 = panel + int(round(0.5 * spacing))
+    if staff.count != 5 or right - x0 < 2 * spacing:
+        return None
+    top = max(0, int(system.top - spacing))
+    ink = (darkness[top : int(system.bottom + spacing) + 1, x0 : right - int(round(0.3 * spacing))] >= 128).astype(np.uint8)
+    ink = cv2.subtract(ink, cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, int(round(2 * spacing))), np.uint8)))
+    ys, xs = np.nonzero(ink)
+    if not ys.size:
+        return None
+    width, height = int(np.ptp(xs)) + 1, int(np.ptp(ys)) + 1
+    hangs = staff.lines[1] - 0.2 * spacing <= top + ys.min() and top + ys.max() < staff.lines[1] + 0.75 * spacing
+    if not (hangs and 0.8 * spacing <= width <= 1.7 * spacing and height >= 0.25 * spacing and len(ys) >= 0.7 * width * height):
+        return None
+    left = 2 * (x0 + int(xs.min()) + width // 2) - right
+    return left if left >= panel else None
+
+
 def _system_measures(
     frame: Frame,
     system: System,
@@ -464,7 +507,10 @@ def _system_measures(
         if panel is not None and left < panel:
             # 固定的谱头和它右边露出来的半格：只当谱头，并进第一小节左边的前缀图。
             head_left = left if head_left is None else head_left
-            continue
+            rest_left = _rest_left(darkness, system, panel, right)
+            if rest_left is None:
+                continue
+            left = rest_left
         if right - left < min_width:
             continue
         measure = Measure(
@@ -549,13 +595,14 @@ def _beat_box(tinted: np.ndarray | None, system: System) -> np.ndarray | None:
 
 def _pick_labels(labels: list) -> None:
     """每个号区在原图和补了彩色的那份之间挑。彩色的号只剩一圈描边、里面是彩色：补进来的彩色墨比原有的深色墨还多，
-    而且过半紧贴着深色墨（离它不到 0.2 个线距，被描边包着），才用彩色那份；成片离深色墨远的彩色是背景插画。"""
+    而且过半紧贴着深色墨（离它不到 0.2 个线距，被描边包着），才用彩色那份；成片离深色墨远的彩色是背景插画。
+    彩色的那些和黑字一样黑时不用比多少：深红的号色差正好在“彩色”的门槛上下，只被抹掉零星几块。"""
     for measure, name, plain, coloured in labels:
         found = plain
         if plain is not None and coloured is not None:
             added = coloured[0] != plain[0]
             ink = plain[0] > _LABEL_TINT
-            if int(added.sum()) > int(ink.sum()):
+            if int(added.sum()) > int(ink.sum()) or (added.any() and np.median(coloured[0][added]) >= _LABEL_BLACK):
                 size = 2 * max(1, int(round(_LABEL_HUG * measure.spacing))) + 1
                 hug = cv2.dilate(ink.astype(np.uint8), np.ones((size, size), np.uint8)).astype(bool)
                 if 2 * int((added & hug).sum()) >= int(added.sum()):
@@ -567,6 +614,8 @@ def _pick_labels(labels: list) -> None:
 
 # 彩色小节号的像素至少这么深（darkness 的刻度）；更淡的彩色是背景。
 _LABEL_TINT = 80
+# 彩色像素深到这么多就和黑字一样黑（背景插画、黑字边上染了色的一圈都淡得多）。
+_LABEL_BLACK = 230
 # 彩色号的填充离它的深色描边不超过这么多线距。
 _LABEL_HUG = 0.2
 

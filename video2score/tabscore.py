@@ -21,7 +21,7 @@ from video2score.images import read_gray
 from video2score.header import key_signature
 from video2score.inkcheck import tab_digit_ink
 from video2score.measures import ABOVE_OVERLAP
-from video2score.rhythm import BASE, Event, dashed_stem_event, fermatas, has_accidental, read_staff_rhythm, staff5, stem_event, whole_event
+from video2score.rhythm import BASE, Event, dashed_stem_event, fermatas, has_accidental, link_added, read_staff_rhythm, staff5, stem_event, whole_event
 from video2score.tab import (
     Bank,
     FretNote,
@@ -38,6 +38,7 @@ from video2score.tab import (
     read_frets,
     repeat_signs,
     staccato_dots,
+    staff_attacks,
     tab_staff,
     vibratos,
     vote_frets,
@@ -60,7 +61,7 @@ from video2score.tabscore_meter import (  # noqa: F401
     _with_base,
 )
 from video2score.tabscore_link import (  # noqa: F401
-    _from_reserve, _link_across_bars, _link_arcs, _link_bends, _link_slides, _link_ties, _link_vibrato, _merge_slurs,
+    _from_reserve, _link_across_bars, _link_arcs, _link_bends, _link_filled, _link_slides, _link_ties, _link_vibrato, _merge_slurs,
     _PAIRS, _pair, _repair_pairs, _score_note, _slide_owners, _tie_arcs,
 )
 from video2score.tabscore_xml import (  # noqa: F401
@@ -386,9 +387,11 @@ def read_job(
                     measure.issues.append(f"反复线上方印的遍数看不清，先按 {measure.repeat_times} 遍写，请核对")
             else:
                 measure.repeat_times = 2
+    _staff_letters(measures, loaded)
     facts = _extract_facts(job_dir, loaded, measures, starts)
     if marks is None:
         marks = score_marks(job_dir)
+    _tempo_changes(measures, loaded, marks.tempo)
     return assemble_score(measures, library, marks, facts, opening=opening, bass=bass, trace=trace)
 
 
@@ -486,13 +489,14 @@ def _upscaled(job_dir: Path) -> bool:
 
 
 def _voted_stem(frames: list[np.ndarray], staff, bars: tuple[int, int], x: float, limit: tuple[float, float]) -> Event | None:
-    """参考帧（第一张）上有符干时每帧都量，取多数帧的读法：背景里的暗影只在一两帧里压着符尾，时值和符头高度都会量错。一样多时信参考帧。"""
+    """参考帧（第一张）上有符干时每帧都量，取多数帧的读法：背景里的暗影只在一两帧里压着符尾，时值和符头高度都会量错。一样多时信符杠符尾少的
+    （影子只会添墨），还一样信参考帧。"""
     first = stem_event(frames[0], staff, bars, x, limit)
     if first is None:
         return None
     found = [first] + [event for frame in frames[1:] if (event := stem_event(frame, staff, bars, x, limit)) is not None]
     votes = Counter((event.duration, event.stem_up) for event in found)
-    return max(found, key=lambda event: votes[event.duration, event.stem_up])
+    return max(found, key=lambda event: (votes[event.duration, event.stem_up], -event.beams))
 
 
 def _read_measure(
@@ -626,7 +630,8 @@ def _read_measure(
             if bent is not None:
                 events = [event for event in events if not (event.rest and bent < event.x <= tip + 0.5 * staff.spacing)]
         notes, issues = _pair(
-            events, groups, tab.spacing, staff, lambda x: _voted_stem(frames, staff, bars, x, limit) or whole_event(image, staff, x, reach) or dashed_stem_event(image, staff, bars, x, limit), reserve
+            events, groups, tab.spacing, staff, lambda x: _voted_stem(frames, staff, bars, x, limit) or whole_event(image, staff, x, reach) or dashed_stem_event(image, staff, bars, x, limit), reserve,
+            link=lambda known, added: link_added(image, known, added, staff.spacing),
         )
         for note in notes:
             if note.frets and note.x is not None and note.staff_y is not None and all(fret.dead for fret in note.frets):
@@ -685,6 +690,59 @@ def _attacks(
             if seen * 2 > len(letters) or (trusted is not None and near(trusted, kind)):
                 note.marks.add(kind)
                 break
+
+
+def _staff_letters(measures: list[ScoreMeasure], loaded: list[_LoadedMeasure]) -> None:
+    """拍弦、勾弦的 S / P 印在五线谱上方（不在 TAB 上方）的谱。整首一起看才定，不然小节号、和弦名里像 S、P 的字会混进来：
+
+    每格一半以上的帧都看到的字母，按横坐标配上最近的音；S、P 各有 4 个以上，字高一样（差 12% 以内），
+    而且字母和音的左右错位是同一个数（字母常比符头偏右一点，同一首里每个都偏一样多，差 0.2 个线距以内）的占八成以上，
+    才算这首的拍勾弦印在这里。击勾弦弧线上的 "P" 印在两个音中间，错位对不上，不算。
+    上头被小节图上沿切了一点的（高音上面的字母）不参加定整首，定下来以后剩六成半以上高的也收。
+    """
+    found: list[tuple[ScoreNote, str, float, float]] = []
+    cut: list[tuple[ScoreNote, str, float, float]] = []
+    for measure, item in zip(measures, loaded):
+        notes = [note for note in measure.notes if not note.rest and not note.grace and note.frets]
+        if item.staff is None or item.tab is None or not notes:
+            continue
+        frames = [staff_attacks(image, item.staff.top, item.staff.spacing, tuple(item.record["bars"])) for image in item.images]
+        for x, kind, height, clipped in frames[0]:
+            seen = sum(any(other == kind and abs(ox - x) <= 0.3 * item.staff.spacing for ox, other, *_rest in frame) for frame in frames)
+            note = min(notes, key=lambda note: abs(note.frets[0].x - x))
+            shift = (x - note.frets[0].x) / item.tab.spacing
+            if 2 * seen > len(frames) and abs(shift) <= 0.6:
+                (cut if clipped else found).append((note, kind, shift, height / item.staff.spacing))
+    if not found:
+        return
+    size = float(np.median([height for *_rest, height in found]))
+    found = [entry for entry in found if abs(entry[3] - size) <= 0.12 * size]
+    usual = float(np.median([shift for _note, _kind, shift, _height in found]))
+    good = [(note, kind) for note, kind, shift, _height in found if abs(shift - usual) <= 0.2]
+    kinds = Counter(kind for _note, kind in good)
+    if min(kinds["slap"], kinds["pop"]) < 4 or len(good) < 0.8 * len(found):
+        return
+    good += [(note, kind) for note, kind, shift, height in cut if abs(shift - usual) <= 0.2 and 0.65 * size <= height <= 1.12 * size]
+    for note, kind in good:
+        if not note.marks & {"slap", "pop"}:
+            note.marks.add(kind)
+
+
+def _tempo_changes(measures: list[ScoreMeasure], loaded: list[_LoadedMeasure], tempo: int | None) -> None:
+    """中途印的 "♩ = 数字"：一半以上的帧读出同一个数、和前面的速度不一样，就提醒一句（谱里只写开头的速度）。"""
+    from video2score.marks import read_tempo
+
+    for index, (measure, item) in enumerate(zip(measures, loaded)):
+        staff = item.staff or item.tab
+        if index == 0 or staff is None or not item.images:
+            continue
+        spacing = float(item.record["spacing"])
+        read = Counter(read_tempo(image, staff.top, spacing, tuple(item.record["bars"])) for image in item.images)
+        value, votes = read.most_common(1)[0]
+        if value is None or 2 * votes <= len(item.images) or value == tempo:
+            continue
+        tempo = value
+        measure.issues.append(f"这里印着速度 {value}，只写了开头的速度，请自己改")
 
 
 def _vote_bends(readings: list[list[tuple[float, float]]], spacing: float) -> list[tuple[float, float]]:
@@ -840,6 +898,7 @@ def _notes_from_heads(measures: list[ScoreMeasure], marks: Marks) -> None:
     放在同一小节里前后最近那个音所在的弦上（品位 0~24 才用）；整小节时值对得上拍号时才补，对不上的多半是多认的符头。
     前一个音是推弦的：这是推上去以后延着的音（GP 在 TAB 上不写数字，五线谱上画推到的音高），接成推弦那个音的延音。"""
     keys = _measure_keys(measures, marks.key or 0)
+    filled: list[ScoreNote] = []
     previous_sounding: dict[int, ScoreNote | None] = {}
     last: ScoreNote | None = None
     for measure in measures:
@@ -911,8 +970,10 @@ def _notes_from_heads(measures: list[ScoreMeasure], marks: Marks) -> None:
                     note.rest, note.placeholder = False, False
                     note.frets = [FretNote(string, fret, 0.0, 0, 0, 0.5)]
                     note.kind = note.kind if note.kind else _kind(note.duration)
+                    filled.append(note)
                     measure.issues.append(f"TAB 上没读到的音，按五线谱符头补成 {string} 弦 {fret} 品")
                     break
+    _link_filled(measures, filled)
 
 
 # 调号右端到 TAB 上第一个品位至少隔这么多个线距（第一个音的符头在调号后面）。

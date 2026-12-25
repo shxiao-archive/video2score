@@ -25,14 +25,14 @@ from video2score.tab_glyph import (  # noqa: F401
 )
 from video2score.tab_segment import (  # noqa: F401
     _MAX_SPLITS, _arc_side, _below_arc, _crop, _even_split, _join_slash, _largest_part, _looks_like_rest,
-    _cut_digit, _looks_like_x, _narrow, _paren_side, _read_glyph, _segment_note, _segments, _single_stroke,
+    _cut_digit, _in_symbol, _looks_like_x, _narrow, _paren_side, _read_glyph, _segment_note, _segments, _single_stroke,
     _slash_direction, _slash_prefix, _split_count, _split_run, _split_slash, _top_bar,
     _trim_sparse_edges, _without_tails, _x_beside,
 )
 from video2score.tab_marks import (  # noqa: F401
     _arc_ends, _arcs, _attach_slashes, _attack_letter, _between_slide, _cut_arc, _deepest, _dot_pair, _exit_slide,
     _flat_slash, _joined_sl, _legato_text, _lone_slash, _period, _runs, bass_attacks, bends, legato_letters,
-    drop_ghost_slides, ending_bracket, mark_arcs, repeat_signs, staccato_dots, vibratos,
+    drop_ghost_slides, ending_bracket, mark_arcs, repeat_signs, staccato_dots, staff_attacks, vibratos,
 )
 
 
@@ -97,7 +97,7 @@ def read_frets(
     for string, row in enumerate(rows):
         found: list[FretNote] = []
         lone: list[tuple[_Glyph, str]] = []
-        for group in _groups(row, typical):
+        for group in _groups(row, typical, region, lines[string]):
             read = _read_group(group, region, string, bank, typical)
             # 没有数字、只有一两块方向一致的斜笔（斜线常被弦线切成上下两半）：一道单独的斜线。
             slashes = [_lone_slash(glyph, region, bank, typical) for glyph in group] if not read and len(group) <= 2 else []
@@ -121,19 +121,28 @@ def read_frets(
                 if first.slide_next:
                     second.slide_in = None
         # 这根弦上最后一个音后面一直伸到小节线的斜线：连奏滑音连到下一小节（斜线贴着弦线，找字块时被当成弦线抹掉了）。
-        if ordered and bars is not None and ordered[-1].slide is None:
+        # 已经挂了斜线的也看：长斜线只截到左边一截，会被当成滑出。小节线前两个线距里也是斜线才算伸过去的；闷音后面的是刮弦的波浪线。
+        if ordered and bars is not None and (
+            ordered[-1].slide is None
+            or (not ordered[-1].legato and not ordered[-1].dead and _flat_slash(image, staff, ordered[-1].string, int(bars[-1] - 2 * spacing), bars[-1] - 2) is not None)
+        ):
             _exit_slide(image, staff, ordered[-1], bars[-1])
         notes.extend(found)
     return sorted(notes, key=lambda note: (note.x, note.string))
 
 
-def _groups(row: list[_Glyph], typical: float) -> list[list[_Glyph]]:
-    """同一根弦上左右紧挨着的几个字是一个品位（10、12、17），括号也并进来。"""
+def _groups(row: list[_Glyph], typical: float, region: np.ndarray, line: float) -> list[list[_Glyph]]:
+    """同一根弦上左右紧挨着的几个字是一个品位（10、12、17），括号也并进来。
+    等宽字体的 1 很窄、两边留白多，按边量显得隔得远：中心距不到 1.15 个字高、中间又看不到弦线（一个数垫着一整块白底）的也算紧挨着。"""
     groups: list[list[_Glyph]] = []
     for glyph in row:
         if groups:
             last = groups[-1][-1]
-            if glyph.x0 - last.x1 <= 0.55 * typical:
+            near = glyph.x0 - last.x1 <= 0.55 * typical
+            if not near and min(last.width, glyph.width) <= 0.35 * typical and (glyph.x0 + glyph.x1 - last.x0 - last.x1) / 2.0 <= 1.15 * typical:
+                row_y = int(round(line))
+                near = bool((region[max(0, row_y - 2) : row_y + 3, last.x1 + 1 : glyph.x0 - 1].max(axis=0) < 60).mean() > 0.7)
+            if near:
                 groups[-1].append(glyph)
                 continue
         groups.append([glyph])
@@ -267,7 +276,9 @@ def _read_group(
         if label is None and bank is not tab_bank():
             # 整首自适应的模板里有和它很像的类、分不开时，退回通用模板再认一次（只出现一两次的字形）。
             label, score, canvas = _read_glyph(glyph, region, tab_bank())
-        if label == "7" and _looks_like_rest(glyph):
+        # 没把握的 1、不到八成字高的 7，可能是休止符、弧线、符干被弦线切下的一截。
+        scrap = typical and score < 0.8 and (label == "1" or label == "7" and glyph.height < 0.8 * typical)
+        if label == "7" and _looks_like_rest(glyph) or scrap and _in_symbol(glyph, region, typical):
             label = "rest"
         read.append((glyph, label, score, canvas))
     # 淡的括号常被认成 1：比一般数字高出一截、又紧挨着数字的 "1"，在数字左边是 "("，右边是 ")"。
@@ -289,6 +300,9 @@ def _read_group(
             side = _paren_side(glyph, typical) if label != "1" or beside else None
             if side is not None:
                 read[index] = (glyph, side, score, canvas)
+            elif label != "1" and len(read) == 1 and glyph.height <= 1.1 * typical and not _in_symbol(glyph, region, typical):
+                # 括号不会单独一个，也比数字高、有弯度：和数字一样高的直竖笔是脚粗的 1。
+                read[index] = (glyph, "1", score, canvas)
             elif tall_one and after is not None and after.isdigit():
                 read[index] = (glyph, "(", score, canvas)
             elif tall_one and before is not None and before.isdigit():
@@ -486,7 +500,9 @@ def fill_frets(voted: list[FretNote], extra: list[FretNote], spacing: float, min
     added = [
         cleaned(note)
         for note in extra
-        if note.score >= min_score and not any(other.string == note.string and abs(other.x - note.x) <= 0.6 * spacing for other in voted)
+        # 落在已有的两位数里面的是它的一位（清洗图重画的弦线把字距大的两位数隔成了两个数）。
+        if note.score >= min_score
+        and not any(other.string == note.string and (abs(other.x - note.x) <= 0.6 * spacing or other.left <= note.right and note.left <= other.right) for other in voted)
     ]
     # 反过来也一样：各帧把后面那个数字（7 的斜笔）读成了斜线，清洗图在斜线的位置上读出了一个音，这道斜线去掉。
     for note in voted:

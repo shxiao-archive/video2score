@@ -188,8 +188,41 @@ def _occupied(ink: np.ndarray, row: int, left: int, right: int, spacing: float, 
     tall = (rows >= max(3, int(round(0.2 * spacing)))).astype(np.uint8)[None, :]
     # 太窄的（符干）不算；剩下的左右各让出两像素。
     tall = cv2.morphologyEx(tall, cv2.MORPH_OPEN, np.ones((1, max(2, int(round(0.2 * spacing)))), np.uint8))
-    tall = cv2.dilate(tall, np.ones((1, 5), np.uint8))
-    return tall[0] > 0
+    tall = cv2.dilate(tall, np.ones((1, 5), np.uint8))[0] > 0
+    _join_wide_digits(ink[:, left : right + 1], row, tall, spacing)
+    return tall
+
+
+def _join_wide_digits(ink: np.ndarray, row: int, tall: np.ndarray, spacing: float) -> None:
+    """字距大的两位数（等宽字体的 17）：两个字中间原来就没有弦线（垫着一整块白底），空隙也算压着数字，不画线，不然看着像 1-7。
+    尺寸和 tab._groups 认两位数的一样：打头的 1 很窄（不到 0.35 字高）、中心距不到 1.15 字高。中间看得到弦线的是两个音，照旧画。"""
+    lined = (ink[max(0, row - 2) : row + 3] >= 0.2).any(axis=0)
+    if lined[~tall].mean() < 0.5:
+        return  # 弦线印得太淡，看不出哪里没有线
+    edges = np.flatnonzero(np.diff(np.concatenate(([False], tall, [False])).astype(np.int8)))
+    runs = [(int(a), int(b)) for a, b in zip(edges[::2], edges[1::2])]
+    reach = int(round(0.9 * spacing))
+    top = max(0, row - reach)
+    # 弦线那几行不看：线会把两边的字连成一块。
+    solid = (ink[top : row + reach + 1] >= 0.5).astype(np.uint8)
+    solid[max(0, row - top - 2) : row - top + 3] = 0
+    _count, labels, stats, _centroids = cv2.connectedComponentsWithStats(solid, connectivity=8)
+
+    def box(x0: int, x1: int) -> tuple[int, int]:
+        """压在这几列上的字的宽、高：弦线把它分成上下两半，合起来量；0 的左右两笔是一个字。"""
+        near = [index for index in np.unique(labels[:, x0:x1]) if index]
+        left, up, width, height = stats[near, 0], stats[near, 1], stats[near, 2], stats[near, 3]
+        return int((left + width).max() - left.min()), int((up + height).max() - up.min())
+
+    joined = False
+    for (a0, a1), (b0, b1) in zip(runs, runs[1:]):
+        (width, height), (_other, size) = box(a0, a1), box(b0, b1)
+        # 和右边的字差不多高才是数字的 1（小节线、符干顶到上下沿）。一个数最多两个字，刚并过的不再往后并。
+        near = not joined and width <= 0.35 * size and (b0 + b1 - a0 - a1) / 2.0 <= 1.15 * size and 0.8 * size <= height <= 1.2 * size < 2.4 * reach
+        half = size // 2
+        joined = bool(near and (ink[max(0, row - half) : row + half + 1, a1:b0] >= 0.2).any(axis=0).mean() < 0.3)
+        if joined:
+            tall[a1:b0] = True
 
 
 def _drop_residue(ink: np.ndarray, geo: Geometry) -> np.ndarray:

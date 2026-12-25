@@ -253,6 +253,29 @@ def _link_arcs(measures: list[ScoreMeasure]) -> None:
             second.marks.add(f"{kind}-stop")
 
 
+def _link_filled(measures: list[ScoreMeasure], filled: list[ScoreNote]) -> None:
+    """按五线谱符头补出来的音，配滑音、弧线时还是占位休止，被跳过了：补好以后和紧挨着的前一个音接上（要在同一根弦上）。
+    前一个音的滑音（连着它的连线）终点落到了再后面的音上，挪回补的音；前一个音的弧线没找到收尾的，接成击弦、勾弦。"""
+    notes = [note for measure in measures for note in measure.notes if not note.rest and note.frets]
+    for index, note in enumerate(notes[1:], start=1):
+        if not any(note is item for item in filled):
+            continue
+        before, target = notes[index - 1], note.frets[0]
+        source = next((fret for fret in before.frets if fret.string == target.string), None)
+        if source is None:
+            continue
+        if "slide-start" in before.marks:
+            later = next((item for item in notes[index + 1 : index + 3] if "slide-stop" in item.marks), None)
+            if later is not None:
+                moved = later.marks & ({"slide-stop", "slur-stop"} if "slur-start" in before.marks else {"slide-stop"})
+                later.marks -= moved
+                note.marks |= moved
+        elif (source.arc == "start" or source.arc_next) and source.fret != target.fret and not before.marks & {"hammer", "pull", "slur-start"}:
+            kind = "hammer" if target.fret > source.fret else "pull"
+            before.marks |= {kind, "slur-start"}
+            note.marks |= {f"{kind}-stop", "slur-stop"}
+
+
 def _merge_slurs(measures: list[ScoreMeasure]) -> None:
     """一道弧线跨几个音（装饰音 → 击弦 → 勾弦）：中间的音既收一段又起一段时，合成一段连线。"""
     for measure in measures:
@@ -319,6 +342,7 @@ def _pair(
     staff=None,
     find_stem=None,
     reserve: list[FretNote] | None = None,
+    link=None,
 ) -> tuple[list[ScoreNote], list[str]]:
     """节奏事件按横坐标配上 TAB 发声组。
 
@@ -328,15 +352,13 @@ def _pair(
     issues: list[str] = []
     # TAB 上小一号的数字是装饰音：不占时值，五线谱上它那个小符头也不算一个节奏事件。
     # 装饰音总是紧挨在后面一个正常大小的音前面（3 个线距以内）；后面没有音的小号数字是被遮了一截的普通数字。
-    graces = [
-        group
-        for group in groups
-        if group.notes
-        and all(note.small for note in group.notes)
-        and any(0 < other.x - group.x <= 3.0 * spacing and not all(note.small for note in other.notes) for other in groups)
-    ]
+    def leads(group: Onset) -> bool:
+        return any(0 < other.x - group.x <= 3.0 * spacing and not all(note.small for note in other.notes) for other in groups)
+
+    graces = [group for group in groups if group.notes and all(note.small for note in group.notes) and leads(group)]
     remaining = [group for group in groups if group not in graces]
     placed: list[tuple[float, ScoreNote]] = []
+    sources: list[tuple[Event, ScoreNote]] = []
     for group in graces:
         head = min((event for event in events if not event.rest), key=lambda event: abs(event.x - group.x), default=None)
         if head is not None and abs(head.x - group.x) <= 1.2 * spacing and all(
@@ -377,17 +399,30 @@ def _pair(
             if frets_found and all(fret.dead for fret in frets_found) and (event.crossed or event.hollow) and event.stem_up is not None:
                 note.staff_y += 0.5 if event.stem_up else -0.5
         placed.append((event.x, note))
+        sources.append((event, note))
+    added: list[tuple[Event, ScoreNote]] = []
     for group in remaining:
         # 五线谱上没认出符头（X 形闷音符头、被背景盖住）：同一位置有符干就按符干补上这个音；
         # 没有符干的，看是不是全音符。
         found = find_stem(group.x) if find_stem is not None else None
+        if found is not None and not found.duration:
+            # 数字没看出小一号（宽的 4、粘着一截弦线），五线谱上的符头是小一号的：也是装饰音。后面没有音的照样按符尾算。
+            if leads(group):
+                placed.append((group.x, ScoreNote(Fraction(0), frets=list(group.notes), kind="eighth", grace=True)))
+                continue
+            found.duration = BASE[min(found.beams, 3)]
         if found is not None and not any(abs(x - found.x) < 0.5 * spacing for x, _note in placed):
             note = _score_note(found, group.notes)
             if staff is not None and found.head_y is not None:
                 note.staff_y = (found.head_y - staff.top) / staff.spacing
             placed.append((group.x, note))
+            added.append((found, note))
             continue
         issues.append(f"x={group.x:.0f} TAB 有音、五线谱没对上：" + "+".join(f"{n.string}弦{n.fret}品" for n in group.notes))
+    if added and link is not None:
+        link([event for event, _note in sources], [event for event, _note in added])
+        for event, note in sources + added:
+            note.beam_next = event.beam_next
     placed.sort(key=lambda item: item[0])
     for x, note in placed:
         note.x = x
@@ -525,10 +560,13 @@ def _tie_arcs(images: list[np.ndarray], staff, notes: list[ScoreNote]) -> None:
                 if y1 - y0 < 3:
                     continue
                 window = strokes[y0:y1, x0c:x1c].astype(bool)
+                spans = sorted(_arcs(window, side, spacing, min_width=0.5, along=True))
+                # 弧顶正好压在谱线上走一段，跟着谱线抹掉了，剩左右两截：中间的空不比哪一截长，就当一道。
+                spans += [(a[0], b[1]) for a, b in zip(spans, spans[1:]) if 0 < b[0] - a[1] <= min(a[1] - a[0], b[1] - b[0])]
                 # 挨得近的两个音之间的弧线只有半个多线距宽：够宽（半个线距、两音间距的三成以上）、居中就算。
                 if any(
                     right - left >= max(0.5 * spacing, 0.3 * gap) and 0.2 * gap <= (left + right) / 2.0 <= 0.8 * gap
-                    for left, right in _arcs(window, side, spacing, min_width=0.5, along=True)
+                    for left, right in spans
                 ):
                     found = True
                     break

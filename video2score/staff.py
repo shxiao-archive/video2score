@@ -173,11 +173,15 @@ def find_staves(gray: np.ndarray, cover: float = 0.40) -> list[Staff]:
         if faint is None:
             faint = line_centers(gray, cover * 0.75, thin)
         dense = 0.75 * float(np.median([_row_extent(thin, y)[0] for y in upper]))
-        ends = [
-            (_row_extent(thin, y)[0], y)
-            for y in faint
-            if min(abs(y - (upper[0] - spacing)), abs(y - (upper[-1] + spacing))) <= max(2.0, 0.2 * spacing) and _row_extent(thin, y)[0] >= dense
-        ]
+
+        def at_end(y: float) -> bool:
+            return min(abs(y - (upper[0] - spacing)), abs(y - (upper[-1] + spacing))) <= max(2.0, 0.2 * spacing)
+
+        ends = [(_row_extent(thin, y)[0], y) for y in faint if at_end(y) and _row_extent(thin, y)[0] >= dense]
+        if not ends:
+            # 满屏一样的密集音，符杠一路压在最下（最上）那条线上，细线只露出两三成：这一行不是细线就是符杠的黑墨，几乎没有空白。
+            # 加线那一行中间全是空白，不会混进来。
+            ends = [(filled, y) for y in line_centers(gray, cover * 0.5, thin) if at_end(y) and (filled := _row_filled(gray, thin, y)) >= 0.9]
         if ends:
             found[index] = tuple(sorted(upper + (max(ends)[1],)))
     for index, (upper, lower) in enumerate(zip(found, found[1:])):
@@ -202,6 +206,12 @@ def _row_extent(thin: np.ndarray, y: float) -> tuple[float, int]:
     edges = np.diff(np.concatenate(([0], line.astype(np.int8), [0])))
     lengths = np.flatnonzero(edges == -1) - np.flatnonzero(edges == 1)
     return float(line.mean()), int(lengths.max()) if lengths.size else 0
+
+
+def _row_filled(gray: np.ndarray, thin: np.ndarray, y: float) -> float:
+    """这一行里细横线和黑墨（符杠）一共占多少。"""
+    rows = slice(max(0, int(round(y)) - 1), int(round(y)) + 2)
+    return float((thin[rows].any(axis=0) | (gray[rows].min(axis=0) < 110)).mean())
 
 
 def _wedged(centers: list[float], extents: list[tuple[float, int]], index: int) -> bool:

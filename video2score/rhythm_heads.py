@@ -39,7 +39,8 @@ def _noteheads(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int) -
     count, labels, stats, centroids = cv2.connectedComponentsWithStats(ring, connectivity=8)
     for index in range(1, count):
         x, y, width, height, area = (int(value) for value in stats[index])
-        if not 0.8 * spacing <= width <= 1.8 * spacing or not 0.5 * spacing <= height <= 1.2 * spacing:
+        # 有的字体全音符有 1.83 个线距宽。
+        if not 0.8 * spacing <= width <= 1.9 * spacing or not 0.5 * spacing <= height <= 1.2 * spacing:
             continue
         cx, cy = float(centroids[index][0]), float(centroids[index][1])
         if any(abs(cx - hx) < 0.5 * spacing and abs(cy - hy) < 0.5 * spacing for hx, hy, _h in heads):
@@ -52,6 +53,32 @@ def _noteheads(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int) -
             continue
         heads.append((cx, cy, True))
     return sorted(heads)
+
+
+def _small_head(ink: np.ndarray, stem: tuple[int, int, int], spacing: float) -> bool:
+    """符干下端左边挂着小一号的实心符头（宽不到 1 个线距、高不到 0.8 个；正常的约 1.3 宽、1 高）：装饰音。
+    紧挨着符头上面那半个线距里符干是细细一道：四分休止下面的弯钩也这么大，但上面连着粗的锯齿。
+    符头贴着符干、占满外框近八成（椭圆）：X 形闷音符头压在加线上，交叉处也糊成这么大一团，但只占六成多，离符干还有一道缝。
+    ink 是没抹谱线的原图：压在线上的符头抹线后会从中间切开。装饰音的符干总是朝上。"""
+    x, _y0, y1 = stem
+    left, top = max(0, int(x - 1.8 * spacing)), max(0, int(y1 - 1.2 * spacing))
+    patch = ink[top : int(y1 + 0.8 * spacing) + 1, left : int(x + 0.6 * spacing) + 1].astype(np.uint8)
+    disk = max(3, int(round(0.3 * spacing)) | 1)
+    solid = cv2.morphologyEx(patch, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (disk, disk)))
+    count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(solid, connectivity=8)
+    for index in range(1, count):
+        px, py, width, height, area = (int(value) for value in stats[index])
+        if (
+            0.55 * spacing <= width <= 1.0 * spacing
+            and 0.4 * spacing <= height <= 0.8 * spacing
+            and area >= 0.7 * width * height
+            and -0.25 * spacing <= x - (left + px + width) <= max(1, 0.1 * spacing)
+            and abs(top + py + height / 2.0 - y1) <= 0.5 * spacing
+        ):
+            above = patch[max(0, py - int(round(0.5 * spacing))) : py, max(0, x - left - int(round(0.4 * spacing))) : x - left + int(round(0.4 * spacing)) + 1]
+            thin = [0 < _longest_true_run(row > 0) <= max(3, 0.25 * spacing) for row in above]
+            return 2 * sum(thin) > len(thin)
+    return False
 
 
 def _ledgered(ink: np.ndarray, head: tuple[float, float, bool], lines: list[float], spacing: float) -> bool:

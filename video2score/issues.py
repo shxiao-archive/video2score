@@ -53,6 +53,7 @@ _RULES: tuple[tuple[tuple[str, ...], str, str, bool], ...] = (
     # ---- 一般提醒 ----
     (("时值不足", "补了休止"), "meter_underflow_rest", "warn", False),
     (("读到拍号", "没采用"), "meter_rejected", "warn", False),
+    (("下一小节又印了",), "meter_inferred", "warn", False),
     (("合并休止的号没读出来",), "multirest_inferred", "warn", False),
     (("合并休止印的小节数上半截被切掉了",), "multirest_cut", "warn", False),
     (("合并休止没有展开",), "multirest_unexpanded", "warn", False),

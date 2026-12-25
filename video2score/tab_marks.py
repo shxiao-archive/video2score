@@ -404,6 +404,37 @@ def bass_attacks(image: np.ndarray, staff: TabStaff, bars: tuple[int, int] | Non
     return [item for item in found if item[0] not in scrapes]
 
 
+def staff_attacks(image: np.ndarray, top: float, spacing: float, bars: tuple[int, int]) -> list[tuple[float, str, int, bool]]:
+    """五线谱上方（谱表第一线 top 以上）单独一个的 "S"、"P" 字母：(中心横坐标, "slap" / "pop", 字高, 上头是不是被图的上沿切了)。
+
+    这一带还有小节号、和弦名、段落字、指法、连音数字，单看一个字分不清（小节号的 5 就像 S）：
+    是不是拍弦、勾弦由 _staff_letters 按整首定。旁边 0.3 个字高以内还有别的字（"sl."、"P.M."、和弦名、两位数）的不算。
+    """
+    bottom = int(top - 0.1 * spacing)
+    if bottom < spacing:
+        return []
+    ink = (image[:bottom, bars[0] : bars[1]] < 128).astype(np.uint8)
+    if ink.size == 0:
+        return []
+    count, labels, stats, _centroids = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    boxes = [tuple(int(value) for value in stats[index, :4]) for index in range(1, count)]
+    found: list[tuple[float, str, int, bool]] = []
+    for index, (x, y, w, h) in enumerate(boxes, start=1):
+        if y + h == bottom or not (0.7 * spacing <= h <= 1.5 * spacing and 0.4 * spacing <= w <= 1.2 * spacing):
+            continue
+        letter = _attack_letter(labels[y : y + h, x : x + w] == index)
+        if letter not in ("slap", "pop"):
+            continue
+        # 自己框里的碎块（S 上头被图的上沿切断时剩的钩尖）不算旁边的字。
+        if any(
+            other != index and not (x <= ox and ox + ow <= x + w and y <= oy and oy + oh <= y + h) and max(ox - x - w, x - ox - ow) <= 0.3 * h and min(oy + oh, y + h) > max(oy, y) and 0.08 * h <= oh <= 2 * h and ow <= 2 * h and ow * oh >= 4
+            for other, (ox, oy, ow, oh) in enumerate(boxes, start=1)
+        ):
+            continue
+        found.append((bars[0] + x + w / 2.0, letter, h, y == 0))
+    return found
+
+
 def _attack_letter(mask: np.ndarray) -> str | None:
     height, width = mask.shape
     # 竖笔是一整段连着的（S 右边那一列上下两截加起来也有那么长，但中间断开）。

@@ -143,6 +143,7 @@ def tuning_from_heads(measures: list[ScoreMeasure], marks: Marks) -> tuple[int, 
     """调弦字母读不出时，拿五线谱核对 TAB：单音的记谱音高 − 12 − 品位就是这根弦的空弦音，每根弦各自投票。
 
     临时升降号还不认，带升降号的音会偏一个半音，所以每根弦要单音够多、第一名领先第二名超过两倍标准差才算看清了。
+    升降号全写成临时记号的谱（没印调号、满是升号）多数音都偏，看音名能分出来，见里面的 raised_by_accidentals。
     再按调弦的规律合起来：上面几根弦一致（整体平移 0 到 −2 个半音），最低弦和它们一样或再低两个半音（Drop）；
     只看清最低弦时，降 0、1 个半音是整体平移，降 2 个半音以上当 Drop。对不上规律、调号没读出来、没有五线谱，都返回 None。
     """
@@ -153,7 +154,29 @@ def tuning_from_heads(measures: list[ScoreMeasure], marks: Marks) -> tuple[int, 
     if standard is None:
         return None
     bass = marks.bass if marks.bass is not None else min(standard) < 36
+
+    def natural(pitch: int, fifths: int) -> bool:
+        return pitch % 12 in {7 * step % 12 for step in range(fifths - 1, fifths + 6)}
+
+    def raised_by_accidentals() -> bool:
+        """投票选出的调弦是不是低了半音：多数音左边印着升号，符头看着就比实际低半音。
+
+        升号不会写在升完还是调内音的音上（C 大调里没有升 E、升 B）；真调低了半音的话，调内七个音都会出现，这样的音该占七分之二。
+        高出半音的那一批（没印升号的音）反过来也要对得上：照选出的调弦它们得是印了降号的音，里面却有降了还是调内音的（降 C、降 F）。
+        两样都清楚才算；只用少数几个音的谱（五声音阶的低音线）看不出来，照旧信投票。
+        """
+        gaps = [(off - (low if string == strings else shift), written, fifths) for string, off, written, fifths in heads]
+        chosen = [natural(written + 1, fifths) for gap, written, fifths in gaps if gap == 0]
+        above = [natural(written - 1, fifths) for gap, written, fifths in gaps if gap == 1]
+        return (
+            len(chosen) >= _TUNE_SAMPLES
+            and sum(chosen) <= 0.05 * len(chosen)
+            and len(above) >= max(_TUNE_SAMPLES, 0.15 * len(chosen))
+            and sum(above) >= 0.1 * len(above)
+        )
+
     votes: list[Counter] = [Counter() for _ in range(strings)]
+    heads: list[tuple[int, int, int, int]] = []  # (弦, 偏几个半音, 符头的记谱音高, 调号)
     for measure, fifths in zip(measures, _measure_keys(measures, marks.key)):
         for note in measure.notes:
             # 只要单音：和弦的符头配不准弦；延音、装饰音、闷音不算。
@@ -163,7 +186,9 @@ def tuning_from_heads(measures: list[ScoreMeasure], marks: Marks) -> tuple[int, 
             if fret.dead or fret.paren or not 1 <= fret.string <= strings:
                 continue
             written = _written_from_head(note.staff_y, fifths, bass)
-            votes[fret.string - 1][written - 12 - fret.fret - standard[fret.string - 1]] += 1
+            off = written - 12 - fret.fret - standard[fret.string - 1]
+            votes[fret.string - 1][off] += 1
+            heads.append((fret.string, off, written, fifths))
     seen: dict[int, int] = {}
     for string, counter in enumerate(votes, start=1):
         ranked = counter.most_common(2) + [(0, 0)] * 2
@@ -183,6 +208,8 @@ def tuning_from_heads(measures: list[ScoreMeasure], marks: Marks) -> tuple[int, 
         shift, low = (lowest, lowest) if lowest >= -1 else (lowest + 2, lowest)
     else:
         return None
+    if shift < 0 and raised_by_accidentals():
+        shift, low = shift + 1, low + 1
     return tuple(pitch + shift for pitch in standard[:-1]) + (standard[-1] + low,)
 
 

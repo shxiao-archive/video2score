@@ -28,6 +28,8 @@ from video2score.tab import Bank, Onset, TabStaff, _render, classify, tab_bank
 # 常见的拍号：分子一位数（两位数的只认 12/8），分母 2、4、8。别的读数多半是背景干扰。
 _NUMERATORS = (2, 3, 4, 5, 6, 7, 9)
 _DENOMINATORS = (2, 4, 8)
+# 拍号的数字相关值低于这个算读得勉强：清楚的都在 0.6 以上。
+_SURE_NUMBER = 0.5
 
 
 class Meter(Fraction):
@@ -377,13 +379,17 @@ def time_signature(
     eroded = cv2.erode(region, cv2.getStructuringElement(cv2.MORPH_RECT, (size, size)))
     middle = (staff.lines[0] + staff.lines[-1]) / 2.0 - y0
     found = _signature_span(eroded, staff, y0, middle, size, tall)
+
+    def upright() -> np.ndarray:
+        return cv2.morphologyEx(eroded, cv2.MORPH_OPEN, np.ones((size, 1), np.uint8))
+
     # 腐蚀只留下最粗的竖笔，细的斜笔（4 的左半边）没了：读数字时左右放宽，下面每半边只取最大的一块。
     widen = (int(round(1.0 * spacing)), int(round(0.8 * spacing)))
     if found is None:
         # 前一小节的连线又粗又平地穿过拍号（括号里的提示拍号常这样），腐蚀后还在，把括号、数字和小节线粘成一整块：
         # 竖着开运算去掉这种扁的横笔画再找一次。只在第一遍没找到时用，数字自己的横笔画不受影响。
         # 这时两边紧挨着括号，读数字只放宽腐蚀掉的那一圈，不把括号读进来。
-        found = _signature_span(cv2.morphologyEx(eroded, cv2.MORPH_OPEN, np.ones((size, 1), np.uint8)), staff, y0, middle, size, tall, parens=True)
+        found = _signature_span(upright(), staff, y0, middle, size, tall, parens=True)
         widen = (size, size)
 
     def halves(left: int, right: int) -> tuple[np.ndarray, np.ndarray]:
@@ -407,9 +413,20 @@ def time_signature(
         return None, None
     if found is not None:
         upper, lower = halves(*found)
-        beats, beat_type = _read_number(upper, _NUMERATORS), _read_number(lower, _DENOMINATORS)
+        if _stem_half(upper, spacing) or _stem_half(lower, spacing):
+            return None, None
+        beats, beat_type = _scored_number(upper, _NUMERATORS), _scored_number(lower, _DENOMINATORS)
+        if widen != (size, size) and (beats is None or beat_type is None or min(beats[1], beat_type[1]) < _SURE_NUMBER):
+            # 延音线从前一小节伸过来、横穿分子：找得到数字的位置，却读不出或读得很勉强（2 像 4）。去掉扁的横笔画、收窄了再读，读得更准才换。
+            again = _signature_span(upright(), staff, y0, middle, size, tall, parens=True)
+            if again is not None:
+                widen = (size, size)
+                upper, lower = halves(*again)
+                clearer = _scored_number(upper, _NUMERATORS), _scored_number(lower, _DENOMINATORS)
+                if None not in clearer and min(clearer[0][1], clearer[1][1]) >= _SURE_NUMBER:
+                    beats, beat_type = clearer
         if beats is not None and beat_type is not None:
-            return Meter(beats, beat_type), span(*found)
+            return Meter(beats[0], beat_type[0]), span(*found)
     twelve = _signature_span(eroded, staff, y0, middle, size, tall, wide=True)
     if twelve is not None:
         upper, lower = halves(*twelve)
@@ -569,8 +586,20 @@ def _best(canvas: np.ndarray, bank: list[tuple[str, np.ndarray]]) -> tuple[str, 
     return best
 
 
+def _stem_half(mask: np.ndarray, spacing: float) -> bool:
+    """拍号的半边其实是符干：连着 1.2 个线距以上，每行都只有一段细墨（不到 0.3 个线距宽）。
+    中线上的八分音符底下（上面）再有个跳音点时，符干连符头像分子、跳音点像分母。粗体数字没有这么长的单独一道细笔。"""
+    thin = [np.count_nonzero(np.diff(np.concatenate(([0], row.astype(np.int8), [0]))) == 1) == 1 and row.sum() <= 0.3 * spacing for row in mask]
+    return max(_runs(np.array(thin)), default=0) >= 1.2 * spacing
+
+
 def _read_number(mask: np.ndarray, allowed) -> int | None:
-    """一个粗体数字（拍号只用一位数：2、3、4、6、8……），只在允许的数里挑。"""
+    found = _scored_number(mask, allowed)
+    return found[0] if found is not None else None
+
+
+def _scored_number(mask: np.ndarray, allowed) -> tuple[int, float] | None:
+    """一个粗体数字（拍号只用一位数：2、3、4、6、8……）和它的相关值，只在允许的数里挑。"""
     # 数字是最大的一块；弦线残段、旁边的字母碎块不要。抹线留下的一两行空隙先竖着补上再找。
     # 6 右上角的钩会和身子断开：再试一次"最大的一块加上和它差不多大的块"，取更像的那个。
     joined = cv2.dilate(mask.astype(np.uint8), np.ones((3, 1), np.uint8))
@@ -591,7 +620,7 @@ def _read_number(mask: np.ndarray, allowed) -> int | None:
             break
     if best is None or best[1] < 0.4:
         return None
-    return int(best[0])
+    return int(best[0]), best[1]
 
 
 def _is_twelve(mask: np.ndarray) -> bool:

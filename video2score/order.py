@@ -56,6 +56,7 @@ def arrange(slots: list[Slot], rows: Iterable[tuple[int, ...]] = ()) -> tuple[li
         for slot in slots:
             slot.number, slot.number_score = None, 0.0
         readings = {key: [None] * len(found) for key, found in readings.items()}
+    _heed_pinned(slots, readings)
     settled = _agree_in_rows(slots, rows)
     proven = {slot.id: slot.number for slot in slots if slot.id in settled}
     slots, split = _split(slots, readings, settled)
@@ -176,7 +177,7 @@ def rescue(slots: list[Slot], fragments: list[Slot], opening: Slot | None = None
     found: dict[int, list[Slot]] = {}
     # 结尾接着往下编的号本身就是旁证，门槛低一些（见过读出 0.6997 的）。
     trailing: dict[int, list[Slot]] = {}
-    unread: list[Slot] = []
+    unread: list[tuple[int | None, Slot]] = []
     for fragment in fragments:
         number, score = _vote([read_measure(item, bank) for item in fragment.observations])
         if number is not None and score >= CONFIDENT:
@@ -184,8 +185,7 @@ def rescue(slots: list[Slot], fragments: list[Slot], opening: Slot | None = None
         if number is not None and score >= 0.6:
             trailing.setdefault(number, []).append(fragment)
         # 读得没把握（0.6～0.7）的也算没读出号：不然两头都不收，夹在断档里的那一格补不进去。
-        if number is None or score < CONFIDENT:
-            unread.append(fragment)
+        unread.append((number if score >= CONFIDENT else None, fragment))
     result: list[Slot] = []
     added = 0
     for index, slot in enumerate(slots):
@@ -202,12 +202,12 @@ def rescue(slots: list[Slot], fragments: list[Slot], opening: Slot | None = None
             candidates = [fragment for fragment in found.get(number, []) if start <= fragment.first_seconds <= end]
             if not candidates and last - first == 2:
                 # 整屏翻页时缺的那一小节常只在滚动中途整格露出一帧，号又被光标压住读不出来。
-                # 只缺一个号、又正好夹在前一格最后一次出现和后一格第一次出现之间的无号碎片，就是它。
+                # 只缺一个号、又正好夹在前一格最后一次出现和后一格第一次出现之间的无号碎片，就是它；只读出那个号的头或尾（12 只剩 1）也算。
                 after, before = slot.latest.seconds - 0.1, following.first_seconds + 0.1
                 between = [
                     fragment
-                    for fragment in unread
-                    if after <= fragment.first_seconds <= before and fragment not in result
+                    for read, fragment in unread
+                    if (read is None or _truncated(read, number)) and after <= fragment.first_seconds <= before and fragment not in result
                 ]
                 candidates = sorted(between, key=lambda fragment: -fragment.latest.width)[:1]
             if not candidates:
@@ -342,6 +342,30 @@ def _heed_right(slots: list[Slot], readings: dict[int, list[Reading | None]]) ->
     return result
 
 
+# 按钉住的“#29”数出来的“第几小节”，至少要这么多帧。
+_PINNED_VOTES = 3
+
+
+def _heed_pinned(slots: list[Slot], readings: dict[int, list[Reading | None]]) -> None:
+    """画面上钉着“#29”的谱（Slot.ordinals）：每帧都读一遍，比印在小节线上的小号可靠，用它定号，和它不同的读数去掉。
+
+    整首都说得通才用：有 4 格以上，号一格比一格大，读得准的小节号和它不同的没有相同的多。
+    和弦名（“#m7”）也会被读成钉住的号，它们要么一直是同一个号，要么和小节号对不上。"""
+    pinned: list[tuple[Slot, int]] = []
+    for slot in slots:
+        number, votes = slot.ordinals.most_common(1)[0] if slot.ordinals else (0, 0)
+        if votes >= _PINNED_VOTES and 2 * votes > slot.ordinals.total():
+            pinned.append((slot, number))
+    if len(pinned) < 4 or any(a >= b for (_, a), (_, b) in zip(pinned, pinned[1:])):
+        return
+    same = [slot.number == number for slot, number in pinned if slot.number is not None and slot.number_score >= CONFIDENT]
+    if 2 * sum(same) < len(same):
+        return
+    for slot, number in pinned:
+        slot.number, slot.number_score = number, _SURE_MERGE + 0.05
+        readings[id(slot)] = [item if item is not None and item.number == number else None for item in readings[id(slot)]]
+
+
 def _agree_in_rows(slots: list[Slot], rows: Iterable[tuple[int, ...]]) -> set[int]:
     """同一行里左右紧挨着的格，号一格加一（合并休止除外）。一行里两格以上的号照这个对得上时，这一行的号就算读准了：
     没读出号的格按它定号；读得没把握（_SURE_MERGE 以下）、又和左右邻格都对不上的号，和只是头尾出了错的号，改过来。
@@ -370,7 +394,10 @@ def _agree_in_rows(slots: list[Slot], rows: Iterable[tuple[int, ...]]) -> set[in
 
     def base_of(run: tuple[int, ...]) -> tuple[int, int] | None:
         """(几格支持, 第一格的号)。号的头尾出了错的（115 读成 5）也算支持。支持一样多的有两种时，
-        原样对上的格数不少、又更少用“多读出一位”来解释的那种才算（4、5、16、117 是 114～117，不是 14～17），否则分不出。"""
+        原样对上的格数不少、又更少用“多读出一位”来解释的那种才算（4、5、16、117 是 114～117，不是 14～17），否则分不出。
+        都没有“多读出一位”时，两格以上原样对上的胜过靠截断凑数的。
+        全曲第一行从开头起算：有两格以上原样对上的小号时，不要靠一个大号加几个“截断的号”凑出来的
+        （2、1、6 是 2～6，不是一个误读的 141 带出来的 137～146：剩一两位的号差不多和什么大号都对得上）。"""
         read = [(place, known[key].number) for place, key in enumerate(run) if key in known and known[key].number is not None]
         votes = []
         for base in {number - place for place, number in read}:
@@ -379,11 +406,20 @@ def _agree_in_rows(slots: list[Slot], rows: Iterable[tuple[int, ...]]) -> set[in
             extra = sum(number != base + place and _same_or_extra(number, base + place) for place, number in read)
             votes.append((exact + cut + extra, exact, -extra, base))
         votes.sort(reverse=True)
+        if slots[0].id in run:
+            early = [item for item in votes if item[3] <= _BEYOND and item[1] >= 2 and item[2] == 0]
+            votes = [item for item in votes if not early or item[3] <= _BEYOND or item[1] >= early[0][1]]
         if not votes or votes[0][0] < 2:
             return None
-        if any(item[0] == votes[0][0] and item[2] >= votes[0][2] for item in votes[1:]):
+        solid = votes[0][1] >= 2 and votes[0][2] == 0
+        if any(item[0] == votes[0][0] and item[2] >= votes[0][2] and not (solid and item[1] < votes[0][1]) for item in votes[1:]):
             return None
         return votes[0][0], votes[0][3]
+
+    def misread(key: int, number: int) -> bool:
+        """这一格读出的号不是 number，而且改得：只是头尾出了错，或者读得没把握、左右邻格又都不给它作证。"""
+        slot = known[key]
+        return slot.number not in (None, number) and (_ends_of(slot.number, number) or (slot.number_score < _SURE_MERGE and key not in backed))
 
     # 支持多的一行先定，定下来的号再给别的行作证。
     waiting = {run for run in runs if len(run) > 1}
@@ -393,16 +429,23 @@ def _agree_in_rows(slots: list[Slot], rows: Iterable[tuple[int, ...]]) -> set[in
             break
         _votes, base, run = max(ranked)
         waiting.discard(run)
-        held = {known[key].number for key in run if key in known}
+        due = dict(zip(run, itertools.count(base)))
+        # 读错了、这就要改过来的号不算占着（4 读成 1，真的第 1 小节还等着这个号）。
+        held = {known[key].number for key in run if key in known and not misread(key, due[key])}
         for number, key in enumerate(run, start=base):
             slot = known.get(key)
             # 只见过截断画面的不定号：定了会顶掉后面才露全的那一份。
-            if slot is None or number < 1 or all(item.cut for item in slot.observations):
+            if slot is None or all(item.cut for item in slot.observations):
+                continue
+            if number < 1:
+                # 第 1 小节前面的预备小节不印号：读出来的是排练框、速度里的数字。
+                if slot.number is not None and slot.number_score < _SURE_MERGE:
+                    slot.number, slot.number_score = None, 0.0
                 continue
             if slot.number != number:
                 if number in held:
                     continue
-                if slot.number is not None and not _ends_of(slot.number, number) and (slot.number_score >= _SURE_MERGE or key in backed):
+                if slot.number is not None and not misread(key, number):
                     continue
                 slot.number, slot.number_score = number, _SURE_MERGE
             # 自己就读对了、又有旁证的，比照着邻格定出来的更可信（_longest_increasing 只认 _SURE_MERGE 以上的）。
@@ -569,10 +612,11 @@ def _drop_redundant(slots: list[Slot], proven: Mapping[int, int | None] = Mappin
 
 def _leading_surplus(slots: list[Slot], first: int) -> list[int]:
     """第一个有号的槽位（号 n）前面最多只能有 n-1 个小节。多出来的无号槽位里，先去和它长得一样的
-    （片头就露出来、号被谱号挡住的同一小节：观测并给它），再去出现得晚的。"""
+    （片头就露出来、号被谱号挡住的同一小节：观测并给它），再去出现得晚的。
+    和它在同一行里一起露面的不是收重的：第 1 小节前面的预备小节，不占号。"""
     head = slots[first]
     assert head.number is not None
-    run = list(range(first))
+    run = [index for index in range(first) if not _apart(slots[index], head)]
     surplus = len(run) - (head.number - 1)
     if surplus <= 0:
         return []

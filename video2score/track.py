@@ -24,7 +24,7 @@ from video2score.measures import (
     loosely_same,
     same_measure,
 )
-from video2score.ocr import read_measure
+from video2score.ocr import above_label, read_measure
 
 # 每个槽位最多留几次观测。横滚时尽量留下不同位置的，背景不同，投票才去得掉插画。
 MAX_OBSERVATIONS = 6
@@ -130,8 +130,9 @@ class Tracker:
         self._history: list[tuple[FrameMeasures, list[Slot], tuple[float, float] | None]] = []
         # 近几帧各自的累计位移（和 _history 一一对应）；接不上位移的一帧（翻页、转场）换一个段号重新从 0 算。
         self._places: list[tuple[int, float, float]] = []
-        # 上一次读到的钉住的号。
+        # 上一次读到的钉住的号；它只读到过一次时，另记它前面那个号。
         self._pinned: int | None = None
+        self._pinned_before: int | None = None
         # 色框停在没收到的一格上（露了一半）的那些帧的时刻，见 unseen_bars。
         self._unseen: list[float] = []
         # 整页视图里页面中仍有完整谱行没被收进来的那些帧的时刻，见 uncollected_page_rows。
@@ -155,11 +156,15 @@ class Tracker:
             return []
         measures = current.measures
         # 钉住的号只会往后走，一次不会走很远；别的是读错了，不用。
+        # 退回去的号接得上再前面那个、上一个号又只读到过一次：读错的是上一个（63 读成 83，后面的 63、67 就都不认了）。
         if current.pinned is not None:
-            if self._pinned is not None and not self._pinned <= current.pinned <= self._pinned + _PINNED_STEP:
-                current.pinned = None
+            for base in (self._pinned, self._pinned_before):
+                if base is None and self._pinned is None or base is not None and base <= current.pinned <= base + _PINNED_STEP:
+                    self._pinned_before = base if current.pinned != base else None
+                    self._pinned = current.pinned
+                    break
             else:
-                self._pinned = current.pinned
+                current.pinned = None
         if current.beat is not None and not glimpse and not any(measure.left <= current.beat < measure.right for measure in measures):
             self._unseen.append(current.frame.seconds)
         if current.uncollected_rows and not glimpse:
@@ -241,9 +246,9 @@ class Tracker:
         return copied
 
     def _read(self, measure: Measure) -> tuple[int, float] | None:
-        """read_measure 的号和把握，号那块（和谱行开头那块）逐字节一样时直接用上次的。"""
+        """read_measure 的号和把握，号那块（连它上面一截、谱行开头那块）逐字节一样时直接用上次的。"""
         key = hashlib.blake2b(repr(measure.spacing).encode(), digest_size=16)
-        for patch in (measure.label, measure.label_valid, measure.head_label, measure.head_label_valid):
+        for patch in (measure.label, measure.label_valid, above_label(measure)[0], measure.head_label, measure.head_label_valid):
             key.update(b"-" if patch is None else repr((patch.shape, patch.dtype.str)).encode() + patch.tobytes())
         digest = key.digest()
         if digest not in self._readings:
@@ -350,6 +355,17 @@ class Tracker:
         self._next_id += 1
         return slot
 
+    @staticmethod
+    def _other_numbers(slots: list[Slot], measures: list[Measure]) -> bool:
+        """读出号的配对里只有不一样的、没有一样的：一屏只有两三格时，几十格以前的一段常和新的一屏一模一样，
+        号读得不太准（每一对都不够 numbers_conflict）也看得出是另一段。"""
+        pairs = [
+            _same_number(slot.latest.number, measure.number)
+            for slot, measure in zip(slots, measures)
+            if slot.latest.number is not None and measure.number is not None and min(slot.latest.number_score, measure.number_score) >= _READ
+        ]
+        return bool(pairs) and not any(pairs)
+
     def _match_tail(self, measures: list[Measure], single: bool = True) -> list[Slot | None] | None:
         """翻页后，本帧开头若接着已收序列的末尾，重叠的部分对上已有槽位。
 
@@ -367,7 +383,7 @@ class Tracker:
                 and not numbers_conflict(tail[start + k].latest, measures[k])
                 and not slot_conflict(tail[start + k], measures[k])
                 for k in range(span)
-            ):
+            ) and not self._other_numbers(tail[start : start + span], measures):
                 if best is None or span > best[1]:
                     best = (start, span)
         if best is None and single and len(measures) == 1:
@@ -437,6 +453,8 @@ def _match_motion(
                 candidates.append((float(b.left - a.left), b.top - a.top))
     if not candidates:
         return None
+    # 两边最左一格的号都读得很准、后来的大 jump：号一格加一，它该落在前一屏的第 jump 格上。
+    jump = new[0].number - old[0].number if numbers_conflict(old[0], new[0]) else 0
     # 相近的位移只算一次。
     offsets: list[tuple[float, float]] = []
     for candidate in sorted(candidates, key=lambda item: abs(item[0]) + abs(item[1])):
@@ -461,6 +479,9 @@ def _match_motion(
         expected = 0
         # 两边都读出了号（读得不太准也算）的配对里，号一样的和不一样的各几对。
         agree = disagree = 0
+        # 有一格两边都清楚读出同一个号（两位以上，截剩一位的分不出是哪格）；号没读出来、只是号那块图对不上的有几对。
+        proven = False
+        blurred = 0
         # 位置、长相都对上，号却读得很准又不一样（numbers_conflict）的配对：不算进 support，单独数。
         refuted = 0
         # 钉着“#29”时，最左边配上的那一对，两边数出来的“第几小节”差多少。只看最左边的：少认一根小节线，它后面的都差一格。
@@ -490,6 +511,8 @@ def _match_motion(
                         slip = abs(previous_slots[position].ordinals.most_common(1)[0][0] - (current.pinned + 1 + j))
                     if _numbers_differ(a, b) or (not labels_agree(a, b) and not _numbers_same(a, b)):
                         conflicts += 1
+                        blurred += a.number is None or b.number is None
+                    proven = proven or (a.number == b.number and (a.number or 0) >= 10 and min(a.number_score, b.number_score) >= 0.7)
                     if a.number is not None and b.number is not None and min(a.number_score, b.number_score) >= read:
                         same = _same_number(a.number, b.number)
                         agree += same
@@ -504,6 +527,9 @@ def _match_motion(
         forward = dx <= tol_x and dy <= tol_y
         if not forward and support < 2:
             continue
+        # 滚动中的拖影、压在彩色背景上的淡号，图常对不上：已经有一格的号证明就是这个位移时，这些不算冲突。
+        if proven and not disagree and not refuted:
+            conflicts -= blurred
         # 音符都对得上、小节号却大半对不上：是换成了一段长得一样的新小节，不是没动。
         # 挪动了的位移，正好一半对不上也不要：整页翻到一段一样的反复（比如 100~101 和 102~103 一模一样）时，
         # 新页常正好能挪一下对上两个小节，号只读准了一个。
@@ -520,6 +546,9 @@ def _match_motion(
         # 号很小、大多读不出来时（一行四小节、整行换成一模一样的反复，小节线落在原处），常常只有一格读准了号。
         # 有一格读得很准又不一样、没有一格读出一样的号：也是换了一行。
         if still and refuted and agree == 0:
+            continue
+        # 每行只有第一格印号、后面几格长得一样（一串整小节休止）：41～44 翻到 45～48，看上去像没动，或者只挪了一格（往回挪也算）。
+        if jump >= 2 and agree == 0 and _lands_short(old, new[0], dx, dy, jump, tol_x, tol_y):
             continue
         # 谱是往左、往上走的。往回走的位移只在没有别的解释时才用。
         # 然后对上的越多越好，小节号冲突的越少越好（音符一样的相邻小节靠它分开）；
@@ -554,6 +583,18 @@ def _match_motion(
                 used.add(position)
                 break
     return (dx, dy), assigned
+
+
+def _lands_short(old: list[Measure], first: Measure, dx: float, dy: float, jump: int, tol_x: float, tol_y: float) -> bool:
+    """同一行里按这个位移，新一屏最左那格前面走过了几格，比号差（jump）少两格以上（小节线偶尔多认、少认一根，差一格不算）。
+    走过的有合并休止时号本来就会跳，不下结论；整行都走过了的也不下结论。"""
+    from video2score.order import is_multirest
+
+    if max(abs(dy), abs(old[0].top - first.top)) > tol_y:
+        return False
+    row = [item for item in old if item.row == old[0].row]
+    passed = [item for item in row if item.left + dx < first.left - tol_x]
+    return len(passed) < len(row) and len(passed) <= jump - 2 and not any(is_multirest(item) for item in passed)
 
 
 def numbers_conflict(left: Measure, right: Measure) -> bool:

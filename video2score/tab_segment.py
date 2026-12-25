@@ -14,11 +14,36 @@ from video2score.tab_glyph import MIN_MARGIN, MIN_SCORE, _Glyph, Bank, FretNote,
 
 def _looks_like_rest(glyph: _Glyph) -> bool:
     """GP 画在 TAB 里的八分、十六分休止符：像 7，但左上角是一个实心圆头。
-    粗体的 7 顶横很厚，左上角也几乎填满；但它最顶上几行墨从左连到右，圆头顶上只有左边一小段（约半个字宽）。"""
+    粗体的 7 顶横很厚，左上角也几乎填满；但它最顶上几行墨从左连到右，圆头顶上只有左边一小段（约半个字宽），
+    或者左边是圆头、隔一段空右边是斜笔的头，整道横在它们下面（7 的横在最顶上，左边的竖衬线在横的下面）。"""
     height, width = glyph.mask.shape
     corner = glyph.mask[: max(1, height // 3), : max(1, width // 2)]
     top = glyph.mask[: max(1, round(0.15 * height))]
-    return float(corner.mean()) >= 0.55 and max(_longest_run(row) for row in top) < 0.75 * width
+    third = width // 3 + 1
+    filled = float(corner.mean())
+    for row in top:
+        if _longest_run(row) >= 0.75 * width:
+            return False
+        if filled >= 0.5 and row[:third].any() and row[-third:].any() and _longest_run(~row[np.argmax(row) :]) >= 0.15 * width:
+            return True
+    return filled >= 0.55
+
+
+def _in_symbol(glyph: _Glyph, region: np.ndarray, typical: float) -> bool:
+    """认得没把握的“1”“7”是不是画在 TAB 里的大记号（休止符、滑落的弧线、残留的符干）被弦线切下的一截：
+    弦线去掉（和竖向笔画交叉的地方留着）以后，它所在的那一整块墨有 1.6 个字高以上、又不比高宽多少（又宽又扁的是搭在数字上的延音弧）。
+    自己不到八成字高的本来就不像一个完整的数字，那一整块高过 1.2 个字高就算。"""
+    x0, x1 = max(0, int(glyph.x0 - 3 * typical)), int(glyph.x1 + 3 * typical)
+    solid = (region[:, x0:x1] >= 110).astype(np.uint8)
+    flat = cv2.morphologyEx(solid, cv2.MORPH_OPEN, np.ones((1, max(3, int(round(1.2 * typical)))), np.uint8))
+    upright = cv2.morphologyEx(solid, cv2.MORPH_OPEN, np.ones((max(4, int(round(0.3 * typical))), 1), np.uint8))
+    _count, labels, stats, _centroids = cv2.connectedComponentsWithStats(solid & ~(flat & ~upright), connectivity=8)
+    own = labels[glyph.y0 : glyph.y1, glyph.x0 - x0 : glyph.x1 - x0][glyph.mask]
+    own = own[own > 0]
+    if own.size == 0:
+        return False
+    _x, _y, width, height, _area = stats[np.bincount(own).argmax()]
+    return bool(height >= (1.2 if glyph.height < 0.8 * typical else 1.6) * typical and width <= 1.3 * height)
 
 
 def _segments(
@@ -264,9 +289,14 @@ def _split_run(
     segment: list[tuple[_Glyph, str | None, float, np.ndarray]],
 ) -> list[list[tuple[_Glyph, str | None, float, np.ndarray]]]:
     """挨得很近的一串数字（"10-10-10"、"8-10-8"）被并成一段：品位最多两位，三个以上时从最宽的空隙开始拆，
-    拆到每段不超过两位为止（两位数里两个字挨得最近）。空隙按字的中心量："1" 很窄，按边量 "12" 里面的空反而显得大。"""
-    if len(segment) <= 2 or not all(label is not None and label.isdigit() for _g, label, _s, _c in segment):
+    拆到每段不超过两位为止（两位数里两个字挨得最近）。空隙按字的中心量："1" 很窄，按边量 "12" 里面的空反而显得大。
+    只有两个字、合起来不是品位（以 0 开头、超过 24），中心又隔着一个字高以上的，是挨着的两个音（"0-6"、"3-5"）。"""
+    if len(segment) < 2 or not all(label is not None and label.isdigit() for _g, label, _s, _c in segment):
         return [segment]
+    if len(segment) == 2:
+        (first, a, _s, _c), (second, b, _t, _d) = segment
+        apart = (second.x0 + second.x1 - first.x0 - first.x1) / 2.0 >= max(first.height, second.height)
+        return [segment[:1], segment[1:]] if apart and _split_count([a, b]) == 1 else [segment]
     if len(segment) >= 4 and _split_count([label for _g, label, _s, _c in segment]) <= _MAX_SPLITS:
         even = _even_split(segment)
         if even is not None:

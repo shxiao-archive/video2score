@@ -26,6 +26,7 @@ from video2score.jobs import Cancelled, MANIFEST_VERSION, check_formats, load_ma
 from video2score.layout import layout_rows, paginate, write_pdf
 from video2score.measures import PAD_ABOVE, FrameMeasures, MeasureFinder, join_turn
 from video2score.paths import UPLOADS_DIR
+from video2score.ocr import read_measure
 from video2score.order import arrange, gaps, rescue
 from video2score.tabscore import ScoreMeasure, estimate_tempo, read_job, score_marks, write_musicxml, written_numbers
 from video2score.tabscore import summary as tab_summary
@@ -127,16 +128,21 @@ def _rescan_tail(tracker: Tracker, found: Iterable[FrameMeasures], first: int | 
     return [slot for slot in ordered_slots(trial) if slot.id in following and slot.id not in known]
 
 
-def _open_tail(video: Path, finder: MeasureFinder, last: Slot) -> list[Slot]:
+def _open_tail(video: Path, finder: MeasureFinder, slots: list[Slot]) -> list[Slot]:
     """视频在最后一小节露全之前就切走：最后一格右边谱线一直延到画面边上，收尾线始终没进画面。
-    这时把最后一格右边到画面边上这一段收作截断的最后一格（只露出一小截的不收）。"""
-    seen = last.latest
+    这时把最后一格右边到画面边上这一段收作截断的最后一格（只露出一小截的不收）。
+    结尾翻回前面某一页的不收：这一行里读得清的号（两格以上）全是前面收过的。"""
+    seen = slots[-1].latest
     with contextlib.closing(frames_between(video, seen.frame, seen.frame + 1)) as frames:
         found = next((finder(frame, open_end=True) for frame in frames), None)
     # 只看最后一行：上面几行右边延到边上的谱线在下一行接着。
     if found is None or any(measure.row > seen.row for measure in found.measures):
         return []
     row = [measure for measure in found.measures if measure.row == seen.row]
+    owned = Counter(slot.latest.number for slot in slots if slot.latest.number is not None and slot.latest.number_score >= 0.7)
+    clear = [reading.number for measure in row if not measure.cut and (reading := read_measure(measure)) is not None and reading.score >= 0.7]
+    if len(clear) >= 2 and all(owned[number] >= 2 for number in clear):
+        return []
     tolerance = max(3.0, 0.3 * seen.spacing)
     whole = [measure.right - measure.left for measure in row if not measure.cut]
     for measure in row:
@@ -201,16 +207,32 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
         # 翻页途中的帧（补看的帧标 True）：停稳在新的一页上才收。片尾动画谱面散开、飞走时也像翻页，
         # 但停不下来、谱面就没了，那时补看的帧扔掉，不然残影会攒够次数变成小节。
         pending: list[tuple[FrameMeasures, bool]] = []
-        # 翻页前停稳的最后一帧；翻页停稳后拿它和新一页拼被画面边缘截断的那一小节（measures.join_turn）。
+        # 翻页前停稳的最后一帧。翻页停稳后和新一页的第一帧一起记到 turned，等新一页快翻走时再拼被画面边缘截断的那一小节
+        # （measures.join_turn）：刚翻过来时光标常压在新一页开头，两页重叠的正是那一小块。先拿快翻走的那帧拼，拼不上（谱面淡出）再拿第一帧。
         before_turn: FrameMeasures | None = None
+        turned: tuple[FrameMeasures, FrameMeasures] | None = None
         # 这一页停稳的帧里小节线收到最右边的那帧：光标正压在小节线上的那帧，那条线会被当成光标去掉。
         steady: FrameMeasures | None = None
         joined: list[Slot] = []
+
+        def join() -> None:
+            if turned is None:
+                return
+            left, right = turned[0].measures[-1], turned[1].measures[0]
+            if left.number is not None and right.number == left.number + 1 and min(left.number_score, right.number_score) >= 0.7:
+                return  # 两页的号接得上，没有哪一格被截断
+            piece = join_turn(turned[0], steady or previous, finder) or join_turn(*turned, finder)
+            if piece is not None:
+                joined.append(Slot(-1 - len(joined), [piece], seen=1, first_seconds=piece.seconds))
+
         for frame, found in scanned:
             sampled += 1
             settled = found is not None
             if found is not None and previous is not None:
                 jumped = page_turned(previous, found)
+                if jumped:
+                    join()
+                    turned = None
                 if jumped and still and not turning:
                     before_turn = steady or previous
                 turning = jumped and (still or turning)
@@ -236,9 +258,7 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
                     if settled or not glimpse:
                         tracker.add(seen, glimpse=glimpse)
                 if pending and settled and found is not None and before_turn is not None:
-                    piece = join_turn(before_turn, found, finder)
-                    if piece is not None:
-                        joined.append(Slot(-1 - len(joined), [piece], seen=1, first_seconds=piece.seconds))
+                    turned = before_turn, found
                 before_turn = None
                 pending = []
                 if found is not None:
@@ -253,6 +273,7 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
                     gone = frame.index
             if sampled % 100 == 0 and frame_count:
                 say(f"  {frame.index / frame_count:.0%}  已收 {len(tracker.slots)} 个小节")
+        join()
         for seen, glimpse in pending:
             if not glimpse:
                 tracker.add(seen)
@@ -278,7 +299,7 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
     }
     slots = ordered_slots(tracker) + late
     if slots:
-        slots += _open_tail(video, finder, slots[-1])
+        slots += _open_tail(video, finder, slots)
     if not slots:
         raise RuntimeError("没有找到完整的小节。请确认画面里有谱线和小节线，或用 --crop-* 指定谱面区域。")
     say("读小节号……")

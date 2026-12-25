@@ -59,6 +59,7 @@ def render_slot(slot: Slot) -> CleanMeasure:
     darkness = np.where(valid[keep].any(axis=0), darkness, everything)
     darkness = _restore_thin(darkness, stack[keep], valid[keep])
     darkness = _fill_tinted(darkness, valid, seen, tinted)
+    darkness = lift_faint(darkness, reference.spacing)
     ink = np.clip((darkness - _PAPER) / (_FULL - _PAPER), 0.0, 1.0)
     ink = _drop_specks(ink, reference.spacing)
     ink = _drop_gray_blobs(ink, reference.spacing)
@@ -226,11 +227,12 @@ def _raws(
     rows = valid.any(axis=2)
     ranked = [index for index in _cleanliness(stack, valid, voted) if (rows[index] & needed).sum() >= 0.95 * needed.sum()]
     if not ranked:
-        return {"raw": (255 - reference.darkness).astype(np.uint8), "extra_raws": []}
+        return {"raw": (255 - lift_faint(reference.darkness, reference.spacing)).astype(np.uint8), "extra_raws": []}
     picks = ranked[: 1 + EXTRA_RAWS]
     # 彩色像素在 stack 里记成了纸。有的视频压缩后黑字边缘带一圈色边（2×2 一块），细笔画被抠断（6 断成像 5）。
     # 投票结果是墨的地方还回它本来的深浅；光标、高亮划过纸的地方仍是纸。
-    images = [(255 - np.clip(np.where(ink, np.maximum(stack[index], tinted[index]), stack[index]), 0, 255)).astype(np.uint8) for index in picks]
+    layers = [np.clip(np.where(ink, np.maximum(stack[index], tinted[index]), stack[index]), 0, 255) for index in picks]
+    images = [(255 - lift_faint(layer, reference.spacing)).astype(np.uint8) for layer in layers]
     return {"raw": images[0], "extra_raws": images[1:]}
 
 
@@ -363,6 +365,56 @@ def _restore_thin(voted: np.ndarray, stack: np.ndarray, valid: np.ndarray) -> np
     support = sum(cv2.dilate(mark.astype(np.uint8), kernel) for mark in marks[1:])
     real = marks[0] & (support * 2 >= count - 1)
     return np.where(real, np.maximum(voted, stack[0]), voted)
+
+
+# 符干比周围只黑这么多，这一小节就算“细笔画印得淡”：量到的淡谱近九成的帧低于它，黑字谱多数不到百分之一，最多百分之七
+# （滚动拖影、压缩发虚的帧）；那几小节笔画会略粗，读数不变。
+_FAINT_STEM = 140.0
+# 淡谱里比周围黑这么多就算笔画；黑度翻倍以后过得了清洗和识别的门槛（110、128），深浅过渡还在。
+_FAINT_LOW = 60
+
+
+def lift_faint(darkness: np.ndarray, spacing: float) -> np.ndarray:
+    """细笔画印得淡的谱（符干灰、数字的细处断开）：细笔画的黑度翻倍。符干够黑的小节原样返回。
+
+    不连着黑墨的（浅色水印、光标残影）不动；谱线（长横线）和粗墨（符头、符杠，两道符杠之间的缝也在里面）不动，
+    提了会变厚、糊到一起，多数出符杠。
+    """
+    dark = np.clip(darkness, 0, 255).astype(np.uint8)
+    solid = (dark >= 110).astype(np.uint8)
+    # 比周围黑多少：先减掉比笔画宽的灰底（背景画、纸的阴影）。
+    contrast = cv2.subtract(dark, cv2.morphologyEx(dark, cv2.MORPH_OPEN, _disk(0.7 * spacing)))
+    if not _faint_stems(contrast, solid, spacing):
+        return darkness
+    low = ((contrast >= _FAINT_LOW) | (solid > 0)).astype(np.uint8)
+    count, labels = cv2.connectedComponents(low, connectivity=8)
+    seeded = np.zeros(count, bool)
+    seeded[np.unique(labels[solid > 0])] = True
+    heavy = cv2.morphologyEx(low, cv2.MORPH_OPEN, _disk(0.45 * spacing))
+    heavy |= cv2.morphologyEx(low, cv2.MORPH_OPEN, np.ones((1, max(5, int(round(1.2 * spacing)))), np.uint8))
+    thin = (low > 0) & (heavy == 0) & seeded[labels]
+    return np.where(thin, np.minimum(255.0, darkness * 2.0), darkness).astype(darkness.dtype)
+
+
+def _faint_stems(contrast: np.ndarray, solid: np.ndarray, spacing: float) -> bool:
+    """符干（高 1.6 个线距以上、碰着符头或符杠那样的实心块的细竖笔）是不是大半很淡。背景里的竖线不碰实心块，不算。
+    每道取 20 分位：压着谱线的几行更黑。只有一道时看不准，不算淡。"""
+    tall = max(9, int(round(1.6 * spacing)))
+    strokes = cv2.morphologyEx((contrast >= 50).astype(np.uint8), cv2.MORPH_OPEN, np.ones((tall, 1), np.uint8))
+    strokes &= ~cv2.morphologyEx(strokes, cv2.MORPH_OPEN, np.ones((1, max(4, int(0.4 * spacing))), np.uint8))
+    blobs = cv2.dilate(cv2.morphologyEx(solid, cv2.MORPH_OPEN, _disk(0.55 * spacing)), np.ones((5, 5), np.uint8))
+    count, labels, stats, _centroids = cv2.connectedComponentsWithStats(strokes, connectivity=8)
+    depths = []
+    for index in range(1, count):
+        x, y, w, h, _area = (int(value) for value in stats[index])
+        if h >= tall and ((labels[y : y + h, x : x + w] == index) & (blobs[y : y + h, x : x + w] > 0)).any():
+            depths.append(float(np.percentile(contrast[y : y + h, max(0, x - 2) : x + w + 2].max(axis=1), 20)))
+    return len(depths) >= 2 and float(np.percentile(depths, 40)) < _FAINT_STEM
+
+
+def _disk(size: float) -> np.ndarray:
+    side = max(3, int(round(size)))
+    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (side, side))
 
 
 def _drop_gray_blobs(ink: np.ndarray, spacing: float) -> np.ndarray:
