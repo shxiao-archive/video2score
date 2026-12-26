@@ -19,12 +19,12 @@ from video2score.ocr import _font_paths, fit_gray
 from video2score.tab_glyph import (  # noqa: F401
     _CLEAR_MARGIN, _EXTRA, _TWIN, MIN_MARGIN, MIN_SCORE, _Glyph, Bank, FretNote, Onset, TabStaff,
     _chamfer_decide, _circle_digit, _claim, _cluster, _columns, _digit_scores, _distinct, _end_height, _glyph_region, _glyphs, _keep_brackets,
-    _large_digits, _longest_run, _on_string, _open_circle, _ranked, _rejoin, _render, _shifted_corr,
+    _large_digits, _longest_run, _on_string, _open_circle, _part_stacked, _ranked, _rejoin, _render, _shifted_corr,
     _string_bands, _tab_bank_from_fonts, _through_line, _trim_line_stubs, _union, _unit_rows, _widen, _without_rings,
     adapted_tab_bank, classify, tab_bank,
 )
 from video2score.tab_segment import (  # noqa: F401
-    _MAX_SPLITS, _arc_side, _below_arc, _crop, _even_split, _join_slash, _largest_part, _looks_like_rest,
+    _MAX_SPLITS, _arc_side, _below_arc, _by_shape, _crop, _even_split, _join_slash, _largest_part, _looks_like_rest,
     _cut_digit, _in_symbol, _looks_like_x, _mend, _narrow, _paren_side, _read_glyph, _segment_note, _segments, _single_stroke,
     _slash_direction, _slash_prefix, _split_count, _split_run, _split_slash, _thick_stroke, _top_bar,
     _trim_sparse_edges, _without_tails, _x_beside,

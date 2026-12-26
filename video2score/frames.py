@@ -9,7 +9,7 @@ from typing import Iterator
 import cv2
 import numpy as np
 
-from video2score.staff import legacy_systems
+from video2score.staff import legacy_systems, level_steps
 
 
 @dataclass(frozen=True)
@@ -172,11 +172,16 @@ def _best_cluster(
     return max(clusters, key=rank)
 
 
+# 半透明谱带的框最多留到谱线上方几个线距：小节图上沿（6 个）再加另截的速度条（4 个，measures.ABOVE_EXTRA）。
+_PANEL_ABOVE = 10.0
+
+
 def _band_box(
     gray: np.ndarray,
     cluster: list[tuple[float, float, float, int]],
 ) -> tuple[int, int, int, int]:
-    """上方多留一截，把加线、小节号和演奏记号包进来。走到深色画面就停。"""
+    """上方多留一截，把加线、小节号和演奏记号包进来。走到深色画面就停。
+    半透明的谱带透着后面的画面，不够白：找得到谱带的上沿时留到上沿（最多 _PANEL_ABOVE 个线距），找不到的只留两个线距。"""
     height, width = gray.shape
     top = min(item[0] for item in cluster)
     bottom = max(item[1] for item in cluster)
@@ -198,6 +203,12 @@ def _band_box(
         if outside < 190 or abs(outside - inside) > 6:
             break
         y0 = max(limit, y0 - 1 - thin)
+    if y0 > limit:
+        # 上沿在留的范围以外的也要找：看得到上沿，才知道上面这一截还在谱带里。紧挨着 y0 的边就是上面停下来的地方，不用再找。
+        first = max(0, int(top - 1.5 * _PANEL_ABOVE * spacing))
+        edges = np.flatnonzero(level_steps(gray[first : max(first, y0 - thin)], thin))
+        if edges.size:
+            y0 = max(int(top - _PANEL_ABOVE * spacing), first + int(edges[-1]) + 1)
     y1 = min(height, int(bottom + bottom_pad) + 1)
     return (0, y0, width, y1)
 

@@ -12,7 +12,7 @@ import cv2
 import numpy as np
 
 from video2score.frames import Frame, inverted, score_box
-from video2score.staff import Staff, System, chroma, find_systems
+from video2score.staff import Staff, System, chroma, find_systems, level_steps
 
 # 两个进程级设置放在这里：命令行、界面、打包版转谱都要导入这个模块，界面启动时又不导入它（不拖慢启动）。
 # 默认 5 毫秒才换一次线程，主线程老在等工作线程（MeasureFinder.scan、run._clean_slots）放开 GIL。
@@ -36,6 +36,8 @@ LABEL_BELOW = 0.15
 # 行首小节的号：谱号、调号、拍号右端往左、往右各几个线距。
 HEAD_LABEL_LEFT = 1.0
 HEAD_LABEL_RIGHT = 4.5
+# 钉在谱头上方的“#129”在画面左边多宽以内找（线距）。
+_PINNED_WIDTH = 11.0
 # 整页模式下，一行里细横线占纸宽这么多就算谱线。
 _PAGE_COVER = 0.2
 # 最后一行常只剩一两小节，谱线占不到上面那么多：只在已认出的最后一行下面用这个门槛再找（见 _short_last_row）。
@@ -119,6 +121,8 @@ class FrameMeasures:
     measures: list[Measure]
     # 钉在谱头上方的“#29”（ocr.read_pinned）：画面最左边露着的那一小节的号。没有是 None。
     pinned: int | None = None
+    # 第一整格紧接着淡谱头的右沿（_dim_header），左边没有露着半截的：钉的就是它的号，不是它前面那格的。
+    pinned_whole: bool = False
     # 左边盖着一块固定的谱头（_panel_edge）。
     panel: bool = False
     # 盖着固定谱头、没有别的行时，罩住正在弹的那个音的色框（_beat_box）左边在哪一列。没有是 None。
@@ -166,18 +170,27 @@ def frame_measures(
         return None
     if page:
         systems += _short_last_row(crop, gray, color, systems[-1])
-    darkness, tinted = darkness_map(crop, with_tinted=True, gray=gray, color=color)
+    darkness, tinted = darkness_map(crop, with_tinted=True, gray=gray, color=color, veiled=max(system.spacing for system in systems))
     measures: list[Measure] = []
-    panels = [_panel_edge(gray, system) for system in systems]
+    dim = _dim_header(darkness, tinted, systems[0]) if len(systems) == 1 else None
+    if dim is not None:
+        # 淡谱头还原成正常的深浅，当成固定的谱头：它盖着的半格不收，谱线的左端补成谱头的左边界。
+        start, edge, gain = dim
+        darkness[:, :edge] = np.minimum(255.0, darkness[:, :edge] * gain).astype(np.uint8)
+        systems[0] = replace(systems[0], bars=(start, *systems[0].bars))
+        panels = [edge]
+    else:
+        panels = [_panel_edge(gray, system) for system in systems]
     for row, system in enumerate(systems):
         upper = (systems[row - 1].bottom + system.top) / 2.0 if row > 0 else 0.0
         lower = (system.bottom + systems[row + 1].top) / 2.0 if row + 1 < len(systems) else float(y1 - y0)
         upper, lower = _band_edges(gray, system, upper, lower)
         measures.extend(
-            _system_measures(frame, system, box, upper + y0, lower + y0, darkness, row, tinted, scale, panels[row])
+            _system_measures(frame, system, box, upper + y0, lower + y0, darkness, row, tinted, scale, panels[row], dim is not None)
         )
     spacing = float(np.median([system.spacing for system in systems]))
     pinned = beat = None
+    pinned_whole = dim is not None and bool(measures) and measures[0].left - box[0] <= dim[1] + 0.3 * spacing
     if len(systems) == 1 and panels[0] is not None and (veil := _beat_box(tinted, systems[0])) is not None:
         beat = float(np.flatnonzero(veil)[0] + box[0])
     if len(systems) == 1:
@@ -186,7 +199,7 @@ def frame_measures(
         top = systems[0].top
         rows = slice(max(0, int(top - 6.5 * spacing)), max(0, int(top - 2.4 * spacing)))
         if rows.stop - rows.start >= 2 * spacing:
-            pinned = read_pinned(darkness[rows, : int(round(8 * spacing))], spacing)
+            pinned = read_pinned(darkness[rows, : int(round(_PINNED_WIDTH * spacing))], spacing)
     uncollected_rows = _uncollected_page_rows(crop, gray, color, systems, measures) if page else 0
     if not page:
         _mark_playing(crop, box, measures)
@@ -197,6 +210,7 @@ def frame_measures(
         spacing=spacing,
         measures=measures,
         pinned=pinned,
+        pinned_whole=pinned_whole,
         panel=any(edge is not None for edge in panels),
         beat=beat,
         tinted_lines=tuple(x + box[0] for x in _tinted_lines(tinted, systems[0])) if len(systems) == 1 else (),
@@ -462,15 +476,7 @@ def _band_edges(gray: np.ndarray, system: System, upper: float, lower: float) ->
     # 只算上下限之间那几行（整帧算一遍差分很慢，每帧每行谱都要算）。edge[i] 是第 r0+i 行到下一行的变化。
     r0 = max(0, int(upper) - 1)
     r1 = min(gray.shape[0], int(lower) + 2)
-    strip = gray[r0:r1, left:right].astype(np.int16)
-    step = np.diff(strip, axis=0)
-    # 同一行上大多数列都朝同一个方向变亮或变暗，才是横贯的边，不是音符、数字或插画线条。
-    edge = np.maximum((step > 6).mean(axis=1), (step < -6).mean(axis=1)) >= 0.5
-    # 谱带的边两侧深浅一直不同；房子记号、边框是一道细线，越过去又回到原来的深浅，不是边。
-    reach = max(4, int(round(0.3 * spacing)))
-    for index in np.flatnonzero(edge):
-        outside, inside = strip[max(0, index - reach)], strip[min(len(strip) - 1, index + 1 + reach)]
-        edge[index] = (np.abs(inside - outside) > 6).mean() >= 0.5
+    edge = level_steps(gray[r0:r1, left:right], max(4, int(round(0.3 * spacing))))
     rows = gray.shape[0] - 1
     start = int(round(system.top - 1.2 * spacing)) - 1
     stop = max(int(upper), 0)
@@ -512,10 +518,51 @@ def _panel_edge(gray: np.ndarray, system: System) -> int | None:
     return None
 
 
+def _dim_header(darkness: np.ndarray, tinted: np.ndarray, system: System) -> tuple[int, int, float] | None:
+    """横向翻页的打谱软件把谱头（谱号、调号、拍号）淡淡地钉在画面左边：从谱线左端到谱头右沿，谱线、符号都只有正常的一半深，
+    过了右沿一下子变回正常。返回 (谱线左端, 谱头右沿, 右边比左边深几倍)，没有返回 None。
+    只认第一根小节线左边、里面有谱号的；慢慢变淡的（画面两边渐隐）、弹过的部分整段变淡的都不是。
+    印成彩色的谱头也不是：彩色像素在 darkness 里记成纸，乘几倍都还原不了。"""
+    from video2score.header import _clef_end
+
+    spacing, staff = system.spacing, system.staves[0]
+    if staff.count != 5 or not system.bars or system.bars[0] < 5 * spacing:
+        return None
+    lines = [int(round(line)) for item in system.staves for line in item.lines]
+    profile = np.median([darkness[max(0, row - 1) : row + 2].max(axis=0) for row in lines], axis=0)
+    normal = float(np.median(profile[system.bars[0] :]))
+    drawn = np.flatnonzero(profile[: system.bars[0]] >= 0.25 * normal)
+    if normal < 40 or not drawn.size:
+        return None
+    start = int(drawn[0])
+    # 谱线被谱号、拍号、音符压着的几列忽深忽浅：半个线距里取中位数，再找最后一处淡的。
+    smooth = cv2.medianBlur(profile[None, :].astype(np.uint8), 2 * max(1, int(round(0.25 * spacing))) + 1)[0]
+    faint = start + np.flatnonzero(smooth[start : system.bars[0]] < 0.7 * normal)
+    if not faint.size or len(faint) < 0.7 * (faint[-1] + 1 - start):
+        return None
+    edge = int(faint[-1]) + 1
+    near = profile[edge + 2 : edge + 2 + int(round(0.5 * spacing))]
+    if not 5 * spacing <= edge - start <= 30 * spacing or not near.size or float(np.median(near)) < 0.85 * normal:
+        return None
+    header = slice(int(system.top), int(system.bottom) + 1), slice(start, edge)
+    coloured, plain = int((tinted[header] > 0).sum()), int((darkness[header] > 40).sum())
+    if coloured > 0.2 * (coloured + plain):
+        return None
+    shade = float(np.median(profile[faint]))
+    if shade < 0.25 * normal:
+        return None  # 那一段大半没有谱线，不是淡
+    gain = normal / shade
+    whole = np.minimum(255.0, darkness[:, :edge] * gain).astype(np.uint8)
+    if _clef_end(255 - whole, list(staff.lines), staff.spacing, start, edge) is None:
+        return None
+    return start, edge, gain
+
+
 def _rest_left(darkness: np.ndarray, system: System, panel: int, right: int) -> int | None:
     """钉住的谱头右沿 panel 和第一根小节线 right 之间，正好露着一整格的整小节休止：返回这一格的左边界，不是返回 None。
     整小节休止画在小节正中，按它到右小节线的距离翻到左边就是左边界；没伸到谱头底下、那里又没有小节线，就是全曲第 1 小节：
-    它的谱头正好是钉住的那块，左边本来没有小节线。有音的第 1 小节看不出左边有没有被盖住，不认。"""
+    它的谱头正好是钉住的那块，左边本来没有小节线。有音的第 1 小节看不出左边有没有被盖住，不认。
+    有的软件在 TAB 上也画一个同样的休止：上下对齐、一样大的不算别的墨。"""
     staff, spacing = system.staves[0], system.spacing
     x0 = panel + int(round(0.5 * spacing))
     if staff.count != 5 or right - x0 < 2 * spacing:
@@ -524,6 +571,12 @@ def _rest_left(darkness: np.ndarray, system: System, panel: int, right: int) -> 
     ink = (darkness[top : int(system.bottom + spacing) + 1, x0 : right - int(round(0.3 * spacing))] >= 128).astype(np.uint8)
     ink = cv2.subtract(ink, cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, int(round(2 * spacing))), np.uint8)))
     ys, xs = np.nonzero(ink)
+    lower = ys + top > staff.bottom + spacing
+    if lower.any() and not lower.all():
+        echo = xs[lower].min(), xs[lower].max(), np.ptp(ys[lower])
+        ys, xs = ys[~lower], xs[~lower]
+        if np.abs(np.subtract(echo, (xs.min(), xs.max(), np.ptp(ys)))).max() > max(2.0, 0.2 * spacing):
+            return None
     if not ys.size:
         return None
     width, height = int(np.ptp(xs)) + 1, int(np.ptp(ys)) + 1
@@ -531,7 +584,17 @@ def _rest_left(darkness: np.ndarray, system: System, panel: int, right: int) -> 
     if not (hangs and 0.8 * spacing <= width <= 1.7 * spacing and height >= 0.25 * spacing and len(ys) >= 0.7 * width * height):
         return None
     left = 2 * (x0 + int(xs.min()) + width // 2) - right
-    return left if left >= panel else None
+    return left if left >= panel - 0.2 * spacing else None
+
+
+def _meter_left(darkness: np.ndarray, system: System, panel: int, right: int) -> int | None:
+    """淡谱头的右沿 panel 紧跟着一个拍号：拍号只印在小节开头，这一格从头露着，只有左边那道线压在谱头底下。
+    返回它的左边界（谱头右沿），不是返回 None。"""
+    from video2score.tabrhythm import time_signature
+
+    staff = system.staves[0]
+    meter, span = time_signature((darkness >= 110).astype(np.uint8), staff, (panel, right), reach=3.0, tall=1.0)
+    return panel if meter is not None and span[0] - panel <= 1.2 * staff.spacing else None
 
 
 def _system_measures(
@@ -545,8 +608,9 @@ def _system_measures(
     tinted: np.ndarray | None = None,
     scale: float = 1.0,
     panel: int | None = None,
+    dim: bool = False,
 ) -> list[Measure]:
-    """darkness 只覆盖谱面框 box，坐标要减去框的左上角。panel 见 _panel_edge。"""
+    """darkness 只覆盖谱面框 box，坐标要减去框的左上角。panel 见 _panel_edge，dim 是 _dim_header 认出来的。"""
     dx, dy, box_right, box_bottom = box
     spacing = system.spacing
     min_width = max(48, int(round(spacing * 4.0)))
@@ -559,16 +623,19 @@ def _system_measures(
     header_left: int | None = None  # 只有谱头的那一段的左边：有的谱把行首的号印在这儿，不在反复线上方
     bars = _clef_edge(system, darkness) + list(system.bars)
     _erase_outline(darkness, system, bars)
-    label_ink = _label_ink(darkness, tinted, system)
+    label_plain = _washed_label(darkness, tinted, system)
+    label_ink = _label_ink(label_plain, tinted, system)
     labels: list = []
     for left, right in zip(bars, bars[1:]):
         if panel is not None and left < panel:
             # 固定的谱头和它右边露出来的半格：只当谱头，并进第一小节左边的前缀图。
             head_left = left if head_left is None else head_left
-            rest_left = _rest_left(darkness, system, panel, right)
-            if rest_left is None:
+            whole_left = _rest_left(darkness, system, panel, right)
+            if whole_left is None and dim:
+                whole_left = _meter_left(darkness, system, panel, right)
+            if whole_left is None:
                 continue
-            left = rest_left
+            left = whole_left
         if right - left < min_width:
             continue
         measure = Measure(
@@ -612,7 +679,7 @@ def _system_measures(
             measure.tinted[lo - oy : hi - oy, cx0 - ox : cx1 - ox] = colored
         measure.valid = (lo - oy, hi - oy)
         measure.signature, measure.sig_rows = _signature(patch, measure)
-        labels.append((measure, "label", _label_patch(darkness, measure, box), _label_patch(label_ink, measure, box)))
+        labels.append((measure, "label", _label_patch(label_plain, measure, box), _label_patch(label_ink, measure, box)))
         if not found and head_left is None and _lines_start_at(darkness, measure, box):
             end = _header_end(patch, measure)
             # 只有 TAB 的谱行开头是“TAB”字样加拍号，后面的空小节也像只有谱头：要有五线谱才认。
@@ -624,10 +691,10 @@ def _system_measures(
                 right_edge = min(end + HEAD_LABEL_RIGHT * spacing, measure.right - 1.0 * spacing)
                 span = (int(round(end - HEAD_LABEL_LEFT * spacing)), int(round(right_edge)))
                 if span[1] - span[0] >= 2.0 * spacing:
-                    labels.append((measure, "head_label", _label_patch(darkness, measure, box, span), _label_patch(label_ink, measure, box, span)))
+                    labels.append((measure, "head_label", _label_patch(label_plain, measure, box, span), _label_patch(label_ink, measure, box, span)))
         if not found and header_left is not None:
             span = (int(round(header_left + dx - HEAD_LABEL_LEFT * spacing)), int(round(header_left + dx + HEAD_LABEL_RIGHT * spacing)))
-            labels.append((measure, "head_label", _label_patch(darkness, measure, box, span), _label_patch(label_ink, measure, box, span)))
+            labels.append((measure, "head_label", _label_patch(label_plain, measure, box, span), _label_patch(label_ink, measure, box, span)))
         found.append(measure)
     _pick_labels(labels)
     veil = _beat_box(tinted, system)
@@ -745,6 +812,30 @@ _LABEL_BLACK = 230
 _LABEL_HUG = 0.2
 
 
+def _washed_label(darkness: np.ndarray, tinted: np.ndarray | None, system: System) -> np.ndarray:
+    """号区那几行里，成片的彩色（一个线距见方以上）是底色本身：半透明的谱带透着彩色的实拍画面，或者整格的高亮。
+    那里颜色说明不了什么，灰的号压在上面也带着底色：按本来的深浅算，不记成纸。细的彩色笔画不动，由 _label_ink 管。
+    只有 _label_patch 会截的那几行有内容；没有成片的彩色时原样返回 darkness。"""
+    if tinted is None or not tinted.any():
+        return darkness
+    label = _label_rows(system)
+    side = max(3, int(round(system.spacing)))
+    # 数字的笔画颜色淡，在成片的底色上留下细缝：先补上再量够不够一片；一片的边上参差的那一圈也算进来。
+    colour = cv2.morphologyEx((tinted[label] > 0).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    whole = cv2.morphologyEx(colour, cv2.MORPH_OPEN, np.ones((side, side), np.uint8))
+    washed = (cv2.dilate(whole, np.ones((side, side), np.uint8)) > 0) & (colour > 0)
+    if not washed.any():
+        return darkness
+    ink = np.zeros(darkness.shape, np.uint8)
+    ink[label] = np.where(washed, np.maximum(darkness[label], tinted[label]), darkness[label])
+    return ink
+
+
+def _label_rows(system: System) -> slice:
+    """号区占的几行。上下各多留一行：_label_patch 按整帧坐标取整，可能差一行。"""
+    return slice(max(0, int(system.top - LABEL_ABOVE * system.spacing) - 1), max(0, int(system.top - LABEL_BELOW * system.spacing) + 2))
+
+
 def _label_ink(darkness: np.ndarray, tinted: np.ndarray | None, system: System) -> np.ndarray:
     """读小节号用的深浅图：有的谱把小节号印成彩色，darkness 里彩色记成纸、号只剩一圈描边。
     这里深的彩色像素按本来的深浅算墨（淡的是渗进来的背景插画），但竖着贯穿这行谱线的彩色列（播放光标）照旧记纸。
@@ -753,8 +844,7 @@ def _label_ink(darkness: np.ndarray, tinted: np.ndarray | None, system: System) 
         return darkness
     rows = (tinted[int(system.top) : int(np.ceil(system.bottom)) + 1] > 0).mean(axis=0)
     cursor = cv2.dilate((rows >= 0.5).astype(np.uint8)[None, :], np.ones((1, 5), np.uint8))[0].astype(bool)
-    # 上下各多留一行：_label_patch 按整帧坐标取整，可能差一行。
-    label = slice(max(0, int(system.top - LABEL_ABOVE * system.spacing) - 1), max(0, int(system.top - LABEL_BELOW * system.spacing) + 2))
+    label = _label_rows(system)
     keep = tinted[label] > _LABEL_TINT
     keep[:, cursor] = False
     if not keep.any():
@@ -874,11 +964,34 @@ def _prefix_patch(
     return patch
 
 
+# 大窗口里的最亮处比底色亮这么多，就不是纸色（darkness_map）；亮到 _DEEP 的才会被当成墨（_veiled_ground）。
+_UNEVEN = 24
+_DEEP = 64
+# 底色至少这么亮：更暗的是挤成一大块的墨（合并休止的粗横杠、四道符杠，中间的缝不到 5 像素），压缩后的墨在 20~80。
+_GROUND = 95
+
+
+def _veiled_ground(gray: np.ndarray, paper: np.ndarray, spacing: float) -> np.ndarray | None:
+    """半透明的谱带透着后面的画面：画面里的亮线条、亮色块会把大窗口里的最亮处 paper 带高，旁边本来的底色就成了一片灰墨。
+    返回底色：先抹掉不到 5 像素宽的亮线，再闭运算填掉墨，明暗分界留在原处。窗口三个线距：两三道符杠连同贴着的谱线、符头要填得掉。
+    五分之一以上的画面底色比 paper 暗出一大截才用，否则返回 None：淡淡的一层影子多帧投票就去得掉，
+    按底色重算反而会让细笔画（升号的竖笔、符头边上）变浅断开。"""
+    # 连墨带底色都没这么多暗的（白底的谱都是），不用往下算。
+    if (cv2.subtract(paper, gray) > _DEEP).mean() < 0.2:
+        return None
+    side = 2 * int(round(1.5 * spacing)) + 1
+    closing = np.ones((side, side), np.uint8)
+    ground = cv2.erode(cv2.dilate(cv2.morphologyEx(gray, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8)), closing), closing)
+    deep = (cv2.subtract(paper, ground) > _DEEP) & (ground >= _GROUND)
+    return ground if deep.mean() >= 0.2 else None
+
+
 def darkness_map(
     rgb: np.ndarray,
     with_tinted: bool = False,
     gray: np.ndarray | None = None,
     color: np.ndarray | None = None,
+    veiled: float = 0.0,
 ):
     """每个像素有多"像墨"：0 是纸，255 是谱线那么黑。彩色像素（光标、彩色高亮）记 0。
 
@@ -888,12 +1001,19 @@ def darkness_map(
     with_tinted 时另外返回彩色像素本来的深浅（其余是 0）：正在播放的小节里音符会变色，
     记成纸就等于这一帧里音符没了。
     gray、color：调用方算好的这张图的灰度和 chroma（不给就自己算）。
+    veiled：谱带可能是半透明的，底色深浅不匀的地方另算纸色（逐帧切小节时用）。给的是线距，0 是不算。
     """
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY) if gray is None else gray
     # 纸色：大窗口里的亮部。墨色：固定按接近黑来算，视频压缩后黑线在 20~70 之间。
     # 膨胀趁还是 uint8 时做（取最大值，结果和浮点图上一样）。后面都写回同一张图：多一张整图大小的临时图，申请内存比算还慢。
-    paper = cv2.dilate(gray, np.ones((31, 31), np.uint8)).astype(np.float32)
-    paper = cv2.blur(paper, (61, 61))
+    paper = cv2.dilate(gray, np.ones((31, 31), np.uint8))
+    ground = _veiled_ground(gray, paper, veiled) if veiled else None
+    if ground is None:
+        paper = cv2.blur(paper.astype(np.float32), (61, 61))
+    else:
+        uneven = (cv2.subtract(paper, ground) > _UNEVEN) & (ground >= _GROUND)
+        paper = cv2.blur(np.where(uneven, ground, paper).astype(np.float32), (61, 61))
+        np.minimum(paper, ground, out=paper, where=uneven)
     ink_level = 40.0
     value = np.subtract(paper, gray, dtype=np.float32)
     paper -= ink_level

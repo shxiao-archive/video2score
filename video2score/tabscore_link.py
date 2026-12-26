@@ -423,7 +423,10 @@ def _pair(
             if alt is not None and alt.head_y is not None and abs(alt.head_y - event.head_y) > 1.5 * spacing:
                 event = alt
         note = _score_note(event, _x_frets(event, frets_found))
-        if staff is not None and event.head_y is not None:
+        if 0 < len(frets_found) < event.heads:
+            # 和弦里延下来的那几个音 TAB 上常不印：说不准印着的是哪个符头，不拿高度去对音高，照实说少写了。
+            issues.append(f"五线谱符头和 TAB 品位对不上：和弦有 {event.heads} 个符头、TAB 只印了 {len(frets_found)} 个数字，少写了音（多半是延下来的），请核对")
+        elif staff is not None and event.head_y is not None:
             note.staff_y = (event.head_y - staff.top) / staff.spacing
             if frets_found and all(fret.dead for fret in frets_found) and (event.crossed or event.hollow) and event.stem_up is not None:
                 note.staff_y += 0.5 if event.stem_up else -0.5

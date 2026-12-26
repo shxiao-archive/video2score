@@ -333,6 +333,7 @@ def find_systems(
 def _through_band(thin: np.ndarray, gray: np.ndarray, staves: list[Staff], x: int) -> bool:
     """x 处的竖线伸出谱线组上下各两个线距（上面是小节号那一带，下面是符干那一带）。
     被画面边切掉一截的只看露出来的，露不到 0.9 个线距的不下结论。
+    谱带下沿离谱线不到两个线距时，光标到带边就停：上面伸足了的，下面从谱线起连着伸出 0.9 个线距就算。
     伸出去的那段被符头、加线盖住几行的照样算连着，但至少三成的行要看得见细线本身。
     谱线之间那段比伸在外面的黑得多：光标正压在小节线上，小节线还在；双小节线合并后 x 在两条线中间，所以看到左右 7 像素。
     左右两边底色差得多的是谱面框、纸的边，不是光标。"""
@@ -344,14 +345,22 @@ def _through_band(thin: np.ndarray, gray: np.ndarray, staves: list[Staff], x: in
     )
     columns = slice(max(0, x - 7), x + 8)
     outside = []
-    for low, high in spans:
+    for below, (low, high) in enumerate(spans):
         y0, y1 = max(0, int(round(low))), min(thin.shape[0], int(round(high)))
         if y1 - y0 < 0.9 * first.spacing:
             return False
         line = thin[y0:y1, max(0, x - 2) : x + 3].any(axis=1)
         covered = gray[y0:y1, max(0, x - 1) : x + 2].max(axis=1) < 140
         if line.mean() < 0.3 or (line | covered).mean() < 0.8:
-            return False
+            if not below:
+                return False
+            # 从最下面一条线下面 3 行（躲开线本身）数到第一处断开。
+            y0 = int(round(last.bottom)) + 3
+            line = thin[y0:y1, max(0, x - 2) : x + 3].any(axis=1)
+            y1 = y0 + (len(line) if line.all() else int(np.argmin(line)))
+            if y1 - y0 < 0.9 * first.spacing:
+                return False
+            line = line[: y1 - y0]
         # 只看露出细线的那几行：符头盖住的几行两边、线上都是符头的墨。
         shown = gray[y0:y1][line]
         left, right = shown[:, max(0, x - 12) : max(1, x - 5)], shown[:, x + 6 : x + 13]
@@ -643,6 +652,21 @@ def chroma(rgb: np.ndarray) -> np.ndarray:
     """最亮通道减最暗通道。黑白灰接近 0，彩色高亮和光标很大。"""
     red, green, blue = cv2.split(rgb)
     return cv2.subtract(cv2.max(cv2.max(red, green), blue), cv2.min(cv2.min(red, green), blue))
+
+
+def level_steps(strip: np.ndarray, reach: int) -> np.ndarray:
+    """横贯画面的明暗分界在哪几行：第 i 项是第 i 行到下一行。
+    同一行上大多数列都朝同一个方向变亮或变暗，才是横贯的边，不是音符、数字或插画线条；
+    边两侧 reach 行以外深浅还不同，房子记号、边框是一道细线，越过去又回到原来的深浅，不是边。"""
+    strip = strip.astype(np.int16)
+    if len(strip) < 2:
+        return np.zeros(0, bool)
+    step = np.diff(strip, axis=0)
+    edge = np.maximum((step > 6).mean(axis=1), (step < -6).mean(axis=1)) >= 0.5
+    for index in np.flatnonzero(edge):
+        outside, inside = strip[max(0, index - reach)], strip[min(len(strip) - 1, index + 1 + reach)]
+        edge[index] = (np.abs(inside - outside) > 6).mean() >= 0.5
+    return edge
 
 
 def line_centers(gray: np.ndarray, cover: float = 0.40, thin: np.ndarray | None = None) -> list[float]:

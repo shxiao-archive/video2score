@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 from video2score.numbers import corr_all
 from video2score.ocr import fit_gray
-from video2score.tab_glyph import MIN_MARGIN, MIN_SCORE, _Glyph, Bank, FretNote, _longest_run, classify
+from video2score.tab_glyph import MIN_MARGIN, MIN_SCORE, _Glyph, Bank, FretNote, _digit_scores, _longest_run, classify
 
 
 def _looks_like_rest(glyph: _Glyph) -> bool:
@@ -415,6 +415,10 @@ def _slash_direction(glyph: _Glyph) -> str | None:
         return None
     # 斜线常被一小段弦线从中间横穿，中间几乎整行都是墨的那一行不算。7 的上横在最顶上，留着。
     full = glyph.mask.mean(axis=1) >= 0.8
+    # 数字右上角的附点（带符干的 TAB）和它底下那截弦线拼成了一块：最底下是弦线（再往下最多一两个散点），往上空着一大截，再上面才有墨。
+    line = int(full.argmax())
+    if full.any() and glyph.mask[line:][~full[line:]].sum() <= 2 and (~glyph.mask[:line].any(axis=1)).sum() > 0.25 * glyph.height:
+        return None
     rows = np.arange(glyph.height)
     full &= (rows >= 0.25 * glyph.height) & (rows < 0.75 * glyph.height)
     mask = glyph.mask & ~full[:, None]
@@ -429,10 +433,37 @@ def _slash_direction(glyph: _Glyph) -> str | None:
     return "/" if shift > 0 else "\\"
 
 
+def _by_shape(mask: np.ndarray, scores: dict[str, float]) -> str | None:
+    """前两名是 0 和 9、0 和 6、5 和 6，相关值又差不到 0.12 时看结构：0 的圈占满大半个字高，9 的圈只在上半截，6 的只在下半截；
+    没有圈、左下方又空着的是 5（6 那儿是连着的一笔）。看不出来返回 None。"""
+    (first, top), (second, runner) = sorted(scores.items(), key=lambda item: -item[1])[:2]
+    pair = {first, second}
+    if top - runner >= 0.12 or runner < MIN_SCORE or pair not in ({"0", "9"}, {"0", "6"}, {"5", "6"}):
+        return None
+    height, width = mask.shape
+    count, labels, stats, centroids = cv2.connectedComponentsWithStats(np.pad(~mask, 1, constant_values=True).astype(np.uint8), connectivity=4)
+    holes = [index for index in range(1, count) if index != labels[0, 0]]
+    if "0" in pair and len(holes) == 1:
+        extent, middle = stats[holes[0], cv2.CC_STAT_HEIGHT] / height, centroids[holes[0]][1] / (height + 1)
+        if extent >= 0.6:
+            return "0"
+        return (pair - {"0"}).pop() if 0.2 <= extent <= 0.5 and (middle < 0.45 if "9" in pair else middle > 0.55) else None
+    if pair == {"5", "6"} and not holes:
+        rows = mask[int(0.45 * height) : int(0.75 * height)]
+        blank = rows.any(axis=1) & ~rows[:, : max(1, int(0.4 * width))].any(axis=1)
+        return "5" if blank.sum() >= 0.15 * height else None
+    return None
+
+
 def _read_glyph(glyph: _Glyph, region: np.ndarray, bank: Bank) -> tuple[str | None, float, np.ndarray]:
     patch = np.where(glyph.mask, region[glyph.y0 : glyph.y1, glyph.x0 : glyph.x1], 0)
     canvas = fit_gray(patch)
     label, score, margin = classify(canvas, bank, narrow=_narrow(glyph))
+    if score < 0.9 and (label in ("0", "5", "6", "9") or label is None) and not _narrow(glyph):
+        scores = _digit_scores(canvas, bank)
+        shaped = _by_shape(glyph.mask, scores)
+        if shaped is not None:
+            return shaped, scores[shaped], canvas
     if label is None or score < 0.8 or margin < MIN_MARGIN:
         # 字边上粘着一两个像素的残渣（弦线、背景抹剩的）：字框宽出一列，缩放后笔画整体错开，相关值掉得厉害。
         # 去掉边上只有一两个像素的列再认一次，更像才用。

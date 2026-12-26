@@ -301,9 +301,13 @@ def _height(patch: np.ndarray) -> int:
 # 调号里升降号依次落在谱表上的位置（从第一线往下数几个线距，半格是间）。低音谱号、高音谱号各一套。
 _SHARP_STEPS = {True: (1.0, 2.5, 0.5, 2.0, 3.5, 1.5, 3.0), False: (0.0, 1.5, -0.5, 1.0, 2.5, 0.5, 2.0)}
 _FLAT_STEPS = {True: (3.0, 1.5, 3.5, 2.0, 4.0, 2.5, 4.5), False: (2.0, 0.5, 2.5, 1.0, 3.0, 1.5, 3.5)}
+# 盖掉谱线上方的字时，从第一线往上留几个线距（key_signature 的 bare）。
+_BARE = 0.3
 
 
-def key_signature(image: np.ndarray, lines: list[float], spacing: float, x0: int, x1: int, bass: bool = True) -> tuple[int, int] | None:
+def key_signature(
+    image: np.ndarray, lines: list[float], spacing: float, x0: int, x1: int, bass: bool = True, bare: bool = False
+) -> tuple[int, int] | None:
     """小节开头（x0 是左小节线）印的调号：(升号数为正、降号数为负, 调号右端的列)；没有调号或认不准返回 None。
 
     行中转调时 GP 在小节线后面直接印新调号（横向滚动的谱没有行首）。行首带谱号的先跳过谱号。
@@ -313,6 +317,7 @@ def key_signature(image: np.ndarray, lines: list[float], spacing: float, x0: int
     - 一串还原号是取消旧调号，返回 0 个升降号；后面又跟着新调号的不认；
     - 最后一个后面空出半个线距以上（小节里临时升降号后面紧挨着音符）；谱线残留的一两行墨不算。
     同一道竖笔被谱线断成上下两截的，先接回一根。照这样认不出的，再按粗体的大降号认一遍（_tall_flats）。
+    还认不出的，可能是谱号上方的乐器名贴着谱线印，和升号的上端粘在一起：盖掉谱线上方再认一遍（bare），两个以上才算。
     """
     top = int(max(0, lines[0] - 2.0 * spacing))
     bottom = int(min(image.shape[0], lines[-1] + 2.0 * spacing))
@@ -364,7 +369,7 @@ def key_signature(image: np.ndarray, lines: list[float], spacing: float, x0: int
 
     # 谱号后面第一个升降号可以离得远些（有的谱空出近两个线距）；小节线后面紧挨着的才算，免得把音符当调号。
     chain = _chain(found, spacing) if found and found[0][0] - start <= (2.5 if clef is not None else 1.5) * spacing else []
-    sharps = _sharps(chain, spacing, bass)
+    sharps = _sharps(chain, spacing, bass, bare)
     if sharps:
         count_sharps, right = sharps
         if clear_after(right):
@@ -387,6 +392,11 @@ def key_signature(image: np.ndarray, lines: list[float], spacing: float, x0: int
         tall = _tall_flats(sorted(tuple(int(value) for value in item[:4]) for item in stats[1:]), symbols, printed_clef - x0, lines[0] - top, spacing, bass)
         if tall and clear_after(tall[1]):
             return -tall[0], x0 + tall[1]
+        if not bare:
+            image = image.copy()
+            image[: max(0, int(round(lines[0] - _BARE * spacing)))] = 255
+            again = key_signature(image, lines, spacing, x0, x1, bass, bare=True)
+            return again if again and abs(again[0]) >= 2 else None
     return None
 
 
@@ -415,16 +425,18 @@ def _tall_flats(strokes: list[tuple[int, int, int, int]], ink: np.ndarray, start
 
 
 def _chain(found: list[tuple[int, float, float]], spacing: float) -> list[tuple[int, float, float]]:
-    """从第一道竖笔起，一道挨一道（不超过 1.1 个线距）的那一串。"""
+    """从第一道竖笔起，一道挨一道（不超过 1.3 个线距）的那一串。降号排得松的字体，两道竖笔隔 1.2 个线距；
+    后面跟着的音符落进来也不要紧：_sharps、_flats、_naturals 还要核对每一道的高低。"""
     chain = [found[0]]
     for item in found[1:]:
-        if item[0] - chain[-1][0] > 1.1 * spacing:
+        if item[0] - chain[-1][0] > 1.3 * spacing:
             break
         chain.append(item)
     return chain
 
 
-def _sharps(chain: list[tuple[int, float, float]], spacing: float, bass: bool) -> tuple[int, int] | None:
+def _sharps(chain: list[tuple[int, float, float]], spacing: float, bass: bool, bare: bool = False) -> tuple[int, int] | None:
+    """bare：谱线上方盖掉了，伸到上面去的竖笔只剩下半截，位置按下端和升号的高度（两个半多的线距）推。"""
     steps = _SHARP_STEPS[bass]
     count = 0
     right = 0
@@ -432,7 +444,10 @@ def _sharps(chain: list[tuple[int, float, float]], spacing: float, bass: bool) -
         (xa, ta, ba), (xb, tb, bb) = chain[index], chain[index + 1]
         if xb - xa > 0.6 * spacing or abs(ta - tb) > 0.4 or count >= len(steps):
             break
-        if abs((min(ta, tb) + max(ba, bb)) / 2 - steps[count]) > 0.3:
+        head, foot = min(ta, tb), max(ba, bb)
+        if bare and head <= 0.1 - _BARE:
+            head = foot - 2.8
+        if abs((head + foot) / 2 - steps[count]) > 0.3:
             break
         count += 1
         right = xb + int(round(0.3 * spacing))

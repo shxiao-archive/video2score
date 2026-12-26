@@ -24,7 +24,7 @@ import numpy as np
 # 下面这些名字搬到了子模块；这里照样导出，原来的导入路径都还能用。
 from video2score.rhythm_heads import (  # noqa: F401
     _RING_ANGLES, _RING_COS, _RING_SIN, _TILT, _TILT_COS, _TILT_SIN, _X_ARMS, _X_BEYOND, _X_GAPS, _accent, _accidental_box,
-    _check_whole_heads, _crosses, _dots, _fill_holes, _hollow_heads_on_stems, _ledger_dot, _ledgered, _line_rows, _longest_true_run,
+    _check_whole_heads, _crosses, _dot_past_flag, _dots, _fill_holes, _hollow_heads_on_stems, _ledger_dot, _ledgered, _line_rows, _longest_true_run,
     _noteheads, _ring_score, _runs, _slashed_dot, _small_head, _staccato, _touching_dot, _wedge, _without_foreign_dots,
     _x_head_center, _x_shaped,
 )
@@ -34,6 +34,8 @@ from video2score.tidy import clusters
 # 很黑的墨（255 里的深度）：数符杠时只看它。
 _SOLID = 135
 BASE = {0: Fraction(1, 4), 1: Fraction(1, 8), 2: Fraction(1, 16), 3: Fraction(1, 32)}
+# 小一号的 X 量不出大小，看符干：带符尾的音符干总有三个线距长（X 的符干接在尖上，短半个），不超过这么长的是装饰音。
+_GRACE_STEM = 2.3
 
 
 @dataclass
@@ -72,6 +74,8 @@ class Event:
     accent: str | None = None
     # 符干朝上（True）、朝下（False），不知道（没有符干、纯 TAB）是 None。
     stem_up: bool | None = None
+    # 这根符干上认出几个符头（和弦）。
+    heads: int = 1
     # 和后面一个音之间有没有符杠连着；不知道是 None（写谱时按拍子分组）。
     beam_next: bool | None = None
     # 符头小一号、符干朝下的装饰音（朝上的由 stem_event、TAB 的小号数字认）。
@@ -207,7 +211,10 @@ def _read_window(
     _link_beams(solid, events, spacing)
     graces = [stem for stem in stems if _small_head(ink, stem, spacing)]
     height, width = ink.shape
+    linked = {id(second) for first, second in zip(events, events[1:]) if first.beam_next}
     for event in events:
+        if event.stem is not None and event.x_head and event.beams and not event.beam_next and id(event) not in linked and 0 < event.stem[1] and event.stem[2] < height:
+            event.small = event.stem[2] - event.stem[1] <= _GRACE_STEM * spacing
         if event.stem is not None and event.stem_up is False and event.beams and not event.x_head:
             # 符干朝下的装饰音：转半圈就和朝上的一样，符头小一号、贴在符干上。
             x, y0, y1 = event.stem
@@ -317,7 +324,13 @@ def _stems(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int) -> li
     for index in range(1, count):
         x, y, width, height, _area = (int(value) for value in stats[index])
         if width > max(4, 0.35 * spacing):
-            continue
+            # 临时升降号的竖笔贴在符干边上，连成一条粗的（不到半个线距，再宽的是背景里的色块）：从头到尾都有墨的那几列才是符干。
+            # 升降号没有符干长，至少三分之一的行只剩符干；一路粗到底的是谱号的弧、背景。
+            shape = labels[y : y + height, x : x + width] == index
+            full = np.flatnonzero(shape.sum(axis=0) >= 0.9 * height)
+            if not full.size or width > 0.5 * spacing or full[-1] - full[0] + 1 > max(3, 0.25 * spacing) or 3 * int((shape.sum(axis=1) <= full.size).sum()) < height:
+                continue
+            x, width = x + int(full[0]), int(full[-1] - full[0] + 1)
         centre = x + width // 2
         if abs(centre - left_bar) < 0.5 * spacing or abs(centre - right_bar) < 0.5 * spacing:
             continue
@@ -443,6 +456,9 @@ def _drop_beam_heads(
             if i in ends:
                 continue
             hx, hy, hollow = heads[i]
+            # 正正挂在另一根符干上的是那个音的符头：前一个音两道符尾的外沿也像一根短竖线，紧挨着它。
+            if any(0.3 * spacing <= abs(ox - hx) <= 0.9 * spacing and abs(hy - (oy1 if ox > hx else oy0)) <= 0.6 * spacing for ox, oy0, oy1 in stems if ox != x):
+                continue
             if any((hx - x) * (heads[j][0] - x) < 0 and abs(hy - heads[j][1]) >= 1.0 * spacing for j in ends):
                 drop.add(i)
             elif not ends and not hollow and y1 - y0 <= 5.0 * spacing:
@@ -510,6 +526,9 @@ def _head_event(
         beam_ink = solid if solid is not None else original
         free_end = y0 if stem_up else y1
         beams = _count_beams(beam_ink, x, free_end, stem_up, spacing, flags_ink=original, head_y=head_y)
+        if beams and not dots and stem_up and lines:
+            # 单独一个朝上的符尾往右下弯，附点让到它外面，比平常远半个线距。
+            dots = _dot_past_flag(original if dot_ink is None else dot_ink, x, head_x, head_y, spacing, lines)
         if beams == 1 and not hollow and (outer := _past_beam_gap(original, x, free_end, -1 if stem_up else 1, spacing)) != free_end:
             # 移过去正好多数到一道才算，不然多半是背景里的横条。
             if _count_beams(beam_ink, x, outer, stem_up, spacing, flags_ink=original, head_y=head_y) == 2:
@@ -609,6 +628,11 @@ def _merge_chords(events: list[Event], spacing: float) -> list[Event]:
                 merged[-1] = event
             elif mine and mine == other and _on_free_end(merged[-1], event, spacing):
                 merged[-1] = event
+            elif mine and mine == other and (event.duration, event.stem_up) == (merged[-1].duration, merged[-1].stem_up):
+                # 和弦的高度按符干根上那个符头算（空心的也只量那一个），延音前后两个和弦才比得上。
+                foot = max(merged[-1], event, key=lambda head: head.head_y if event.stem_up else -head.head_y)
+                foot.heads = merged[-1].heads + 1
+                merged[-1] = foot
             continue
         if merged and _on_flag(merged[-1], event, spacing):
             if not merged[-1].beams and not merged[-1].hollow:
@@ -778,7 +802,7 @@ def _rests(
 
     - 全休止 / 二分休止：线上的实心小矩形（宽约 1 个线距、高约半个）。挂在第四线下是全休止，坐在第三线上是二分休止。
     - 四分休止：竖着的锯齿，高约 2.5~3 个线距。
-    - 八分、十六分休止：一根斜杆加一、两个圆头，高约 1.5~2.5 个线距。
+    - 八分、十六分休止：一根斜杆加一、两个圆头，高约 1.5~2.5 个线距；三十二分休止三个圆头，高约 3.6 个线距。
     """
     free = ink & ~used
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(free.astype(np.uint8), connectivity=8)
@@ -821,11 +845,24 @@ def _rests(
             continue
         fill = area / max(1, width * height)
         sixteenth = 2.2 * spacing <= height < 3.1 * spacing and 1.2 * spacing <= width <= 1.75 * spacing and fill < 0.42
+        zigzag = False
         # 有的字体十六分休止窄一点（1.1 个线距）：墨更稀、看得出两个圆头、右边沿一路往左收才算，不然是四分休止。
         if 2.2 * spacing <= height < 3.1 * spacing and 1.0 * spacing <= width < 1.2 * spacing and fill < 0.4:
             shape = labels[y : y + height, x : x + width] == index
             sixteenth = _knobs(shape, spacing) >= 2 and _leans_left(shape)
-        if crowded and not (sixteenth and _knobs(labels[y : y + height, x : x + width] == index, spacing) >= 2):
+        elif sixteenth:
+            # 粗体的四分休止也有这么宽、墨也稀，锯齿像几个圆头：看右边沿，锯齿先往右伸、后面还往右拐，斜杆只往左收。
+            shape = labels[y : y + height, x : x + width] == index
+            zigzag = _zigzag(shape) and not _leans_left(shape)
+            sixteenth = not zigzag
+        # 三十二分休止：比十六分再多一个圆头、再高一个线距。常夹在一组符杠中间，和十六分一样挤。
+        body = np.array([row for row in range(height) if y + row not in line_rows and mask[row].any()], int)
+        thirty_second = 3.2 * spacing <= height <= 4.2 * spacing and 1.1 * spacing <= width <= 1.9 * spacing and fill < 0.42
+        thirty_second = thirty_second and _three_knobs(labels[y + body, x : x + width] == index, body, spacing)
+        if crowded and not thirty_second and not (sixteenth and _knobs(labels[y : y + height, x : x + width] == index, spacing) >= 2):
+            continue
+        if thirty_second:
+            rests.append(_rest(free, x, y, width, height, spacing, centre_x, Fraction(1, 32)))
             continue
         if 0.8 * spacing <= width <= 1.6 * spacing and 0.3 * spacing <= height <= 0.7 * spacing and fill >= 0.7:
             centre_y = y + height / 2.0
@@ -842,7 +879,7 @@ def _rests(
                 duration = Fraction(1, 16) if knobs >= 2 else Fraction(1, 8)
                 rests.append(_rest(free, x, y, width, height, spacing, centre_x, duration))
                 continue
-        if 2.2 * spacing <= height <= 3.4 * spacing and 0.5 * spacing <= width <= 1.3 * spacing:
+        if 2.2 * spacing <= height <= 3.4 * spacing and 0.5 * spacing <= width <= (1.45 if zigzag else 1.3) * spacing:
             # 左右两边各有一道长竖笔的是还原号、升号：贴着 X 形符头（没认成符头）时离后面的音不止一个半线距。
             box, side = labels[y : y + height, x : x + width] == index, max(1, width // 3)
             if all(max(_longest_true_run(column) for column in part.T) >= 0.6 * height for part in (box[:, :side], box[:, -side:])):
@@ -876,22 +913,30 @@ def _rest(
     centre_x: float,
     duration: Fraction,
 ) -> Event:
-    """休止符，右边一个半线距内、上半截高度上（四分休止的点印在正中间）有个小圆点就是附点休止。GP 的附点离得远，右缘到 1.3 个线距。"""
-    reach = 1.5
-    x0, x1 = x + width, x + width + int(round(reach * spacing))
+    """休止符，右边一个半线距内、上半截高度上（四分休止的点印在正中间）有个小圆点就是附点休止。GP 的附点离得远，右缘到 1.3 个线距；
+    紧跟着（隔不到一个线距）还有一个同高、同大的是复附点。"""
+    x0, x1 = x + width, x + width + int(round(1.5 * spacing))
     y0, y1 = max(0, y - int(round(0.4 * spacing))), y + max(int(round(0.8 * spacing)), height // 2 + int(round(0.35 * spacing)))
-    patch = ink[y0:y1, x0:x1].astype(np.uint8)
+
+    def points(x1: int) -> list[tuple[int, int, int, int]]:
+        patch = ink[y0:y1, x0:x1].astype(np.uint8)
+        if not patch.size:
+            return []
+        found = [tuple(int(value) for value in item) for item in cv2.connectedComponentsWithStats(patch, connectivity=8)[2][1:]]
+        return [
+            (px, py, pw, ph)
+            for px, py, pw, ph, area in found
+            if px + pw < patch.shape[1] and py > 0 and py + ph < patch.shape[0]
+            and 0.15 * spacing <= max(pw, ph) <= 0.65 * spacing and 0.6 <= pw / max(1, ph) <= 1.6 and area >= 0.5 * pw * ph
+        ]
+
     dots = 0
-    if patch.size:
-        count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(patch, connectivity=8)
-        for index in range(1, count):
-            px, py, pw, ph, area = (int(value) for value in stats[index])
-            if px + pw >= patch.shape[1] or py == 0 or py + ph >= patch.shape[0]:
-                continue
-            if 0.15 * spacing <= max(pw, ph) <= 0.65 * spacing and 0.6 <= pw / max(1, ph) <= 1.6 and area >= 0.5 * pw * ph:
-                dots = 1
-                break
-    return Event(x=centre_x, duration=duration * (Fraction(3, 2) if dots else 1), rest=True, dots=dots)
+    if points(x1):
+        px, py, pw, ph = min(points(x1))
+        beside = points(x0 + px + pw + int(round(1.2 * spacing)))
+        double = any(0 < qx - px - pw <= 0.6 * spacing and max(abs(qy - py), abs(qw - pw), abs(qh - ph)) <= max(1, 0.1 * spacing) for qx, qy, qw, qh in beside)
+        dots = 2 if double else 1
+    return Event(x=centre_x, duration=duration * (1, Fraction(3, 2), Fraction(7, 4))[dots], rest=True, dots=dots)
 
 
 def _join_cut_pieces(
@@ -965,6 +1010,19 @@ def _knobs(mask: np.ndarray, spacing: float) -> int:
         pair = sum(length >= max(2, round(0.2 * spacing)) for length in lengths)
         count = max(count, pair if pair >= 2 else sum(length >= max(2, 0.2 * spacing) for length in lengths))
     return count
+
+
+def _three_knobs(shape: np.ndarray, rows: np.ndarray, spacing: float) -> bool:
+    """三十二分休止：右边沿从右上往左下收，左边三个圆头上下隔一个线距。shape 只有不在谱线上的那些行，rows 是它们在外框里的行号。"""
+    ink = shape.sum(axis=1)
+    # 最下面五分之一只剩斜杆：比它多出 0.25 个线距以上的那几段是圆头。
+    wide = rows[ink >= np.median(ink[-max(1, len(ink) // 5) :]) + 0.25 * spacing]
+    groups = np.split(wide, np.flatnonzero(np.diff(wide) > 0.35 * spacing) + 1)
+    knobs = [float(group.mean()) for group in groups if len(group) >= 0.2 * spacing]
+    edges = _right_edges(shape)
+    # 每段先取中间那几行：左右边沿上零星的碎点不看。
+    upper, lower = float(np.median(edges[: len(edges) // 4])), float(np.median(edges[-(len(edges) // 4) :]))
+    return len(knobs) == 3 and all(0.7 * spacing <= gap <= 1.3 * spacing for gap in np.diff(knobs)) and upper - lower >= 0.3 * spacing
 
 
 def _right_edges(mask: np.ndarray) -> np.ndarray:
@@ -1319,6 +1377,10 @@ def stem_event(
             head_y = float(y1 + 0.5 * spacing if low_x else y0 - 0.5 * spacing)
         beams = _count_beams(crisp, stem_x, y0 if low_x else y1, low_x, spacing, head_y=head_y)
         dots = _dots(ink, stem_x + (-0.55 if low_x else 0.55) * spacing, head_y, spacing, lines)
+        # 自由端连着旁边符干的是符杠，不是单独一道符尾。
+        tips = [(x, b, a) if low_x else (x, a, b) for x, a, b in [(stem_x, y0, y1), *all_stems]]
+        if beams and 0 < y0 and y1 < len(ink) and y1 - y0 <= _GRACE_STEM * spacing and not _beam_to_neighbor(no_lines, tips[1:], tips[0], spacing):
+            return Event(x=float(stem_x), duration=Fraction(0), beams=beams, stem_up=low_x, x_head=True, stem=(stem_x, y0 + top, y1 + top))
         return Event(
             x=float(stem_x), duration=BASE[min(beams, 3)] * Fraction(2 ** (dots + 1) - 1, 2**dots), dots=dots, beams=beams,
             head_y=head_y + top, stem_up=low_x, x_head=True, stem=(stem_x, y0 + top, y1 + top),
@@ -1435,6 +1497,12 @@ def _beam_to_neighbor(no_lines: np.ndarray, stems: list[tuple[int, int, int]], s
     return False
 
 
+def _beside_stem(ink: np.ndarray, x: float, y: float, spacing: float) -> bool:
+    """(x, y) 这个符头左右一个线距内有没有符干：从它往上或往下、两个线距长的竖笔。"""
+    patch = ink[max(0, int(y - 3.0 * spacing)) : int(y + 3.0 * spacing), max(0, int(x - spacing)) : int(x + spacing) + 1]
+    return any(_longest_true_run(column) >= 2.0 * spacing for column in patch.T)
+
+
 def whole_event(
     image: np.ndarray,
     staff: Staff5,
@@ -1447,8 +1515,8 @@ def whole_event(
     实心符头环里是满的，只有 0.6~0.7 分。
     """
     spacing = staff.spacing
-    top = int(max(0, staff.top - 3.0 * spacing))
-    bottom = int(min(image.shape[0], staff.bottom + 3.0 * spacing))
+    top = int(max(0, staff.top - 4.0 * spacing))
+    bottom = int(min(image.shape[0], staff.bottom + 4.0 * spacing))
     if limit is not None:
         top = max(top, int(limit[0]))
         bottom = min(bottom, int(limit[1]))
@@ -1466,12 +1534,15 @@ def whole_event(
     grown = cv2.dilate(ink.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
     line_rows = _line_rows(ink.shape[0], lines, spacing)
     best: tuple[float, float, float] | None = None
-    # 符头中心落在线上或间里：每半个线距一档，上下各留两条加线。TAB 数字和符头可能错开大半个线距。
-    for step in range(-6, 15):
+    # 符头中心落在线上或间里：每半个线距一档，上下各留三条加线。TAB 数字和符头可能错开大半个线距。
+    for step in range(-7, 16):
         cy = staff.top + 0.5 * step * spacing - top
         for dx in np.arange(-0.9, 0.91, 0.1):
             score = _ring_score(ink, grown, line_rows, x + dx * spacing, cy, spacing, black, floor=0.85)
-            if score is not None and (best is None or score > best[0]):
+            if score is None or (best is not None and score <= best[0]):
+                continue
+            # 离谱两条半加线以外的，加线要一条不缺（谱上方的字母、小圈也像个环），旁边也没有符干（顶在图边上、切掉一截的符头）。
+            if -5 < step < 13 or _ledgered(ink, (x + dx * spacing, cy, True), lines, spacing) and not _beside_stem(ink, x + dx * spacing, cy, spacing):
                 best = (score, x + dx * spacing, cy)
     if best is None or best[0] < 0.85:
         # 没有符干的 X（TAB 上是 ⊗）：闷音的全音符。这种 X 笔画细，画得淡；深浅两个门槛下都是 X 才算，不然是背景里的纹路。

@@ -212,9 +212,12 @@ def _glyphs(region: np.ndarray, lines: list[float], spacing: float, size: float 
     # 先抹符干和小节线：比 1.1 个字号长的竖线（数字的竖笔没这么长）。
     # 要在抹弦线之前做：这时符干还是穿过弦线的一整条；弦线抹掉后它断成几小截，就抹不干净了。
     tall = max(9, int(round(1.1 * size)))
-    stems = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, tall)))
+    column = cv2.getStructuringElement(cv2.MORPH_RECT, (1, tall))
+    stems = cv2.morphologyEx(ink, cv2.MORPH_OPEN, column)
     # 弦线抹断的字下面再拼回去。
     long_runs, band, reach = _string_bands(ink, lines, spacing)
+    if _part_stacked(ink, stems, long_runs & band, lines, size, reach):
+        stems = cv2.morphologyEx(ink, cv2.MORPH_OPEN, column)
     _keep_brackets(stems, cv2.subtract(ink, long_runs & band), size)
     # 竖线穿过弦线的那一点也属于弦线，留着，免得把弦线切断。
     without_stems = cv2.subtract(ink, stems)
@@ -321,9 +324,45 @@ def _end_height(cleaned: np.ndarray, band: np.ndarray, y0: int, y1: int, x0: int
     return rows
 
 
+def _part_stacked(ink: np.ndarray, stems: np.ndarray, strings: np.ndarray, lines: list[float], size: float, reach: int) -> bool:
+    """相邻两根弦上的和弦，上下两个数字贴在一起：两个竖笔（1、4）接成一条，长得像符干，会被整条抹掉。
+    符干总要伸到数字外面去；这条竖线不出上面那个字的顶、下面那个字的底，两根弦上也各有一个完整的字高、再往外是空的，
+    就在两根弦正中间把它俩切开（直接改 ink）。休止符、圈、谱号字母不是正好压着两根弦的两个字高。"""
+    count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(stems, connectivity=8)
+    if count < 2:
+        return False
+    text = cv2.subtract(ink, strings)
+    _count, blocks, spans, _centroids = cv2.connectedComponentsWithStats(text, connectivity=8)
+    parted = False
+    for upper, lower in zip(lines, lines[1:]):
+        middle = int(np.ceil((upper + lower) / 2.0)) - 1
+        for x, y, width, height, _area in stats[1:]:
+            if not (upper - 0.65 * size <= y < middle < y + height <= lower + 0.65 * size):
+                continue
+            left, right = max(0, int(x - 1.3 * size)), int(x + width + 1.3 * size)
+            # 从上面那根弦一直连到下面那根弦的才是两个字；括号的尾巴过了正中间就没了，不切。
+            touching = [
+                block for block in np.unique(blocks[middle, left:right])
+                if block and spans[block, 1] <= upper + reach + 2 and spans[block, 1] + spans[block, 3] >= lower - reach - 1
+            ]
+            if not touching:
+                continue
+            x0, x1 = min(spans[block, 0] for block in touching), max(spans[block, 0] + spans[block, 2] for block in touching)
+            rows = text[:, x0:x1].any(axis=1)
+
+            def inked(first: float, last: float) -> bool:
+                return bool(rows[max(0, int(round(first))) : max(0, int(round(last))) + 1].any())
+
+            above, below = upper - 0.35 * size, lower + 0.35 * size
+            if inked(above - 0.1 * size, above) and inked(below, below + 0.1 * size) and not inked(upper - 0.72 * size, upper - 0.65 * size) and not inked(lower + 0.65 * size, lower + 0.72 * size):
+                ink[middle, np.isin(blocks[middle], touching)] = 0
+                parted = True
+    return parted
+
+
 def _keep_brackets(stems: np.ndarray, ink: np.ndarray, spacing: float) -> None:
     """字体的括号高、中段又直，那一段会被当成符干抹掉，只剩两条边：单独一块、高 1.1～1.4 个线距、比自己的笔画宽一倍左右的弯笔不抹。
-    字比弦距还高一点时（1.1～1.2 个线距），4 的竖笔也够长：单独一块、有一个字宽（0.5～0.9 个线距）的也不抹。"""
+    字比弦距还高一点时（1.1～1.2 个线距），4 的竖笔也够长：单独一块、有一个字宽（0.5～0.9 个线距，粗体的 4 到 1.05）的也不抹。"""
     if not stems.any():
         return
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(ink, connectivity=8)
@@ -331,7 +370,7 @@ def _keep_brackets(stems: np.ndarray, ink: np.ndarray, spacing: float) -> None:
         x, y, width, height, area = (int(value) for value in stats[index])
         # 只有两个像素宽的是符干，边上粘着一两点。
         bracket = height <= 1.4 * spacing and max(3, 1.8 * area / height) <= width <= 0.5 * spacing
-        digit = height <= 1.2 * spacing and 0.5 * spacing < width <= 0.9 * spacing
+        digit = height <= 1.2 * spacing and 0.5 * spacing < width <= 1.05 * spacing
         # 顶着上下沿的是截短的符干（线脚上还粘着一点弦线，显得有笔画两倍宽），不是括号。
         inside = 0 < y and y + height < ink.shape[0]
         if inside and height >= max(9, int(round(1.1 * spacing))) and (bracket or digit):

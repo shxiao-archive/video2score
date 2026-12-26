@@ -168,10 +168,19 @@ def read_tempo(image: np.ndarray, staff_top: float, spacing: float, bars: tuple[
         digits.append((x, x + w, index))
     if not digits:
         return None
-    # 一个数字断成两块（9 的圈和尾巴）：横向重叠的块并成一个字。
+    # 一个数字断成两块（9 的圈和尾巴）：横向重叠的块并成一个字。粗衬线体的 0 上下两头的笔画极细，断成左右两条：
+    # 各不到半个字高宽、浅一些的门槛下连着、合起来不超过一个字宽的也并。
+    faint = cv2.connectedComponents((image[y0:y1, bars[0] : bars[1]] < 200).astype(np.uint8), connectivity=8)[1]
+
+    def halves(left: list[int], x: int, end: int, index: int) -> bool:
+        tall = int(stats[index][cv2.CC_STAT_HEIGHT])
+        if max(left[1] - left[0], end - x) > 0.5 * tall or end - left[0] > 0.85 * tall:
+            return False
+        return bool(np.intersect1d(faint[labels == left[-1]], faint[labels == index]).size)
+
     merged: list[list[int]] = []
     for x, end, index in sorted(digits):
-        if merged and x < merged[-1][1]:
+        if merged and (x < merged[-1][1] or halves(merged[-1], x, end, index)):
             merged[-1][1] = max(merged[-1][1], end)
             merged[-1].append(index)
         else:

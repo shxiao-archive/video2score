@@ -247,7 +247,7 @@ def _drop_residue(ink: np.ndarray, geo: Geometry) -> np.ndarray:
         if y > zone_bottom or y1 < bold_top:
             drop[index] = True
             continue
-        if y1 < zone_top and not (multirest and _is_bold(labels[y:y1, x : x + w] == index, spacing)):
+        if y1 < zone_top and not (multirest and _is_bold(labels[y:y1, x : x + w] == index, spacing)) and not _high_dot(solid, stats[index], spacing):
             drop[index] = True
             continue
         outside = y1 < staff_top or y > staff_bottom
@@ -266,6 +266,16 @@ def _drop_residue(ink: np.ndarray, geo: Geometry) -> np.ndarray:
     cleaned = ink.copy()
     cleaned[drop[labels]] = 0.0
     return cleaned
+
+
+def _high_dot(solid: np.ndarray, box: np.ndarray, spacing: float) -> bool:
+    """高音加线上的附点：不到半个线距见方的实心小圆，左边两个线距以内有大半个符头那么多的墨。"""
+    x, y, w, h, area = (int(value) for value in box)
+    if not (0.2 * spacing <= min(w, h) and max(w, h) <= 0.55 * spacing and area >= 0.5 * w * h):
+        return False
+    reach = int(round(0.5 * spacing))
+    head = solid[max(0, y - reach) : y + h + reach, max(0, x - int(round(2.0 * spacing))) : x]
+    return int(head.sum()) >= 0.45 * spacing * spacing
 
 
 def rest_bar(dark: np.ndarray, top: int, bottom: int, need: float, thick: float, spacing: float) -> bool:
@@ -350,6 +360,14 @@ def _is_bold(mask: np.ndarray, spacing: float) -> bool:
     return total > 0 and cv2.erode(mask.astype(np.uint8), np.ones((size, size), np.uint8)).sum() >= 0.3 * total
 
 
+def _on_ledger(region: np.ndarray, y: int, geo: Geometry) -> bool:
+    """谱上加线的全音符（没有符干，个头和号差不多）：第一线往上整数个线距处有一道加线横穿整块。y 是 region 第一行。"""
+    reach = max(1, int(round(0.12 * geo.spacing)))
+    whole = region.mean(axis=1) >= 0.95
+    rows = (int(round(geo.top - step * geo.spacing)) - y for step in (1, 2, 3))
+    return any(whole[max(0, row - reach) : max(0, row + reach + 1)].any() for row in rows)
+
+
 def _erase_labels(ink: np.ndarray, geo: Geometry) -> None:
     """视频里印的小节号：小节线左 2.5 到右 5.5 个线距（右边线只看左侧，那是下一小节的号露进来），
     谱表顶线上方 3 个线距以内、不连谱线、个头不超过 1.1 个线距的块。"""
@@ -380,4 +398,6 @@ def _erase_labels(ink: np.ndarray, geo: Geometry) -> None:
             continue
         if any(a <= x and x + w <= b for a, b in boxes):
             region = labels[y : y + h, x : x + w] == index
+            if w >= 1.6 * spacing and _on_ledger(region, y, geo):
+                continue
             ink[y : y + h, x : x + w][region] = 0.0

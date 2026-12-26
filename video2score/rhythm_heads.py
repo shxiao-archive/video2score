@@ -18,8 +18,9 @@ def _noteheads(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int, s
     soft：谱线、笔画又粗又虚的谱（小谱面放大过）。
     """
     tall = max(9, int(round(1.5 * spacing)))
+    # 图边外面当白的：默认当成有墨，顶着窗口上沿的符头（很高的加线音）会被当成一条伸出去的竖线抹掉。
     vertical = cv2.morphologyEx(
-        ink.astype(np.uint8), cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, tall))
+        ink.astype(np.uint8), cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, tall)), borderType=cv2.BORDER_CONSTANT, borderValue=0
     )
     rest = cv2.subtract(ink.astype(np.uint8), vertical)
     # 实心符头：用半个线距的圆盘开运算，细笔画（符尾、升号的横杠、连线）去掉，实心块留下。
@@ -32,6 +33,10 @@ def _noteheads(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int, s
         count, _labels, stats, centroids = cv2.connectedComponentsWithStats(solid, connectivity=8)
         for index in range(1, count):
             x, y, width, height, area = (int(value) for value in stats[index])
+            if source is rest and 0.9 * spacing <= width <= 1.6 * spacing and 1.8 * spacing <= height <= 2.3 * spacing and area >= 0.68 * width * height:
+                # 三度和弦的两个符头上下叠着，连成一块：正好两个符头高，各算一个。
+                heads += [(x + width / 2.0, y + share * height, False) for share in (0.25, 0.75) if left_bar + 0.5 * spacing < x + width / 2.0 < right_bar - 0.3 * spacing]
+                continue
             # 谱外的符头紧挨着加线时连着那一道加线，高出一道线的粗细；间里的符头上下各连着一道发虚的谱线，再高一点（1.33 个线距）。
             if not 0.8 * spacing <= width <= 1.7 * spacing or not 0.5 * spacing <= height <= 1.35 * spacing:
                 continue
@@ -427,6 +432,31 @@ def _dots(ink: np.ndarray, head_x: float, head_y: float, spacing: float, lines: 
         near = ink[max(0, int(round(head_y - 0.95 * spacing))) : max(0, int(round(head_y + 0.95 * spacing))), max(0, x0) : max(0, x1)]
         dots = _touching_dot(near.astype(np.uint8), head_x - max(0, x0), spacing) if near.size else 0
     return min(dots, 2)
+
+
+def _dot_past_flag(ink: np.ndarray, stem_x: int, head_x: float, head_y: float, spacing: float, lines: Sequence[float]) -> int:
+    """符尾外面的附点：_dots 的窗口右边只到 2.5 个线距，正好切在它上面。往右多看 0.9 个线距，
+    而且从符干弯下来的细符尾正好收在点的左边或左上方（没有符尾隔着，这么远的点是别人的）。"""
+    y0, y1 = max(0, int(round(head_y - 1.3 * spacing))), int(round(head_y + 1.3 * spacing))
+    x0, x1 = int(round(head_x + 1.5 * spacing)), int(round(head_x + 3.4 * spacing))
+    patch = ink[y0:y1, x0:x1].astype(np.uint8)
+    if not patch.size:
+        return 0
+    count, _labels, stats, centroids = cv2.connectedComponentsWithStats(patch, connectivity=8)
+    for index in range(1, count):
+        x, y, width, height, area = (int(value) for value in stats[index])
+        middle = centroids[index][1] + y0
+        if x == 0 or y == 0 or x + width >= patch.shape[1] or y + height >= patch.shape[0] or not -0.95 * spacing <= middle - head_y <= 0.4 * spacing:
+            continue
+        if any(abs(middle - line) < 0.2 * spacing for line in lines):
+            continue
+        if not (0.25 * spacing <= max(width, height) <= 0.6 * spacing and 0.6 <= width / max(1, height) <= 1.6 and area >= 0.55 * width * height):
+            continue
+        # 点上面半个线距里，符尾是细细一笔：一半以上的行有墨、又不到 0.4 个线距长（谱线、加线穿过的那几行不算）。
+        above = ink[max(0, y0 + y - int(round(0.5 * spacing))) : y0 + y, stem_x + max(2, int(round(0.2 * spacing))) : x0 + x - 1].sum(axis=1)
+        if above.size and 2 * int(((above > 0) & (above <= 0.4 * spacing)).sum()) >= above.size:
+            return 1
+    return 0
 
 
 def _ledger_dot(patch: np.ndarray, lines: list[float], spacing: float) -> int:

@@ -67,8 +67,9 @@ def arrange(slots: list[Slot], rows: Iterable[tuple[int, ...]] = ()) -> tuple[li
     slots, merged, cleared = _merge(slots)
     slots, absorbed = _absorb(slots, readings)
     slots, tucked = _tuck_tail(slots)
+    slots, faded = _drop_faded(slots)
     slots, dropped = _drop_redundant(slots, proven)
-    merged += absorbed + tucked + dropped
+    merged += absorbed + tucked + faded + dropped
     _fill_from_neighbours(slots, readings)
     cleared += _clear_outliers(slots)
     read = sum(1 for slot in slots if slot.number is not None)
@@ -76,9 +77,12 @@ def arrange(slots: list[Slot], rows: Iterable[tuple[int, ...]] = ()) -> tuple[li
 
 
 def _unnumbered(slots: list[Slot]) -> bool:
-    """谱上没印小节号：四格以上读出了号、八成以上是同一个号（小节开头还原号、升号的竖笔都读成 1）。
-    真的小节号一个号只在一小节上。"""
+    """谱上没印小节号：四格以上读出了号、八成以上是同一个号（小节开头还原号、升号的竖笔都读成 1）；
+    真的小节号一个号只在一小节上。或者四十格以上的谱，读出号的不到二十分之一：只在行首印号的谱也有五六分之一。
+    零星几个误读留着的话，前后的格会照它们去重，整首只剩一二十格。"""
     read = Counter(slot.number for slot in slots if slot.number is not None)
+    if len(slots) >= 40 and read.total() < 0.05 * len(slots):
+        return True
     return read.total() >= 4 and max(read.values()) >= 0.8 * read.total()
 
 
@@ -378,17 +382,20 @@ _PINNED_VOTES = 3
 def _heed_pinned(slots: list[Slot], readings: dict[int, list[Reading | None]]) -> None:
     """画面上钉着“#29”的谱（Slot.ordinals）：每帧都读一遍，比印在小节线上的小号可靠，用它定号，和它不同的读数去掉。
 
-    整首都说得通才用：有 4 格以上，号一格比一格大，读得准的小节号和它不同的没有相同的多。
-    和弦名（“#m7”）也会被读成钉住的号，它们要么一直是同一个号，要么和小节号对不上。"""
+    整首都说得通才用：有 4 格以上，号一格比一格大（偶尔一格收成两份、号相同，留给 _merge 合并），读得准的小节号和它不同的没有相同的多。
+    和弦名（“#m7”）也会被读成钉住的号，它们要么一直是同一个号，要么和小节号对不上。
+    小节线上根本没印号的谱，还原号、符干也会零星读成 1、7：八成以上的格都数得出来、读得准的不到四分之一格时，不拿它们否决。"""
     pinned: list[tuple[Slot, int]] = []
     for slot in slots:
         number, votes = slot.ordinals.most_common(1)[0] if slot.ordinals else (0, 0)
         if votes >= _PINNED_VOTES and 2 * votes > slot.ordinals.total():
             pinned.append((slot, number))
-    if len(pinned) < 4 or any(a >= b for (_, a), (_, b) in zip(pinned, pinned[1:])):
+    steps = [b - a for (_, a), (_, b) in zip(pinned, pinned[1:])]
+    if len(pinned) < 4 or min(steps) < 0 or steps.count(0) > 0.1 * len(pinned):
         return
     same = [slot.number == number for slot, number in pinned if slot.number is not None and slot.number_score >= CONFIDENT]
-    if 2 * sum(same) < len(same):
+    unprinted = len(pinned) >= 0.8 * len(slots) and len(same) < 0.25 * len(pinned)
+    if 2 * sum(same) < len(same) and not unprinted:
         return
     for slot, number in pinned:
         slot.number, slot.number_score = number, _SURE_MERGE + 0.05
@@ -421,8 +428,8 @@ def _agree_in_rows(slots: list[Slot], rows: Iterable[tuple[int, ...]]) -> set[in
         for key in (a, b)
     }
 
-    def base_of(run: tuple[int, ...]) -> tuple[int, int] | None:
-        """(几格支持, 第一格的号)。号的头尾出了错的（115 读成 5）也算支持。支持一样多的有两种时，
+    def base_of(run: tuple[int, ...]) -> tuple[int, int, int] | None:
+        """(几格支持, 其中原样对上的几格, 第一格的号)。号的头尾出了错的（115 读成 5）也算支持。支持一样多的有两种时，
         原样对上的格数不少、又更少用“多读出一位”来解释的那种才算（4、5、16、117 是 114～117，不是 14～17），否则分不出。
         都没有“多读出一位”时，两格以上原样对上的胜过靠截断凑数的。
         全曲第一行从开头起算：有两格以上原样对上的小号时，不要靠一个大号加几个“截断的号”凑出来的
@@ -435,6 +442,10 @@ def _agree_in_rows(slots: list[Slot], rows: Iterable[tuple[int, ...]]) -> set[in
             extra = sum(number != base + place and _same_or_extra(number, base + place) for place, number in read)
             votes.append((exact + cut + extra, exact, -extra, base))
         votes.sort(reverse=True)
+        # 大半靠“多读出一位”凑的，抵不过两格以上原样对上、一格也不用这么解释的：
+        # 178、179、180、811、182、83 是 178～183，不是一个截断的 83 带出来的 78～83。
+        firm = max((item[1] for item in votes if item[1] >= 2 and item[2] == 0), default=0)
+        votes = [item for item in votes if item[1] >= firm or -2 * item[2] <= item[0]]
         if slots[0].id in run:
             early = [item for item in votes if item[3] <= _BEYOND and item[1] >= 2 and item[2] == 0]
             votes = [item for item in votes if not early or item[3] <= _BEYOND or item[1] >= early[0][1]]
@@ -443,20 +454,20 @@ def _agree_in_rows(slots: list[Slot], rows: Iterable[tuple[int, ...]]) -> set[in
         solid = votes[0][1] >= 2 and votes[0][2] == 0
         if any(item[0] == votes[0][0] and item[2] >= votes[0][2] and not (solid and item[1] < votes[0][1]) for item in votes[1:]):
             return None
-        return votes[0][0], votes[0][3]
+        return votes[0][0], votes[0][1], votes[0][3]
 
     def misread(key: int, number: int) -> bool:
         """这一格读出的号不是 number，而且改得：只是头尾出了错，或者读得没把握、左右邻格又都不给它作证。"""
         slot = known[key]
         return slot.number not in (None, number) and (_ends_of(slot.number, number) or (slot.number_score < _SURE_MERGE and key not in backed))
 
-    # 支持多的一行先定，定下来的号再给别的行作证。
+    # 支持多的一行先定（一样多时先定原样对上的格多的），定下来的号再给别的行作证。
     waiting = {run for run in runs if len(run) > 1}
     while waiting:
         ranked = [(*found, run) for run in waiting if (found := base_of(run)) is not None]
         if not ranked:
             break
-        _votes, base, run = max(ranked)
+        _votes, _exact, base, run = max(ranked)
         waiting.discard(run)
         due = dict(zip(run, itertools.count(base)))
         # 读错了、这就要改过来的号不算占着（4 读成 1，真的第 1 小节还等着这个号）。
@@ -574,6 +585,20 @@ def _tuck_tail(slots: list[Slot]) -> tuple[list[Slot], int]:
     tucked = {id(slot) for slot in tail}
     result += [slot for slot in slots[last:] if id(slot) not in tucked]
     return result, len(slots) - len(result)
+
+
+def _drop_faded(slots: list[Slot]) -> tuple[list[Slot], int]:
+    """播完淡出时小节线先淡没了，末尾几格连成一格：没有号、左右边界正好是刚才画面上两格的左线和右线，去掉。返回剩下的、去掉几格。"""
+    last = max((index for index, slot in enumerate(slots) if slot.number is not None), default=len(slots))
+
+    def runs_together(piece: Measure) -> bool:
+        near = 0.3 * piece.spacing
+        page = [slot.latest for slot in slots[: last + 1] if slot.latest.row == piece.row and 0 < piece.seconds - slot.latest.seconds <= 2.0]
+        starts = any(abs(item.left - piece.left) <= near and item.right < piece.right - near for item in page)
+        return starts and any(abs(item.right - piece.right) <= near and item.left > piece.left + near for item in page)
+
+    kept = [slot for index, slot in enumerate(slots) if index <= last or not runs_together(slot.latest)]
+    return kept, len(slots) - len(kept)
 
 
 def _drop_redundant(slots: list[Slot], proven: Mapping[int, int | None] = MappingProxyType({})) -> tuple[list[Slot], int]:

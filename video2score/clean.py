@@ -52,7 +52,7 @@ def render_slot(slot: Slot) -> CleanMeasure:
     used = [used[index] for index in keep]
     everything = _vote(stack, valid)
     # 只让背景最干净的几帧投票：整片发白、光标、深色背景的帧会把符头、谱线挖空或染黑。
-    ranked = _cleanliness(stack, valid, everything)
+    ranked = _cleanliness(stack, valid, everything, reference.spacing)
     keep = ranked[: max(3, min(5, len(ranked) // 2))] if len(ranked) >= 3 else list(range(len(stack)))
     darkness = np.minimum(_vote(stack[keep], valid[keep]), _floor(stack[keep], valid[keep]))
     # 最干净的几帧里这个像素都是彩色的（音符正在播放），用全部帧的投票。
@@ -188,8 +188,13 @@ def _strokes(darkness: np.ndarray) -> np.ndarray:
     return cv2.subtract(image, background) >= 90
 
 
-def _cleanliness(stack: np.ndarray, valid: np.ndarray, voted: np.ndarray) -> list[int]:
-    """各帧按干净程度排序：投票结果里是纸的地方这一帧有多黑，加上是墨的地方这一帧缺了多少。"""
+def _cleanliness(stack: np.ndarray, valid: np.ndarray, voted: np.ndarray, spacing: float) -> list[int]:
+    """各帧按干净程度排序：投票结果里是纸的地方这一帧有多黑，加上是墨的地方这一帧缺了多少。
+    第一线往上两个线距以外大半都不是纸的（半透明的谱带上面留得高，透着后面的画面），那一截不算：画面脏不脏和音符没有关系。"""
+    top = int((PAD_ABOVE - 2.0) * spacing)
+    above = stack[:, :top][valid[:, :top]]
+    if above.size and np.median(above) >= _PAPER:
+        stack, valid, voted = stack[:, top:], valid[:, top:], voted[top:]
     paper = voted < _PAPER
     ink = voted >= _FULL
     scored: list[tuple[float, int]] = []
@@ -225,7 +230,7 @@ def _raws(
     needed = np.zeros(stack.shape[1], bool)
     needed[top : reference.valid[1]] = True
     rows = valid.any(axis=2)
-    ranked = [index for index in _cleanliness(stack, valid, voted) if (rows[index] & needed).sum() >= 0.95 * needed.sum()]
+    ranked = [index for index in _cleanliness(stack, valid, voted, reference.spacing) if (rows[index] & needed).sum() >= 0.95 * needed.sum()]
     if not ranked:
         return {"raw": (255 - lift_faint(reference.darkness, reference.spacing)).astype(np.uint8), "extra_raws": []}
     picks = ranked[: 1 + EXTRA_RAWS]

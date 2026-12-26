@@ -227,8 +227,7 @@ class Tracker:
         if not glimpse:
             self.rows.update(_touching(measures, final))
         if current.pinned is not None:
-            # 号是最左边露了半截的那一小节的，第一整格是下一个。
-            for ordinal, slot in enumerate(final, start=current.pinned + 1):
+            for ordinal, slot in enumerate(final, start=_first_ordinal(current)):
                 slot.ordinals[ordinal] += 1
         for measure, slot in zip(measures, final):
             if glimpse and slot.seen and not slot.glimpsed:
@@ -456,6 +455,11 @@ def _touching(measures: list[Measure], slots: list[Slot]) -> list[tuple[int, ...
     return [tuple(run) for run in runs if len(run) > 1]
 
 
+def _first_ordinal(current: FrameMeasures) -> int:
+    """按钉住的号，第一整格是第几小节：号是最左边露了半截的那一小节的，第一整格是下一个；左边没有露半截的，就是第一整格的。"""
+    return current.pinned + (not getattr(current, "pinned_whole", False))
+
+
 def _match_motion(
     previous: FrameMeasures,
     previous_slots: list[Slot],
@@ -551,7 +555,7 @@ def _match_motion(
                     if position in run_old and j in run_new and not _same_number(run_old[position], run_new[j]):
                         misnumbered = True
                     if support == 1 and current.pinned is not None and previous_slots[position].ordinals:
-                        slip = abs(previous_slots[position].ordinals.most_common(1)[0][0] - (current.pinned + 1 + j))
+                        slip = abs(previous_slots[position].ordinals.most_common(1)[0][0] - (_first_ordinal(current) + j))
                     if _numbers_differ(a, b) or (not labels_agree(a, b) and not _numbers_same(a, b)):
                         conflicts += 1
                         blurred += a.number is None or b.number is None

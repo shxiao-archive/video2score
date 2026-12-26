@@ -685,6 +685,13 @@ def _read_measure(
                 # X 有时整个音都没认出来：没认出这个音的帧不投票。
                 voters = len(results) if attribute != "x_head" else sum(any(abs(other.x - event.x) < 0.5 * staff.spacing and not other.rest for other in frame) for frame in results)
                 setattr(event, attribute, Counter(seen).most_common(1)[0][0] if len(seen) * 2 > voters else absent)
+    # 和弦有几个符头：只让把这个音读成同样时值的帧投票，别的帧在这儿认出的是符尾、背景。一样多时取少的。
+    counts = [
+        Counter(other.heads for frame in results for other in frame if other.duration == event.duration and abs(other.x - event.x) < 0.5 * staff.spacing)
+        for found in results for event in found
+    ]
+    for event, seen in zip((event for found in results for event in found), counts):
+        event.heads = max(seen, key=lambda number: (seen[number], -number))
     waves = [vibratos(frame, tab, (bars[0], bars[-1])) for frame in frames]
     holds = [fermatas(frame, staff, (bars[0], bars[-1])) for frame in frames]
     ceiling = staff.bottom + 0.6 * staff.spacing
@@ -694,6 +701,9 @@ def _read_measure(
     for votes, events in _distinct(results, lambda found: tuple((e.duration, e.rest) for e in found), positions=lambda found: [e.x for e in found]):
         if meter is not None and span is not None:
             events = [event for event in events if not span[0] - margin <= event.x <= span[1] + margin]
+            if any(event.x > span[1] for event in events) and not any(x < span[0] for x in [event.x for event in events if not event.rest] + [group.x for group in groups]):
+                # 拍号印在所有的音、休止前面：左边没有音，那儿的“休止”是谱号、降号。拍号后面什么都没有的是行尾的提示拍号，不管。
+                events = [event for event in events if event.x > span[1]]
         if start is not None:
             # 行首的谱号、调号那一段：升降号常被认成休止符。
             events = [event for event in events if event.x > start]

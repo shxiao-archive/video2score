@@ -398,8 +398,14 @@ def _hash_template() -> np.ndarray:
 def read_pinned(patch: np.ndarray, spacing: float) -> int | None:
     """横向滚动的打谱软件钉在谱头上方的“#29”：画面左边露着的那一小节的号。patch 是谱头上方那一块。
     一个 # 后面紧跟一到三位数字，几个字一样高。读不出、不是这种写法返回 None。
-    右边隔开的字（和弦名）不管它；# 和第一位粘在一起时（“#39”只会读成 9）切开，切在两边都认得的地方。"""
-    # 旁边有纯黑的和弦名时，浅灰的号要按它自己的深浅取（refill）。
+    右边隔开的字（和弦名）不管它；# 和第一位粘在一起时（“#39”只会读成 9）切开，切在两边都认得的地方。
+    旁边有纯黑的和弦名时，按最黑的墨定的阈值会把浅灰的号整个丢掉：读不出就把最黑的墨压浅一些再读。"""
+    peak = int(patch.max(initial=0))
+    readings = (_read_pinned(np.minimum(patch, int(cap * peak)).astype(np.uint8), spacing) for cap in (1.0, 0.75, 0.5))
+    return next((number for number in readings if number is not None), None)
+
+
+def _read_pinned(patch: np.ndarray, spacing: float) -> int | None:
     mask = stroke_mask(patch, None, spacing, refill=True)
     count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
     boxes = sorted(tuple(int(value) for value in stats[index][:4]) for index in range(1, count) if spacing <= stats[index][3] <= 2.2 * spacing)
@@ -423,8 +429,10 @@ def read_pinned(patch: np.ndarray, spacing: float) -> int | None:
         boxes[:1] = max(cuts, key=lambda pair: classify(canvas(pair[1]), generic_bank())[1])
     end = 1
     while end < len(boxes):
-        (x0, y0, w0, h0), (x1, y1, _w1, h1) = boxes[end - 1], boxes[end]
-        if x1 - x0 - w0 > 0.6 * spacing or abs(y1 - y0) > 0.3 * spacing or abs(h1 - h0) > 0.3 * spacing:
+        (x0, y0, w0, h0), (x1, y1, w1, h1) = boxes[end - 1], boxes[end]
+        # 等宽的数字里，没有衬线的 1 两边空得多（“#116”的两个 1 之间）。
+        apart = 0.9 if min(w0 / h0, w1 / h1) <= 0.4 else 0.6
+        if x1 - x0 - w0 > apart * spacing or abs(y1 - y0) > 0.3 * spacing or abs(h1 - h0) > 0.3 * spacing:
             break
         end += 1
     if not 2 <= end <= 4 or not hashed(boxes[0]):
