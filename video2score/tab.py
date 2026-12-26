@@ -31,8 +31,8 @@ from video2score.tab_segment import (  # noqa: F401
 )
 from video2score.tab_marks import (  # noqa: F401
     _arc_ends, _arcs, _attach_slashes, _attack_letter, _between_slide, _cut_arc, _deepest, _dot_pair, _exit_slide,
-    _flat_slash, _joined_sl, _legato_text, _lone_slash, _period, _runs, bass_attacks, bends, legato_letters,
-    drop_ghost_slides, ending_bracket, mark_arcs, repeat_signs, staccato_dots, staff_attacks, vibratos,
+    _flat_slash, _joined_sl, _legato_text, _lone_slash, _loose_exit, _period, _runs, _slung, _slung_ties, _stem_arcs, bass_attacks, bends, legato_letters,
+    drop_ghost_slides, ending_bracket, loose_exits, mark_arcs, repeat_signs, staccato_dots, staff_attacks, vibratos,
 )
 
 

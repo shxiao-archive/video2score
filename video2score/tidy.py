@@ -270,7 +270,8 @@ def _drop_residue(ink: np.ndarray, geo: Geometry) -> np.ndarray:
 
 def rest_bar(dark: np.ndarray, top: int, bottom: int, need: float, thick: float, spacing: float) -> bool:
     """dark（布尔墨迹图，只含这一小节）的 [top, bottom) 行里有没有一道合并休止的粗横杠：墨连成 need 像素以上的行不少于 thick 行。
-    谱表中间一道平的连音横杠也够粗够长：它的符干只朝一边伸（十六分音符靠里那道横杠，另一边也只伸到外面那道），休止横杠两头的短竖上下对称（或者没有）。"""
+    谱表中间一道平的连音横杠也够粗够长：它的符干只朝一边伸（十六分音符靠里那道横杠，另一边也只伸到外面那道），休止横杠两头的短竖上下对称（或者没有）。
+    贴着中线的延音弧线加上谱线也够厚：它越往弧顶越短，横杠是矩形，各行两头齐。"""
     longest: list[tuple[int, int, int]] = []
     for row in range(max(0, top), min(dark.shape[0], bottom)):
         edges = np.flatnonzero(np.diff(np.concatenate(([0], dark[row].astype(np.int8), [0]))))
@@ -279,6 +280,10 @@ def rest_bar(dark: np.ndarray, top: int, bottom: int, need: float, thick: float,
             index = int(runs.argmax())
             longest.append((row, int(edges[2 * index]), int(edges[2 * index + 1])))
     if len(longest) < thick:
+        return False
+    # 压着谱线的一两行、压着背景的几行长短不一：取中位数，看多数行齐不齐。
+    edges = np.array(longest)[:, 1:]
+    if (np.median(np.abs(edges - np.median(edges, axis=0)), axis=0) > 0.2 * spacing).any():
         return False
     _row, start, end = min(longest, key=lambda item: item[2] - item[1])  # 压着谱线的那几行会一直连到小节线
     # 从横杠往外，两头这几列里的墨连着伸出去多远。

@@ -173,6 +173,7 @@ def _read_window(
     used = np.zeros_like(no_lines)
     # 符头用没抹线的原图找：压在线上的符头会被抹线从中间切开。谱线很细，开运算自己会去掉。
     heads = _noteheads(ink, spacing, left_bar, right_bar, soft=crisp is not ink)
+    heads, stems = _drop_flag_heads(heads, stems, spacing)
     heads = _drop_beam_heads(ink, heads, stems, spacing, lines)
     heads = _check_whole_heads(ink, heads, stems, lines, spacing)
     heads = sorted(heads + _hollow_heads_on_stems(ink, stems, heads, lines, spacing, thick))
@@ -370,6 +371,24 @@ def _beam_from(thick: np.ndarray, x: int, end: int, spacing: float, drift: float
         0 <= side.start and side.stop <= thick.shape[1] and bool(thick[y0:y1, side].any(axis=0).all())
         for side in (slice(x + near, x + far), slice(x - far, x - near))
     )
+
+
+def _drop_flag_heads(
+    heads: list[tuple[float, float, bool]], stems: list[tuple[int, int, int]], spacing: float
+) -> tuple[list[tuple[float, float, bool]], list[tuple[int, int, int]]]:
+    """粗体字朝下的符干，两道符尾又宽又厚：中间那几坨像符头，外沿像另一根符干。符头已经正正挂在符干上端右边时，
+    同一侧离自由端不到 2.2 个线距的“符头”是符尾（和弦里的符头离自由端总有两个半线距），右边 0.8~1.5 个线距处、上下不超出它的竖线是符尾外沿。"""
+    fake_heads: set[tuple[float, float, bool]] = set()
+    fake_stems: set[tuple[int, int, int]] = set()
+    for x, y0, y1 in stems:
+        beside = [head for head in heads if 0.2 * spacing <= head[0] - x <= spacing]
+        flags = [head for head in beside if head[1] >= y0 + 1.5 * spacing and 0 <= y1 - head[1] <= 2.2 * spacing]
+        # 左下端挂着符头的是朝上的符干：上端那一坨是符杠，右边的是后一个音的符头。
+        upward = any(0.2 * spacing <= x - head[0] <= spacing and abs(head[1] - y1) <= 0.6 * spacing for head in heads)
+        if flags and not upward and any(abs(head[1] - y0) <= 0.6 * spacing for head in beside):
+            fake_heads.update(flags)
+            fake_stems.update(stem for stem in stems if 0.8 * spacing <= stem[0] - x <= 1.5 * spacing and y0 <= stem[1] and stem[2] <= y1)
+    return [head for head in heads if head not in fake_heads], [stem for stem in stems if stem not in fake_stems]
 
 
 def _drop_beam_heads(
@@ -773,6 +792,8 @@ def _rests(
     top, bottom = lines[0], lines[-1]
     rests: list[Event] = []
     line_rows = {int(round(line)) + offset for line in lines for offset in (-1, 0, 1)}
+    linked = {id(second) for first, second in zip(events, events[1:]) if first.beam_next}
+    flagged = [event.stem for event in events if event.stem is not None and event.beams and not event.beam_next and id(event) not in linked]
     for index in range(1, count):
         x, y, width, height, area = (int(value) for value in stats[index])
         # 谱线没抹干净的一截粘在休止符旁边，把它撑宽：宽度只按不在谱线上的那些行量。
@@ -788,6 +809,9 @@ def _rests(
         # 音符右边 1.6 个线距内常有抹线后和符干断开的符尾，也不是休止符。
         gaps = [(centre_x - event.x) / spacing for event in events]
         if any(-1.5 < gap < 1.6 for gap in gaps):
+            continue
+        # 粗体字的单个符尾又宽又长，抹线切下来的下半截离符头超过 1.6 个线距：左边沿离符干不到一个线距、上下没超出符干的是符尾。
+        if any(0 < x - stem_x <= spacing and y0 <= y and y + height <= y1 for stem_x, y0, y1 in flagged):
             continue
         # 十六分休止比升降号宽，看得出两个圆头：排得挤时离后一个音只有一个半线距多一点。
         crowded = any(-1.8 < gap <= -1.5 for gap in gaps)
@@ -819,6 +843,10 @@ def _rests(
                 rests.append(_rest(free, x, y, width, height, spacing, centre_x, duration))
                 continue
         if 2.2 * spacing <= height <= 3.4 * spacing and 0.5 * spacing <= width <= 1.3 * spacing:
+            # 左右两边各有一道长竖笔的是还原号、升号：贴着 X 形符头（没认成符头）时离后面的音不止一个半线距。
+            box, side = labels[y : y + height, x : x + width] == index, max(1, width // 3)
+            if all(max(_longest_true_run(column) for column in part.T) >= 0.6 * height for part in (box[:, :side], box[:, -side:])):
+                continue
             rests.append(_rest(free, x, y, width, height, spacing, centre_x, Fraction(1, 4)))
             continue
         # 有的谱休止符字号只有一般的六成多（音符照旧）：四分 1.75 高，八分 1.2 高，都约 0.65 宽。小了容易和别的记号混，要正好在谱表正中。
@@ -830,7 +858,8 @@ def _rests(
         if small and 1.0 * spacing <= height < 1.3 * spacing and _hooked_slash(shape, spacing):
             rests.append(_rest(free, x, y, width, height, spacing, centre_x, Fraction(1, 8)))
             continue
-        if 1.3 * spacing <= height <= 2.6 * spacing and 0.5 * spacing <= width <= 1.4 * spacing and fill < 0.55:
+        # 粗体的宽一点，墨也浓；一样宽、墨却稀的是滑音斜线粘着别的字。
+        if 1.3 * spacing <= height <= 2.6 * spacing and 0.5 * spacing <= width <= (1.5 if fill >= 0.3 else 1.4) * spacing and fill < 0.55:
             knobs = _knobs(shape, spacing)
             if knobs >= 1:
                 rests.append(_rest(free, x, y, width, height, spacing, centre_x, BASE[min(knobs, 3)]))
@@ -859,7 +888,7 @@ def _rest(
             px, py, pw, ph, area = (int(value) for value in stats[index])
             if px + pw >= patch.shape[1] or py == 0 or py + ph >= patch.shape[0]:
                 continue
-            if 0.15 * spacing <= max(pw, ph) <= 0.55 * spacing and 0.6 <= pw / max(1, ph) <= 1.6 and area >= 0.5 * pw * ph:
+            if 0.15 * spacing <= max(pw, ph) <= 0.65 * spacing and 0.6 <= pw / max(1, ph) <= 1.6 and area >= 0.5 * pw * ph:
                 dots = 1
                 break
     return Event(x=centre_x, duration=duration * (Fraction(3, 2) if dots else 1), rest=True, dots=dots)
@@ -919,6 +948,11 @@ def _knobs(mask: np.ndarray, spacing: float) -> int:
     """八分、十六分休止左边的圆头个数：左半边从上往下，粗的墨段有几段。"""
     left = mask[:, : max(1, mask.shape[1] // 2)]
     profile = left.sum(axis=1) >= max(2, 0.25 * spacing)
+    # 圆头都在上面三分之二：最下面三分之一里才起头的那一段，是粗体字斜到左半边的斜杆脚，不是圆头。
+    foot = 2 * len(profile) // 3
+    if foot and profile[foot - 1]:
+        foot += int(np.argmin(np.append(profile[foot:], False)))
+    profile[foot:] = False
     count = len([length for length in _runs(profile) if length >= max(2, 0.2 * spacing)])
     if count < 2:
         # 斜杆很斜时圆头偏到右半边去了：改看整行，比斜杆（最下面三分之一只剩它）多出 0.25 个线距以上的几段是圆头。
@@ -1284,8 +1318,10 @@ def stem_event(
         if head_y is None:
             head_y = float(y1 + 0.5 * spacing if low_x else y0 - 0.5 * spacing)
         beams = _count_beams(crisp, stem_x, y0 if low_x else y1, low_x, spacing, head_y=head_y)
+        dots = _dots(ink, stem_x + (-0.55 if low_x else 0.55) * spacing, head_y, spacing, lines)
         return Event(
-            x=float(stem_x), duration=BASE[min(beams, 3)], beams=beams, head_y=head_y + top, stem_up=low_x, x_head=True, stem=(stem_x, y0 + top, y1 + top)
+            x=float(stem_x), duration=BASE[min(beams, 3)] * Fraction(2 ** (dots + 1) - 1, 2**dots), dots=dots, beams=beams,
+            head_y=head_y + top, stem_up=low_x, x_head=True, stem=(stem_x, y0 + top, y1 + top),
         )
     beams = max(up, down)
     if up and _small_head(ink, (stem_x, y0, y1), spacing):

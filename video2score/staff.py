@@ -294,6 +294,15 @@ def find_systems(
                 and any(abs(x - other) <= 5 for other in lower)
                 and all(any(abs(x - other) <= 5 for other in bars[index]) for index in others)
             ]
+            # 粗细几条线的反复线、终止线在线距大的 TAB 上隔得开，没并成一条，哪条都对不上五线谱上并好的那条：取正中再对一次。
+            found += [
+                (a + b) // 2
+                for a, b in zip(bars[bar_index], bars[bar_index][1:])
+                if b - a <= base.spacing
+                and a not in found
+                and b not in found
+                and all(any(abs((a + b) // 2 - other) <= 5 for other in loose[index]) for index in others)
+            ]
             found.sort()
         if len(members) >= 2:
             # 虚线小节线（GP 的自由节拍段落）：五线谱和 TAB 上都在同一列才算，符干不会伸进 TAB。
@@ -324,6 +333,7 @@ def find_systems(
 def _through_band(thin: np.ndarray, gray: np.ndarray, staves: list[Staff], x: int) -> bool:
     """x 处的竖线伸出谱线组上下各两个线距（上面是小节号那一带，下面是符干那一带）。
     被画面边切掉一截的只看露出来的，露不到 0.9 个线距的不下结论。
+    伸出去的那段被符头、加线盖住几行的照样算连着，但至少三成的行要看得见细线本身。
     谱线之间那段比伸在外面的黑得多：光标正压在小节线上，小节线还在；双小节线合并后 x 在两条线中间，所以看到左右 7 像素。
     左右两边底色差得多的是谱面框、纸的边，不是光标。"""
     first = min(staves, key=lambda staff: staff.top)
@@ -338,12 +348,16 @@ def _through_band(thin: np.ndarray, gray: np.ndarray, staves: list[Staff], x: in
         y0, y1 = max(0, int(round(low))), min(thin.shape[0], int(round(high)))
         if y1 - y0 < 0.9 * first.spacing:
             return False
-        if float(thin[y0:y1, max(0, x - 2) : x + 3].any(axis=1).mean()) < 0.8:
+        line = thin[y0:y1, max(0, x - 2) : x + 3].any(axis=1)
+        covered = gray[y0:y1, max(0, x - 1) : x + 2].max(axis=1) < 140
+        if line.mean() < 0.3 or (line | covered).mean() < 0.8:
             return False
-        left, right = gray[y0:y1, max(0, x - 12) : max(1, x - 5)], gray[y0:y1, x + 6 : x + 13]
+        # 只看露出细线的那几行：符头盖住的几行两边、线上都是符头的墨。
+        shown = gray[y0:y1][line]
+        left, right = shown[:, max(0, x - 12) : max(1, x - 5)], shown[:, x + 6 : x + 13]
         if right.size and abs(float(np.median(left)) - float(np.median(right))) > 40:
             return False
-        outside.append(gray[y0:y1, columns].min(axis=1))
+        outside.append(shown[:, columns].min(axis=1))
     rows = [row for staff in staves for row in range(int(staff.top) + 1, int(staff.bottom)) if all(abs(row - line) > 2 for line in staff.lines)]
     return not rows or float(np.median(gray[rows, columns].min(axis=1))) >= float(np.median(np.concatenate(outside))) - 40
 

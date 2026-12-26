@@ -317,6 +317,13 @@ def join_turn(before: FrameMeasures, after: FrameMeasures, finder: MeasureFinder
     end = int(round(before.box[2] / scale))
     start = _faded_until(after.frame.rgb, lines, spacing, int(round(after.box[0] / scale)), first)
     need = int(round(2.0 * spacing))
+    if first - start < need:
+        # 淡谱头的行首竖线被当成了小节线，谱头和它没盖住的半格一起成了“一小节”：这一格的右线才是截断那一格的右线。
+        # 谱头从行首竖线往右至少盖住一个谱号；只多盖出几个像素的，那条“线”是谱头右边的明暗分界（画面正在淡出），不拼。
+        remnant = int(round(min(measure.right for measure in after.measures) / scale))
+        faded = _faded_until(after.frame.rgb, lines, spacing, int(round(after.box[0] / scale)), remnant)
+        if faded - first >= need:
+            first, start = remnant, faded
     if end - last < need or first - start < need:
         return None
     # 只比谱线那几行：上面的小节号、下面的符干在两页里露出的多少不一样。
@@ -971,8 +978,10 @@ def _lines_start_at(darkness: np.ndarray, measure: Measure, box: tuple[int, int,
     rows = [row for row in rows if 0 <= row < darkness.shape[0]]
     if not rows:
         return False
-    covered = np.mean([(darkness[max(0, row - 1) : row + 2, x0:x1] >= 128).any(axis=0).mean() for row in rows])
-    return covered < 0.3
+    covered = np.mean([(darkness[max(0, row - 1) : row + 2, x0:x1] >= 128).any(axis=0) for row in rows], axis=0)
+    # 连着五线谱和 TAB 的粗括号从上到下都是墨，不是谱线。
+    bracket = (darkness[max(0, rows[0]) : rows[-1] + 1, x0:x1] >= 128).mean(axis=0) >= 0.95
+    return bool(np.where(bracket, 0.0, covered).mean() < 0.3)
 
 
 def _header_end(patch: np.ndarray, measure: Measure) -> int | None:
@@ -1049,7 +1058,7 @@ def _header_only(patch: np.ndarray, measure: Measure, end: int) -> bool:
     """谱头（_header_end 的右端 end，整帧 x）到右小节线之间没有音：这一段只有谱号、调号、拍号（后面紧跟反复线）。
 
     _header_end 会把又高又密的一串升号当成拍号停下，所以后面还许有一个拍号（又高又粗的窄段）；
-    别的小节线上的段（休止符、音符）一个都不许有，TAB 那几行也不许有字。
+    别的小节线上的段（休止符、音符）一个都不许有，TAB 那几行也不许有字。拍号的 4 有的字体笔画细、中间镂空，不够粗时读得出拍号才算。
     """
     from video2score.header import _bold, _height, _segments
 
@@ -1061,16 +1070,30 @@ def _header_only(patch: np.ndarray, measure: Measure, end: int) -> bool:
         return False
     # 反复线的粗线比细小节线宽，抗锯齿的边会伸过来
     x1 = min(measure.right - ox - int(round(0.7 * spacing)), _right_bar(staff, measure))
-    # 谱头后面紧跟着小节线。空出一大截的是真的小节：连进来的延音弧和淡色的音和升号粘成一段，也算成了谱头。
-    if not 0 < x1 - x0 <= 4 * spacing:
+    if x1 <= x0:
         return False
     segments = _segments(staff[:, x0:x1].sum(axis=0) > 0, max(1, int(round(0.3 * spacing))))
     for a, b in segments:
         piece = staff[:, x0 + a : x0 + b]
-        if len(segments) > 1 or b - a > 2.5 * spacing or _height(piece) < 3.3 * spacing or _bold(piece, spacing) < 0.5:
+        if len(segments) > 1 or b - a > 2.5 * spacing or _height(piece) < 3.3 * spacing:
             return False
+        if _bold(piece, spacing) < 0.5 and not _reads_meter(patch, measure, (x0, x1)):
+            return False
+    # 谱头（连同没算进去的拍号）后面紧跟着小节线。空出一大截的是真的小节：连进来的延音弧和淡色的音和升号粘成一段，也算成了谱头。
+    if x1 - x0 - (segments[0][1] if segments else 0) > 4 * spacing:
+        return False
     tab = _staff_symbols(patch, measure, 1)
     return tab is None or not tab[:, x0:x1].any()
+
+
+def _reads_meter(patch: np.ndarray, measure: Measure, span: tuple[int, int]) -> bool:
+    """第一组谱线的这几列（patch 的列）里读得出一个拍号。"""
+    from video2score.tabrhythm import time_signature
+
+    count = int(measure.layout[0][0]) if measure.layout else 5
+    lines = tuple(measure.top + line - measure.origin[1] for line in measure.lines[:count])
+    staff = Staff(lines, measure.spacing, *span)
+    return time_signature((patch >= 110).astype(np.uint8), staff, span, reach=(span[1] - span[0]) / measure.spacing, tall=1.0)[0] is not None
 
 
 def _head(measure: Measure) -> np.ndarray | None:

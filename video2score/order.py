@@ -174,6 +174,7 @@ def rescue(slots: list[Slot], fragments: list[Slot], opening: Slot | None = None
     """
     if not fragments:
         return slots, 0
+    fragments, whole = _replace_covered(slots, fragments)
     bank = generic_bank()
     found: dict[int, list[Slot]] = {}
     # 结尾接着往下编的号本身就是旁证，门槛低一些（见过读出 0.6997 的）。
@@ -188,7 +189,7 @@ def rescue(slots: list[Slot], fragments: list[Slot], opening: Slot | None = None
         # 读得没把握（0.6～0.7）的也算没读出号：不然两头都不收，夹在断档里的那一格补不进去。
         unread.append((number if score >= CONFIDENT else None, fragment))
     result: list[Slot] = []
-    added = 0
+    added = whole
     for index, slot in enumerate(slots):
         result.append(slot)
         if index + 1 >= len(slots):
@@ -250,6 +251,33 @@ def rescue(slots: list[Slot], fragments: list[Slot], opening: Slot | None = None
             result.insert(0, merged)
             added += 1
     return result, added
+
+
+def _replace_covered(slots: list[Slot], fragments: list[Slot]) -> tuple[list[Slot], int]:
+    """翻页后开头被固定谱头盖住的小节（每一帧都在画面左沿，见 _is_tail），碎片里有它的整格（measures.join_turn 拼的）：换成整格的画面。
+    整格接在前一小节的右线后面，靠这个认是哪一格，它的号常压在接缝、光标上读不出。返回剩下的碎片、换了几格。"""
+    edge = min(item.left for slot in slots for item in slot.observations)
+    # 拼出来的整格后半在下一屏，右线一定伸出画面右沿；没伸出去的碎片是被色框边之类截出来的一段。
+    reach = max(item.right for slot in slots for item in slot.observations)
+    rest = []
+    for fragment in fragments:
+        piece = fragment.latest
+        covered = next(
+            (
+                slot
+                for before, slot in zip(slots, slots[1:])
+                if piece.right > reach
+                and any(abs(item.right - piece.left) <= 0.3 * piece.spacing and abs(item.seconds - piece.seconds) <= 1.0 for item in before.observations)
+                and all(item.left <= edge + 3.0 * item.spacing for item in slot.observations)
+                and _is_tail(slot.latest, piece, edge)
+            ),
+            None,
+        )
+        if covered is None or fragment.glimpsed:
+            rest.append(fragment)
+        else:
+            covered.observations = list(fragment.observations)
+    return rest, len(fragments) - len(rest)
 
 
 def _read_all(slots: list[Slot], bank: Bank) -> dict[int, list[Reading | None]]:

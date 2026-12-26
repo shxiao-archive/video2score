@@ -206,6 +206,13 @@ def _link_across_bars(measures: list[ScoreMeasure]) -> None:
             continue
         if all(a.arc_next or (a.arc_out and b.arc_in) for a, b in zip(last.frets, first.frets)):
             last.tie_to_next, first.tie_from_previous = True, True
+            _clear_tied(last, first)
+
+
+def _clear_tied(first: ScoreNote, second: ScoreNote) -> None:
+    """定成延音以后，两个音之间的弧线用掉了；这道弧线的半截被看成斜线的，滑音也去掉。"""
+    first.frets = [replace(fret, arc=None, arc_next=False, slur_next=False, slide=None, slide_next=False, slide_x=None, legato=False) for fret in first.frets]
+    second.frets = [replace(fret, arc=None if fret.arc == "stop" else fret.arc, slide_in=None) for fret in second.frets]
 
 
 def _link_arcs(measures: list[ScoreMeasure]) -> None:
@@ -287,6 +294,8 @@ def _merge_slurs(measures: list[ScoreMeasure]) -> None:
 def _link_ties(measures: list[ScoreMeasure]) -> None:
     """延音：后半个音没写品位的抄前一个音的；前一个音记上"延到下一个"。可以跨小节。"""
     previous: ScoreNote | None = None
+    hidden = 0  # 后半个音带括号、或者不印数字的延音
+    printed: list[tuple[ScoreNote, ScoreNote]] = []  # 后半个音照样印着数字的
     for measure in measures:
         for note in measure.notes:
             if note.grace:
@@ -332,13 +341,19 @@ def _link_ties(measures: list[ScoreMeasure]) -> None:
                         note.tie_from_previous = False
                         measure.issues.append("带括号的音和前一个音不在同一弦同一品：没接延音，请核对")
                     previous.tie_to_next = note.tie_from_previous
-            elif previous is not None and not previous.grace and note.tie_arc and len(previous.frets) == len(note.frets) == 1:
+                    hidden += note.tie_from_previous
+            elif previous is not None and not previous.grace and (note.tie_arc or (note.tie_arc is None and len(note.frets) > 1)) and len(previous.frets) == len(note.frets):
                 # 有的软件延音的后半个音在 TAB 上照样印数字：同弦同品、五线谱和 TAB 上两个音之间都画着弧线，就是延音，不是再弹一次。
-                (a,), (b,) = previous.frets, note.frets
-                if (a.string, a.fret, a.dead, b.dead) == (b.string, b.fret, False, False) and (a.arc_next or (a.arc, b.arc) == ("start", "stop")):
-                    note.tie_from_previous = previous.tie_to_next = True
-                    previous.frets, note.frets = [replace(a, arc=None, arc_next=False)], [replace(b, arc=None)]
+                # 和弦几个符头不一定量到同一个，五线谱上没比成（None）时，TAB 上每根弦都有弧线也算。
+                pairs = list(zip(previous.frets, note.frets))
+                if all((a.string, a.fret, a.dead, b.dead) == (b.string, b.fret, False, False) and (a.arc_next or (a.arc, b.arc) == ("start", "stop")) for a, b in pairs):
+                    printed.append((previous, note))
             previous = note
+    # 一份谱里延音只有一种画法：大多不印数字的谱里，两个数字都印着、中间一道弧线的是连奏，后一个音照样弹。
+    if len(printed) >= hidden:
+        for first, second in printed:
+            second.tie_from_previous = first.tie_to_next = True
+            _clear_tied(first, second)
 
 
 def _x_frets(event: Event, frets: list[FretNote]) -> list[FretNote]:
@@ -415,6 +430,13 @@ def _pair(
         placed.append((event.x, note))
         sources.append((event, note))
     added: list[tuple[Event, ScoreNote]] = []
+    # 粗体的 X 常只有一帧读得够有把握，过不了投票：五线谱上同一位置的符干也接着 X 形符头，就是闷音。
+    for stray in sorted((note for note in reserve or [] if note.dead), key=lambda note: -note.score):
+        if any(abs(x - stray.x) <= 0.8 * spacing for x in [x for x, _note in placed] + [group.x for group in remaining]):
+            continue
+        found = find_stem(stray.x) if find_stem is not None else None
+        if found is not None and found.x_head:
+            remaining.append(Onset(x=stray.x, notes=[replace(stray, slide=None, slide_next=False, slide_in=None, slide_x=None, arc=None, arc_next=False, slur_next=False, legato=False)]))
     for group in remaining:
         # 五线谱上没认出符头（X 形闷音符头、被背景盖住）：同一位置有符干就按符干补上这个音；
         # 没有符干的，看是不是全音符。
@@ -560,17 +582,17 @@ def _tie_arcs(images: list[np.ndarray], staff, notes: list[ScoreNote]) -> None:
         y = staff.top + (first.staff_y + second.staff_y) / 2.0 * spacing
         x0, x1 = int(first.x + 0.2 * spacing), int(second.x - 0.2 * spacing)
         gap = x1 - x0
-        between = verticals[
-            max(0, int(y - 2.0 * spacing)) : int(y + 2.0 * spacing), max(0, int(first.x + 0.8 * spacing)) : max(0, int(second.x - 0.8 * spacing))
-        ]
-        if between.size and between.any():
+        # 弧线画在哪一侧就看哪一侧：带符尾的音，符尾的竖边在符干那一侧，不碍着另一侧的弧线。
+        columns = slice(max(0, int(first.x + spacing)), max(0, int(second.x - spacing)))
+        clear = [side for side in (-1, 1) if not verticals[max(0, int(min(y, y + 2.0 * side * spacing))) : max(0, int(max(y, y + 2.0 * side * spacing))), columns].any()]
+        if not clear:
             continue
         found = False
         for strokes, stroke in strokes_list + loose:
             x0c, x1c = max(0, x0), min(strokes.shape[1], x1)
             if x1c - x0c < 3:
                 continue
-            for side in (-1, 1):
+            for side in clear:
                 y0 = int(round(y - 1.8 * spacing if side < 0 else y + 0.05 * spacing))
                 y1 = int(round(y - 0.05 * spacing if side < 0 else y + 1.8 * spacing))
                 y0, y1 = max(0, y0), min(strokes.shape[0], y1)
@@ -589,7 +611,8 @@ def _tie_arcs(images: list[np.ndarray], staff, notes: list[ScoreNote]) -> None:
                     break
             if found:
                 break
-        second.tie_arc = found
+        # 有一侧看不清时，没找到不等于没有。
+        second.tie_arc = found or (False if len(clear) == 2 else None)
 
 
 def _from_reserve(reserve: list[FretNote], x: float, spacing: float) -> list[FretNote]:

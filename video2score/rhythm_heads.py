@@ -418,7 +418,7 @@ def _dots(ink: np.ndarray, head_x: float, head_y: float, spacing: float, lines: 
         if any(abs(centroids[index][1] + max(0, y0) - line) < 0.2 * spacing for line in lines):
             continue
         round_enough = 0.6 <= width / max(1, height) <= 1.6
-        if 0.2 * spacing <= max(width, height) <= 0.55 * spacing and round_enough and area >= 0.55 * width * height:
+        if 0.2 * spacing <= max(width, height) <= 0.6 * spacing and round_enough and area >= 0.55 * width * height:
             dots += 1
     if not dots and lines:
         dots = _ledger_dot(patch, [line - max(0, y0) for line in lines], spacing)

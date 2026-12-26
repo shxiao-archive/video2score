@@ -45,6 +45,7 @@ from video2score.tab import (
     vibratos,
     vote_frets,
 )
+from video2score.tab_marks import loose_exits
 from video2score.tabrhythm import multirest_digits, read_multirest, read_tab_rhythm, rest_digits_cut, time_signature
 from video2score.tidy import geometry, has_multirest, simile_mark
 
@@ -63,7 +64,7 @@ from video2score.tabscore_meter import (  # noqa: F401
     _with_base,
 )
 from video2score.tabscore_link import (  # noqa: F401
-    _from_reserve, _link_across_bars, _link_arcs, _link_bends, _link_filled, _link_slides, _link_ties, _link_vibrato, _merge_slurs,
+    _clear_tied, _from_reserve, _link_across_bars, _link_arcs, _link_bends, _link_filled, _link_slides, _link_ties, _link_vibrato, _merge_slurs,
     _PAIRS, _pair, _repair_pairs, _score_note, _slide_owners, _tie_arcs, _x_frets,
 )
 from video2score.tabscore_xml import (  # noqa: F401
@@ -593,6 +594,7 @@ def _read_measure(
     if clean is not None and clean.shape == image.shape:
         # 参考帧被背景盖住时 "sl."、弧线常看不出来：清洗图（逐像素投票合成）上再找一遍，只补不删。
         mark_arcs(clean, tab, frets, bars=(bars[0], bars[-1]))
+    loose_exits(images, clean if clean is not None and clean.shape == image.shape else None, tab, frets, (bars[0], bars[-1]))
     letters = [bass_attacks(frame, tab, (bars[0], bars[-1])) for frame in images + ([clean] if clean is not None and clean.shape == image.shape else [])]
     legato_letters(frets, letters, tab.spacing)
     if staff is not None:
@@ -642,6 +644,11 @@ def _read_measure(
     reach = (0, tab.top - 0.3 * tab.spacing)
     # 小节开头印的调号（行首、行中转调）：记下来，升降号那一段不读音。
     key = key_signature(clean if clean is not None and clean.shape == image.shape else image, list(staff.lines), staff.spacing, bars[0], bars[-1], bass)
+    if start is None and key is not None and key[0] == opening:
+        # 行首模板没对上，开头那个调号却在，它左边又认得出谱号：也是行首，粗体的 T、A、B 会被读成 1、8。
+        # 谱号比调号还靠右的不是行首：背景线条粘着音符也会像谱号。
+        clef = _header_end_of(record, clean if clean is not None and clean.shape == image.shape else image)
+        start = clef if clef is not None and clef <= key[1] else None
     if key is None and clean is not None and opening is not None:
         # 清洗图上没认出调号（多帧合成时升号的竖笔偶尔对不齐）：一半以上的原图认出开头那个调号，就是行首重印的调号。
         # 别的调号不这样补：小节线后面紧挨着的八分音符（竖的符干加符尾）在几帧原图里会像个降号。
@@ -697,7 +704,8 @@ def _read_measure(
             if bent is not None:
                 events = [event for event in events if not (event.rest and bent < event.x <= tip + 0.5 * staff.spacing)]
         notes, issues = _pair(
-            events, groups, tab.spacing, staff, lambda x: _voted_stem(frames, staff, bars, x, limit) or whole_event(image, staff, x, reach) or dashed_stem_event(image, staff, bars, x, limit), reserve,
+            events, groups, tab.spacing, staff, lambda x: _voted_stem(frames, staff, bars, x, limit) or whole_event(image, staff, x, reach) or dashed_stem_event(image, staff, bars, x, limit),
+            [note for note in reserve if start is None or note.x > start],
             link=lambda known, added: link_added(image, known, added, staff.spacing),
         )
         for note in notes:

@@ -222,6 +222,8 @@ def mark_arcs(image: np.ndarray, staff: TabStaff, notes: list[FretNote], bars: t
                             note.slur_next = True
                         else:
                             note.arc_next = True
+        _slung_ties(cleaned, y, row, (left, right), spacing)
+    _stem_arcs(ink, staff, notes)
     # 两个数字挨得太紧，中间画不下斜线：弧线上方正对着这两个音中间印着 "sl."，是连奏滑音，不是击勾弦。
     for string in range(1, staff.strings + 1):
         row = sorted((note for note in notes if note.string == string), key=lambda note: note.x)
@@ -238,6 +240,123 @@ def mark_arcs(image: np.ndarray, staff: TabStaff, notes: list[FretNote], bars: t
             end = min((other.left for other in notes if other.string == note.string and other.left > note.right), default=bars[-1] if bars else note.slide_x)
             span = (min(note.slide_x - 1.5 * spacing, note.right), max(note.slide_x + 1.5 * spacing, end))
             note.legato = note.legato or _legato_text(ink, staff, span)
+
+
+def _slung_ties(cleaned: np.ndarray, y: float, row: list[FretNote], bars: tuple[int, int], spacing: float) -> None:
+    """延音弧线紧贴着弦线、托在两个数字之间（不从数字底下绕过去），离弦线太近，上面那条带里只剩弧底一小片。
+    只看同弦同品、挨着的两个音中间，和头尾两个音到小节线之间；弦线已经抹掉。算不算延音还要看五线谱（_link_ties）或另一头（_link_across_bars）。"""
+    top, bottom = int(round(y + max(2, int(round(0.1 * spacing))))) + 1, int(round(y + 0.9 * spacing))
+    for first, second in zip(row, row[1:]):
+        if (first.fret, first.dead, second.dead) == (second.fret, False, False) and _slung(cleaned[top:bottom, first.right + 1 : second.left], spacing) == "both":
+            first.arc_next = True
+    row[-1].arc_out |= _slung(cleaned[top:bottom, row[-1].right + 1 : bars[1] - 1], spacing) == "left"
+    row[0].arc_in |= _slung(cleaned[top:bottom, bars[0] + 2 : row[0].left], spacing) == "right"
+
+
+def _slung(window: np.ndarray, spacing: float) -> str | None:
+    """弦线底下这一段里托着的弧线哪一头翘到弦线跟前：两头是 "both"；只有左（右）头、另一头沉下去伸到边上的是 "left"（"right"）。"""
+    if window.size == 0:
+        return None
+    count, labels, stats, _centroids = cv2.connectedComponentsWithStats(window.astype(np.uint8), connectivity=8)
+    if count < 2:
+        return None
+    index = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_WIDTH]))
+    x, _y, width, _height, area = (int(value) for value in stats[index])
+    # 弧线从一个数字边上一直拉到另一个数字（小节线）边上；数字的边、斜线占不满。
+    if width < 6 or width < 0.6 * window.shape[1] or area > 0.25 * spacing * width:
+        return None
+    edge = np.array([np.flatnonzero(column)[-1] for column in (labels[:, x : x + width] == index).T if column.any()], float)
+    quarter = max(1, edge.size // 4)
+    left, middle, right = edge[:quarter].mean(), edge[quarter:-quarter].mean(), edge[-quarter:].mean()
+    if abs(left - right) <= 0.2 * spacing:
+        return "both" if middle - (left + right) / 2.0 >= min(0.08 * spacing, 0.05 * width) else None
+    # 跨小节的只看得到半道（最弯的地方可能在另一小节，这半道几乎是直的）：沉下去的那一头伸到小节线跟前，翘起来的那一头挨着弦线。
+    side, reached = ("left", window.shape[1] - x - width) if left < right else ("right", x)
+    return side if min(edge[0], edge[-1]) <= 0.3 * spacing and reached <= 0.2 * spacing else None
+
+
+def _stem_arcs(ink: np.ndarray, staff: TabStaff, notes: list[FretNote]) -> None:
+    """TAB 上方画着符干、符杠的谱，击弦、勾弦、延音的弧线画在符干顶上：一道往上拱的细弧线，两头各正对着一个音的符干。
+    弧线底下同一根弦上挨着的两个音，前一个连到后一个。"""
+    spacing = staff.spacing
+    y0, y1 = max(0, int(staff.top - 5.5 * spacing)), int(staff.top - 0.2 * spacing)
+    if y1 - y0 < 2 * spacing:
+        return
+    window = ink[y0:y1].astype(bool)
+    tall = cv2.morphologyEx(ink[y0:y1], cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, int(round(1.2 * spacing)))))
+    reach = max(1, int(round(0.25 * spacing)))
+
+    def stemmed(x: float) -> bool:
+        """数字正上方有一根符干，下端离 TAB 第一线不到 0.6 个线距。"""
+        rows = np.flatnonzero(tall[:, max(0, int(x) - reach) : int(x) + reach + 1].any(axis=1))
+        return rows.size > 0 and rows[-1] >= window.shape[0] - 0.6 * spacing
+
+    ordered = sorted((note for note in notes if stemmed(note.x)), key=lambda note: note.x)
+    if len(ordered) < 2:
+        return
+    count, labels, stats, _centroids = cv2.connectedComponentsWithStats(ink[y0:y1], connectivity=8)
+    for index in range(1, count):
+        x0, top, width, height, area = (int(value) for value in stats[index])
+        x1 = x0 + width
+        # 压着连音数字时，靠数字那一头的尾巴会被盖掉一截：两头不要求一样低。
+        if top == 0 or width < max(6, 0.5 * spacing) or not 0.15 * spacing <= height <= 2.5 * spacing or height > width:
+            continue
+        edge = np.array([np.flatnonzero(column)[0] for column in (labels[:, x0:x1] == index).T], float)
+        apex = int(round(np.flatnonzero(edge == edge.min()).mean()))
+        length = float(np.hypot(1.0, np.diff(edge)).sum() + 1.0)
+        rising, falling = np.diff(edge[: apex + 1]), np.diff(edge[apex:])
+        if area > 0.25 * spacing * length or not 0.2 * width <= apex <= 0.8 * width or rising.max(initial=0) > 0 or falling.min(initial=0) < 0 or max(edge[0], edge[-1]) - edge.min() < 0.15 * spacing:
+            continue
+        start, stop = (min(ordered, key=lambda note: abs(note.x - x)) for x in (x0, x1))
+        if start.x >= stop.x or abs(start.x - x0) > 0.6 * spacing or abs(stop.x - x1) > 0.6 * spacing:
+            continue
+        covered = [note for note in ordered if start.x <= note.x <= stop.x]
+        for first, second in zip(covered, covered[1:]):
+            if first.string == second.string and not first.slide_next:
+                first.arc_next = True
+
+
+def loose_exits(frames: list[np.ndarray], clean: np.ndarray | None, staff: TabStaff, notes: list[FretNote], bars: tuple[int, int]) -> None:
+    """离数字稍远、一直画到旁边那根弦上的滑出斜线（直的或弯的）：一半以上的帧看得到，清洗图上也看得到才算（背景里东西的边每帧都在，清洗后就没了）。"""
+    inks = [(255 - frame) >= 110 for frame in frames]
+    for note in notes:
+        if note.slide or note.arc_next or note.arc_out:
+            continue
+        end = int(min((other.left for other in notes if other.left > note.right), default=bars[1]) - 0.2 * staff.spacing)
+        seen = [_loose_exit(ink, staff, note, end) for ink in inks]
+        found = max((stroke for stroke in seen if stroke), key=seen.count, default=None)
+        if found is None or 2 * sum(stroke is not None and stroke[0] == found[0] for stroke in seen) <= len(frames):
+            continue
+        again = found if clean is None else _loose_exit((255 - clean) >= 110, staff, note, end)
+        if again is not None and again[0] == found[0]:
+            note.slide, note.slide_x = found
+
+
+def _loose_exit(ink: np.ndarray, staff: TabStaff, note: FretNote, end: int) -> tuple[str, float] | None:
+    """从这个音的弦走到旁边那根弦，每一行都只有一小段墨、而且一路往右挪：滑出的方向和横坐标中点。
+    弧线一行有两段，符干不往右挪，休止符有折返。两头的弦外面都要空着，不然是穿过去的别的笔画。"""
+    spacing = staff.spacing
+    x0, y = note.right + 2, staff.lines[note.string - 1]
+    if end - x0 < 0.7 * spacing:
+        return None
+    for way, slash in ((1, "\\"), (-1, "/")):
+        def row(part: float) -> np.ndarray:
+            line = int(round(y + way * part * spacing))
+            return ink[line, x0:end] if 0 <= line < ink.shape[0] else np.zeros(end - x0, bool)
+
+        # 附点印在弦线上方半个线距以内，不算。
+        if any(row(part).any() for part in (-0.9, -0.7, 1.5, 1.7)):
+            continue
+        centres = []
+        for part in np.arange(0.2, 0.81, 0.05):
+            columns = np.flatnonzero(row(part))
+            if not columns.size or columns[-1] - columns[0] + 1 != columns.size or columns.size > 0.7 * spacing:
+                break
+            centres.append(float(columns.mean()))
+        else:
+            if centres[0] <= 1.5 * spacing and centres[-1] - centres[0] >= 0.35 * spacing and min(np.diff(centres)) >= -0.5:
+                return slash, x0 + (centres[0] + centres[-1]) / 2.0
+    return None
 
 
 def _deepest(window: np.ndarray, side: int, arc: tuple[int, int], end: int) -> bool:

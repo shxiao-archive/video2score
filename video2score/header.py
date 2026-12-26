@@ -372,6 +372,12 @@ def key_signature(image: np.ndarray, lines: list[float], spacing: float, x0: int
     flats = _flats(chain, ink_full=ink_full, top=top, lines=lines, spacing=spacing, bass=bass)
     if flats:
         count_flats, right = flats
+        # 有的字体圆肚宽到 1.2 个线距：接着还有墨的列算到圆肚里。只看竖笔下端那一截：上端右边宽出来的是符干朝下的音符的符头。
+        last = chain[count_flats - 1]
+        foot = int(lines[0] + last[2] * spacing) - top
+        bowl = symbols[max(0, foot - int(1.3 * spacing)) : foot]
+        while right < last[0] + 1.3 * spacing and right < bowl.shape[1] and bowl[:, right].sum() > 2:
+            right += 1
         if clear_after(right):
             return -count_flats, x0 + right
     cancelled = _naturals(chain, spacing, bass)
@@ -472,10 +478,19 @@ def _clef_end(image: np.ndarray, lines: list[float], spacing: float, x0: int, x1
     """左小节线后面 1.5 个线距以内的谱号（连同右边的两个点）右端；没有谱号返回 None。
 
     抹掉谱线后谱号断成好几块，按列分段（和 _header_end 一样）：第一段又宽又高才是谱号。
+    左边先有连着五线谱和 TAB 的粗括号（0.3 个线距以上）、再有行首竖线的，从最后那条竖线量起。
     """
     top = int(max(0, lines[0] - 1.0 * spacing))
     bottom = int(min(image.shape[0], lines[-1] + 1.0 * spacing))
     ink = (image[top:bottom, x0 : min(x1, x0 + int(6 * spacing))] < 128).astype(np.uint8)
+    # 往下伸出五线谱的才是（音符的符干不会从第一线一直伸到谱表下面）。抹谱线会把竖线切断，要在抹以前量。
+    bars = np.flatnonzero(ink[int(lines[0]) - top :].mean(axis=0) >= 0.9)
+    origin = 0
+    if _longest_run(np.isin(np.arange(int(1.5 * spacing)), bars)) >= 0.3 * spacing:
+        for column in bars:
+            if column - origin > 1.5 * spacing:
+                break
+            origin = int(column)
     ink = cv2.subtract(ink, cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, max(5, int(round(1.5 * spacing)))), np.uint8)))
     ink = cv2.subtract(ink, cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((int(round(3.5 * spacing)), 1), np.uint8)))
     segments = _segments(ink.sum(axis=0) > 0, max(1, int(round(0.3 * spacing))))
@@ -484,6 +499,6 @@ def _clef_end(image: np.ndarray, lines: list[float], spacing: float, x0: int, x1
     if not segments:
         return None
     a, b = segments[0]
-    if a > 1.5 * spacing or b - a < 1.5 * spacing or _height(ink[:, a:b]) < 2.5 * spacing:
+    if a - origin > 1.5 * spacing or b - a < 1.5 * spacing or _height(ink[:, a:b]) < 2.5 * spacing:
         return None
     return x0 + b
