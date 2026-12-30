@@ -75,7 +75,7 @@ def arrange(slots: list[Slot], rows: Iterable[tuple[int, ...]] = ()) -> tuple[li
     slots, tucked = _tuck_tail(slots)
     slots, faded = _drop_faded(slots)
     slots, blank = _drop_blank_tail(slots)
-    slots, dropped = _drop_redundant(slots, proven)
+    slots, dropped = _drop_redundant(slots, _off_the_end(slots, proven))
     merged += absorbed + tucked + faded + blank + dropped
     _fill_from_neighbours(slots, readings)
     cleared += _clear_outliers(slots)
@@ -698,7 +698,8 @@ def _numbered_throughout(slots: list[Slot]) -> bool:
 
 def _drop_blank_tail(slots: list[Slot]) -> tuple[list[Slot], int]:
     """In a score numbering every measure, drop trailing unnumbered slots that hold bare staff lines only: the stretch between the final barline
-    and the edge of a score panel sliding out of view. Returns `(kept_slots, dropped_count)`."""
+    and the edge of a score panel sliding out of view. Kept if the last numbered measure is just as bare: such a score ends in printed empty measures.
+    Returns `(kept_slots, dropped_count)`."""
     if not _numbered_throughout(slots):
         return slots, 0
     last = max(index for index, slot in enumerate(slots) if slot.number is not None)
@@ -710,8 +711,16 @@ def _drop_blank_tail(slots: list[Slot]) -> tuple[list[Slot], int]:
         rows = [row for row in range(int(top), min(len(inside), int(top + max(piece.lines)))) if all(abs(row - top - line) > 0.2 * spacing for line in piece.lines)]
         return bool(inside.shape[1]) and float(inside[rows].sum()) < 0.1 * spacing**2
 
+    if blank(slots[last].latest):
+        return slots, 0
     kept = [slot for index, slot in enumerate(slots) if index <= last or not blank(slot.latest)]
     return kept, len(slots) - len(kept)
+
+
+def _off_the_end(slots: list[Slot], proven: Mapping[int, int | None]) -> dict[int, int | None]:
+    """`proven` without the slots seen right of the last numbered slot in one frame: they follow it, whatever number their row was taken for."""
+    last = next((slot for slot in reversed(slots) if slot.number is not None), None)
+    return {slot.id: proven[slot.id] for slot in slots if slot.id in proven and not (last and _shown_before(last, slot))}
 
 
 def _drop_redundant(slots: list[Slot], proven: Mapping[int, int | None] = MappingProxyType({})) -> tuple[list[Slot], int]:

@@ -143,12 +143,15 @@ def read_tempo(image: np.ndarray, staff_top: float, spacing: float, bars: tuple[
     bars_found = [
         (int(x), int(y), int(w), int(h))
         for x, y, w, h, _area in stats[1:]
-        if 0.4 * spacing <= w <= 1.6 * spacing and h <= 0.25 * spacing + 2
+        if 0.25 * spacing <= w <= 1.6 * spacing and h <= 0.25 * spacing + 2
     ]
     equals = None
-    for a in bars_found:
-        for b in bars_found:
+    # Prefer two whole bars; a watermark may have cut one of them down to its left end.
+    for shorter, longer in ((0.4, 0.4), (0.25, 0.8)):
+        for a, b in ((a, b) for a in bars_found for b in bars_found):
             if b is a or abs(a[0] - b[0]) > 3 or not 0.15 * spacing <= b[1] - a[1] <= 0.6 * spacing:
+                continue
+            if min(a[2], b[2]) < shorter * spacing or max(a[2], b[2]) < longer * spacing:
                 continue
             equals = (a[0] + max(a[2], b[2]), (a[1] + b[1] + b[3]) / 2.0)
             break

@@ -390,7 +390,7 @@ def _read_group(
             and digits
             and not note.paren
             and all(
-                glyph.height < 0.8 * typical and glyph.width >= max(3, 0.2 * typical) and (glyph.height >= 1.3 * glyph.width or 1.15 * glyph.width <= glyph.height and glyph.width < 0.6 * typical)
+                glyph.height < 0.8 * typical and glyph.width >= max(3, int(0.2 * typical)) and (glyph.height >= 1.3 * glyph.width or 1.15 * glyph.width <= glyph.height and glyph.width < 0.6 * typical)
                 for glyph in digits
             )
         )

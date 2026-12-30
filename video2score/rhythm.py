@@ -156,8 +156,26 @@ def read_staff_rhythm(
     if tight or (stems and lowest >= bottom - top - 1 - edge):
         lower = int(min(image.shape[0], reach[1], bottom + 1.5 * spacing))
     if upper < top or lower > bottom:
-        events, _stems_again = _read_window(image, staff, bars, min(upper, top), max(lower, bottom), thick)
+        top, bottom = min(upper, top), max(lower, bottom)
+        if upper < staff.top - 5.0 * spacing and _ledger_stack(image, staff, bars):
+            top = int(max(0, reach[0]))  # Heads above the 5th ledger line still stick out
+        events, _stems_again = _read_window(image, staff, bars, top, bottom, thick)
     return events
+
+
+def _ledger_stack(image: np.ndarray, staff: Staff5, bars: tuple[int, int]) -> bool:
+    """Return True if five ledger lines are stacked above the staff somewhere: the note on top of them is at least that high."""
+    spacing = staff.spacing
+    y, reach = staff.top - 5.0 * spacing, max(1, int(round(0.15 * spacing)))
+    if y < reach:
+        return False
+    ink = (255 - image) >= 70
+    for line in ink[int(round(y)) - reach : int(round(y)) + reach + 1, bars[0] : bars[1]]:
+        edges = np.flatnonzero(np.diff(np.concatenate(([False], line, [False])).astype(np.int8)))
+        for start, end in zip(edges[::2], edges[1::2]):
+            if spacing <= end - start <= 2.5 * spacing and _ledgered(ink, (bars[0] + (start + end) / 2.0, y, False), list(staff.lines), spacing):
+                return True
+    return False
 
 
 def _read_window(
@@ -211,14 +229,19 @@ def _read_window(
             far = next((faint for faint in faint_stems if abs(faint[0] - x) <= 0.15 * spacing and faint[1] <= y0 and y1 <= faint[2]), None)
             if far is not None:
                 stems[index] = (x, beamed(x, y0, far[1]), beamed(x, y1, far[2]))
-    heads, stems = _drop_flag_heads(heads, stems, spacing)
+    heads, stems = _drop_flag_heads(heads, _drop_flag_edges(ink, stems, lines, spacing), spacing)
     heads = _drop_beam_heads(ink, heads, stems, spacing, lines)
     if thick:
         faint_stems = _drop_sweeps(beams, heads, faint_stems, spacing)[1]
         heads, stems = _drop_sweeps(beams, heads, stems, spacing)
     heads = _check_whole_heads(ink, heads, stems, lines, spacing)
+    # A stem with no head at either end may be cut off from it by something drawn over the stem: the lower threshold bridges the cut.
+    for index, (x, y0, y1) in enumerate(stems):
+        whole = next((faint for faint in faint_stems if abs(faint[0] - x) <= 0.15 * spacing and faint[1] <= y0 - spacing and y1 <= faint[2]), None)
+        if whole is not None and not any(abs(hx - x) <= spacing and y0 - spacing <= hy <= y1 + spacing for hx, hy, _hollow in heads):
+            stems[index] = (x, whole[1], y1)
     heads = sorted(heads + _hollow_heads_on_stems(ink, stems, heads, lines, spacing, thick))
-    heads = [head for head in heads if _ledgered(ink, head, lines, spacing)]
+    heads = [head for head in heads if _ledgered(ink, head, lines, spacing, hidden=True)]
     dot_ink = _without_foreign_dots(crisp, heads, lines, right_bar, spacing)
     for head in heads:
         event = _head_event(no_lines, crisp, head, stems, spacing, used, solid, lines, dot_ink) or _head_event(no_lines, crisp, head, faint_stems, spacing, used, solid, lines, dot_ink)
@@ -448,6 +471,20 @@ def _drop_flag_heads(
     return [head for head in heads if head not in fake_heads], [stem for stem in stems if stem not in fake_stems]
 
 
+def _drop_flag_edges(ink: np.ndarray, stems: list[tuple[int, int, int]], lines: Sequence[float], spacing: float) -> list[tuple[int, int, int]]:
+    """Remove the outer edge of the flags on a downward stem with an X head, which `_drop_flag_heads` cannot see: a vertical stroke 0.8-1.5 Sp to the right
+    that curls up toward the X and ends at least 1 Sp above the stem's tip."""
+    edges = {
+        (x, y0, other)
+        for x, y0, y1 in stems
+        for other in stems
+        if 0.8 * spacing <= other[0] - x <= 1.5 * spacing and y0 - 0.5 * spacing <= other[1] and other[2] <= y1 - spacing
+    }
+    rows = _line_rows(ink.shape[0], list(lines), spacing) if edges else None
+    fake = {other for x, y0, other in edges if _x_shaped(ink, rows, x + 0.6 * spacing, y0 - 0.25 * spacing, spacing)}
+    return [stem for stem in stems if stem not in fake]
+
+
 def _drop_sweeps(
     beams: np.ndarray, heads: list[tuple[float, float, bool]], stems: list[tuple[int, int, int]], spacing: float
 ) -> tuple[list[tuple[float, float, bool]], list[tuple[int, int, int]]]:
@@ -644,7 +681,9 @@ def _link_beams(solid: np.ndarray, events: list[Event], spacing: float) -> None:
     heavy = cv2.erode(solid.astype(np.uint8), np.ones((thick, 1), np.uint8)).astype(bool)
     # Steeply slanted beam starts can be only 3–4 rows thick at one stem tip (missed by `_count_beams`); use a lighter erosion when one end has 0 beams.
     light = cv2.erode(solid.astype(np.uint8), np.ones((3, 1), np.uint8)).astype(bool)
+    arrival = None  # Where a beam found by `_beam_runs` meets the stem of `first`, whose own tip is hidden
     for first, second in zip(notes, notes[1:]):
+        tip, arrival = arrival, None
         if first.stem is None or second.stem is None or first.stem_up != second.stem_up:
             continue
         if first.beams < 1 and second.beams < 1:
@@ -655,7 +694,7 @@ def _link_beams(solid: np.ndarray, events: list[Event], spacing: float) -> None:
         # Primary beam centerline sits ~0.25 Sp inward from the stem's free end.
         inward = 0.25 * spacing
         (xa, ya0, ya1), (xb, yb0, yb1) = first.stem, second.stem
-        ya = ya0 + inward if first.stem_up else ya1 - inward
+        ya = tip if tip is not None else ya0 + inward if first.stem_up else ya1 - inward
         yb = yb0 + inward if second.stem_up else yb1 - inward
         reach = max(1, int(round(0.3 * spacing)))
         hits = total = 0
@@ -667,12 +706,33 @@ def _link_beams(solid: np.ndarray, events: list[Event], spacing: float) -> None:
             total += 1
             hits += bool(solid[max(0, y - reach) : y + reach + 1, x].any())
         first.beam_next = total > 0 and hits >= 0.8 * total
+        if not first.beam_next and second.beams < 1 <= first.beams:
+            arrival = _beam_runs(light, xa, ya, xb, spacing)
+            first.beam_next = arrival is not None
         if first.beam_next:
             # Any beamed note is at least an eighth note: upgrade an endpoint whose beam count read as 0.
             for event in (first, second):
                 if event.beams < 1:
                     event.beams = 1
                     event.duration = Fraction(1, 8) * (Fraction(3, 2) if event.dots == 1 else Fraction(7, 4) if event.dots >= 2 else 1)
+
+
+def _beam_runs(ink: np.ndarray, x: int, y: float, end: int, spacing: float) -> float | None:
+    """Follow a straight beam from the stem end `(x, y)` to the right: if it runs at least half way to the next note's stem at `end`
+    (and at least 1.6 Sp: a flag ends after ~1.1 Sp), return its height at that stem. Something drawn over the far end of a beam hides it together with the tip of that stem.
+    A stem in between belongs to a head not read yet (an X), where the beam may end."""
+    near = int(round(0.3 * spacing))
+    between = ink[:, x + near : max(x + near, end - near)].astype(np.uint8)
+    if not between.size or cv2.erode(between, np.ones((int(round(1.5 * spacing)), 1), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0).any():
+        return None
+    ink = ink & (ink.mean(axis=1, keepdims=True) < 0.5)  # no staff lines
+    band = cv2.dilate(ink.astype(np.uint8), np.ones((2 * near + 1, 1), np.uint8))
+    columns = np.arange(x + near, min(ink.shape[1], x + int(round(max(1.6 * spacing, 0.5 * (end - x))))))
+    if not columns.size:
+        return None
+    slopes = np.linspace(-0.5, 0.5, 11)
+    filled = np.array([band[np.clip(np.round(y + slope * (columns - x)).astype(int), 0, len(ink) - 1), columns].mean() for slope in slopes])
+    return y + float(np.median(slopes[filled == filled.max()])) * (end - x) if filled.max() >= 0.85 else None
 
 
 def link_added(image: np.ndarray, events: list[Event], added: list[Event], spacing: float) -> None:
@@ -909,7 +969,12 @@ def _rests(
     - Quarter rest: vertical zigzag ~2.5–3 Sp tall.
     - 8th / 16th / 32nd rest: diagonal slash with 1, 2, or 3 knobs (~1.5–2.5 Sp for 8th/16th, ~3.6 Sp for 32nd).
     """
-    free = ink & ~used
+    linked = {id(second) for first, second in zip(events, events[1:]) if first.beam_next}
+    flagged = [event.stem for event in events if event.stem is not None and event.beams and not event.beam_next and id(event) not in linked]
+    free = _without_flags(ink & ~used, flagged, spacing)
+    # The slash through a grace note's flag goes with the note: its loose end is no dot of the rest before it.
+    for x, y0, y1 in graces:
+        free[y0:y1, max(0, x - int(round(spacing))) : x] = False
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(free.astype(np.uint8), connectivity=8)
     # Strip 1–2 px leftover staff-line slivers before joining vertically split rest pieces so they do not widen a rest.
     thin = max(2, int(round(0.12 * spacing)))
@@ -921,8 +986,6 @@ def _rests(
     top, bottom = lines[0], lines[-1]
     rests: list[Event] = []
     line_rows = {int(round(line)) + offset for line in lines for offset in (-1, 0, 1)}
-    linked = {id(second) for first, second in zip(events, events[1:]) if first.beam_next}
-    flagged = [event.stem for event in events if event.stem is not None and event.beams and not event.beam_next and id(event) not in linked]
     for index in range(1, count):
         x, y, width, height, area = (int(value) for value in stats[index])
         # Measure width excluding staff-line rows so residual line stubs touching a rest do not inflate its width.
@@ -940,7 +1003,9 @@ def _rests(
             continue
         # Exclude blobs adjacent to notes: dots/slur fragments, accidentals within 1.8 Sp left, and line-severed flags within 1.6 Sp right.
         gaps = [(centre_x - event.x) / spacing for event in events]
-        if any(-1.5 < gap < 1.6 for gap in gaps):
+        # A grace note and its accidental are smaller and stand closer: a rest right before one is told from the accidental by its slash.
+        near = [-1.1 if event.stem in graces and _leans_left(mask) else -1.5 for event in events]
+        if any(least < gap < 1.6 for least, gap in zip(near, gaps)):
             continue
         # Bold standalone flags can extend > 1.6 Sp past the notehead when severed by line removal: reject blobs within 1 Sp right of a flagged stem inside its y-span.
         if any(0 < x - stem_x <= spacing and y0 <= y and y + height <= y1 for stem_x, y0, y1 in flagged):
@@ -1008,6 +1073,27 @@ def _rests(
             if knobs >= 1:
                 rests.append(_rest(free, x, y, width, height, spacing, centre_x, BASE[min(knobs, 3)]))
     return rests
+
+
+def _without_flags(ink: np.ndarray, flagged: Sequence[tuple[int, int, int]], spacing: float) -> np.ndarray:
+    """Part a rest from the lone flag it touches: a blob starting at a flagged stem and reaching farther right than a flag does (~1.1 Sp)
+    is cut where its left part joins the rest over the fewest rows, and the flag is dropped."""
+    out = ink
+    for x, y0, y1 in flagged:
+        _count, labels, stats, _centroids = cv2.connectedComponentsWithStats(out.astype(np.uint8), connectivity=8)
+        for index in np.unique(labels[y0:y1, x + 1 : x + 2 + int(round(0.4 * spacing))]):
+            left, _top, width, _height, _area = stats[index]
+            if index == 0 or left <= x or left + width - x <= 1.6 * spacing:
+                continue
+            blob = np.pad(labels == index, ((1, 1), (0, 0)))
+            beside = blob[:-2] | blob[1:-1] | blob[2:]
+            columns = range(x + int(round(0.7 * spacing)), x + int(round(1.4 * spacing)))
+            joint = {column: int((blob[1:-1, column] & beside[:, column + 1]).sum()) for column in columns}
+            cut = min(columns, key=lambda column: joint[column])
+            if joint[cut] <= 0.5 * spacing:
+                out = out.copy() if out is ink else out
+                out[:, : cut + 1] &= ~blob[1:-1, : cut + 1]
+    return out
 
 
 def _rest(
@@ -1456,6 +1542,7 @@ def stem_event(
     no_lines = _without_staff_lines(ink, lines, spacing)
     crisp = _without_soft_lines(ink, (255 - image[top:bottom]).astype(np.int16), lines, spacing)
     all_stems = _stems(no_lines, spacing, *bars) if crisp is ink else _soft_stems(no_lines, spacing, *bars)
+    all_stems = _drop_flag_edges(ink, all_stems, lines, spacing)
     # TAB digits and stems normally align within 0.8 Sp; bold X-heads can reach 1.0 Sp.
     stems = [stem for stem in all_stems if abs(stem[0] - x) <= 0.8 * spacing] or [stem for stem in all_stems if abs(stem[0] - x) <= spacing]
     # Prefer stems overlapping the staff over stems wholly above it (vertical strokes from chord/section labels).

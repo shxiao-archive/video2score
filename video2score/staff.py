@@ -88,11 +88,14 @@ class System:
         )
 
 
-def find_staves(gray: np.ndarray, cover: float = 0.40) -> list[Staff]:
-    """Collect evenly spaced long horizontal lines in order of 6, then 5, then 4 lines. See `line_centers` for `cover`."""
+def find_staves(gray: np.ndarray, cover: float = 0.40, scale: float = 1.0) -> list[Staff]:
+    """Collect evenly spaced long horizontal lines in order of 6, then 5, then 4 lines. See `line_centers` for `cover`.
+    `scale`: how much `gray` was enlarged from the video frame (see `_add_soft_lines`)."""
     height, width = gray.shape
     # line_centers also needs this mask, so compute it once and pass it in. Too-small images return empty immediately in line_centers.
     thin = _thin_dark(gray) if width >= 16 and height >= 16 else None
+    if thin is not None and scale > 1.0:
+        _add_soft_lines(gray, thin, cover, scale)
     centers = line_centers(gray, cover, thin)
     if len(centers) < 4:
         return []
@@ -119,10 +122,11 @@ def find_staves(gray: np.ndarray, cover: float = 0.40) -> list[Staff]:
             # for 5- or 4-line groups, deprioritize them so the shifted group without ledger lines is chosen first
             # (genuine TAB strings heavily broken by fret numbers still get accepted when no competing group exists).
             # At lower cover thresholds (page view), a row of level beams above/below a staff can also form a fake line
-            # one staff space away with much sparser coverage (< 40% of the inner lines); deprioritize it the same way to avoid ties.
+            # one staff space away with much sparser coverage (< 40% of the fullest line); deprioritize it the same way to avoid ties.
+            # Not the median: several ledger rows of a high passage outnumber the staff lines grouped with them.
             group_extents = extents[start : start + count]
-            middle = float(np.median([fraction for fraction, _longest in group_extents[1:-1]]))
-            doubtful = _ledger_end(group_extents, median) or min(group_extents[0][0], group_extents[-1][0]) < 0.4 * middle
+            fullest = max(fraction for fraction, _longest in group_extents)
+            doubtful = _ledger_end(group_extents, median) or min(group_extents[0][0], group_extents[-1][0]) < 0.4 * fullest
             if doubtful and count == 6:
                 continue
             tightness = sum((gap - median) ** 2 for gap in gaps)
@@ -202,6 +206,27 @@ def find_staves(gray: np.ndarray, cover: float = 0.40) -> list[Staff]:
     return staves
 
 
+# A line can only get lost by enlarging when it differs from paper by less than this (gray levels); beams and other ink are much darker.
+_SOFT_LINE = 40
+
+
+def _add_soft_lines(gray: np.ndarray, thin: np.ndarray, cover: float, scale: float) -> None:
+    """Add to `thin` in-place the faint lines that enlarging blurred away: a pale line that fell between two pixel rows of the video
+    becomes a soft stroke still shaded 3 px from its center, so compare it with paper as far away as in the video (3 px times `scale`).
+    No darker ink may lie within that reach, as the strip between two beams also has darker rows on both sides.
+    Only rows without a line nearby are added, leaving every line already found as it is."""
+    reach = int(round(3 * scale))
+    window = np.ones((2 * reach + 1, 1), np.uint8)
+    ends = np.zeros_like(window)
+    ends[[0, -1]] = 1
+    surround = cv2.erode(gray, ends, borderType=cv2.BORDER_REPLICATE)
+    contrast = cv2.morphologyEx(gray, cv2.MORPH_GRADIENT, window, borderType=cv2.BORDER_REPLICATE)
+    soft = (cv2.subtract(surround, gray) >= 12) & (contrast < _SOFT_LINE)
+    lines = (thin.mean(axis=1) >= cover).astype(np.uint8)[:, None]
+    rows = (soft.mean(axis=1) >= cover) & (cv2.dilate(lines, window)[:, 0] == 0)
+    thin[rows] |= soft[rows]
+
+
 def _beside_tab(found: list[tuple[float, ...]], index: int) -> bool:
     """Return True if the next group below or above this one is close and noticeably wider-spaced, i.e. its TAB."""
     lines = found[index]
@@ -257,13 +282,15 @@ def find_systems(
     gray: np.ndarray | None = None,
     color: np.ndarray | None = None,
     open_end: bool = False,
+    scale: float = 1.0,
 ) -> list[System]:
     """Group detected staves into systems and locate each system's barlines. See `line_centers` for `cover`.
     `gray` and `color` accept precomputed grayscale and chroma arrays (computed on demand if omitted).
-    `open_end`: when staff lines extend all the way to the right image edge, treat the right edge as a truncated boundary (see `_with_line_ends`)."""
+    `open_end`: when staff lines extend all the way to the right image edge, treat the right edge as a truncated boundary (see `_with_line_ends`).
+    `scale`: see `find_staves`."""
     if gray is None:
         gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-    staves = _mark_five_string_tab(find_staves(gray, cover))
+    staves = _mark_five_string_tab(find_staves(gray, cover, scale))
     if not staves:
         return []
     # Thin vertical stroke mask: reused by barline ink, dashed barline detection, and playhead filtering; compute once per image.

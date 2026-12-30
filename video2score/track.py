@@ -42,6 +42,9 @@ _HISTORY = 8
 _PANEL_HISTORY = 2
 # Maximum forward jump allowed between consecutive readings of a pinned header number ("#29").
 _PINNED_STEP = 40
+# Frames in a row (about 2.5 s) the highlight must have stayed or advanced at most _STRIDE measures before a single-row band trusts it: moving pictures behind the band tint measures at random.
+_FOLLOWED = 8
+_STRIDE = 2
 # Confidence threshold above which disagreeing measure numbers prove two detections are distinct.
 _SURE = 0.75
 
@@ -169,6 +172,8 @@ class Tracker:
         self._stacked = False
         # Slot of the most recently seen currently-playing measure (Measure.playing).
         self._playing: Slot | None = None
+        # Consecutive sightings of it staying or advancing (see _FOLLOWED).
+        self._followed = 0
         self._next_id = 0
         # Horizontally adjacent slot-id chains per row (left to right), deduplicated. Measure numbers increment by 1 along each chain; used by `order` to infer missing numbers.
         self.rows: set[tuple[int, ...]] = set()
@@ -220,12 +225,12 @@ class Tracker:
             if previous.beat is not None and self._pinned is None:
                 played[before[0]] = max(played.get(before[0], -np.inf), previous.beat - before[1])
         self._stacked = self._stacked or any(measure.clipped for measure in measures)
-        passed = self._passed(measures)
+        passed = self._passed(measures, current)
         for back, ((previous, previous_slots, step), before) in enumerate(zip(reversed(self._history), reversed(self._places))):
             if current.panel and back >= _PANEL_HISTORY and latest.isdisjoint(slot.id for slot in previous_slots):
                 break
             beat = played[before[0]] + before[1] if before[0] in played else None
-            motion = _match_motion(previous, previous_slots, current, travelled, glimpse, beat, passed, _cursors(previous, current))
+            motion = _match_motion(previous, previous_slots, current, travelled, glimpse, beat, passed, _cursors(previous, current), self._stacked)
             if motion is not None:
                 offset, assigned = motion
                 place = (before[0], before[1] + offset[0], before[2] + offset[1])
@@ -265,6 +270,8 @@ class Tracker:
             slot.glimpsed = glimpse
             slot.observe(measure)
             if measure.playing:
+                step = 0 if self._playing is None else self.slots.index(slot) - self.slots.index(self._playing)
+                self._followed = self._followed + 1 if 0 <= step <= _STRIDE else 0
                 self._playing = slot
         if current.beat is not None and not glimpse and not any(measure.left <= current.beat < measure.right for measure in measures):
             self._unseen.append(current.frame.seconds)
@@ -291,15 +298,21 @@ class Tracker:
             copied._places.pop()
         return copied
 
-    def _passed(self, measures: list[Measure]) -> list[set[int]]:
+    def _passed(self, measures: list[Measure], shown: FrameMeasures | None = None) -> list[set[int]]:
         """Slot IDs forbidden for each measure: the active measure only moves forward, so it and subsequent measures cannot map back to already-played slots.
         In row-by-row upward-scrolling scores, adjacent identical rows make a page turn look stationary except that the active highlight jumps from row end to row start.
+        A single-row band (`shown`: the frame) turning its page inside a run of identical measures looks like a smaller shift in the same way; there the highlight must have proven itself first (_FOLLOWED),
+        and it may land on the measure cut off by the left edge, before all complete ones.
         Skipped when the last played measure ends with a thick barline (repeat barline), where jumping back is legitimate."""
         found: list[set[int]] = [set() for _measure in measures]
         now = next((index for index, measure in enumerate(measures) if measure.playing), None)
-        if self._stacked and now is not None and self._playing is not None and not _thick_end(self._playing.latest):
+        if now is None and shown is not None and shown.tinted_start and self._history and not self._history[-1][0].tinted_start:
+            now = -1
+        trusted = self._stacked or shown is not None and self._followed >= _FOLLOWED
+        if trusted and now is not None and self._playing is not None and not _thick_end(self._playing.latest):
             before = {slot.id for slot in self.slots[: self.slots.index(self._playing)]}
-            found[now] = before
+            if now >= 0:
+                found[now] = before
             found[now + 1 :] = [before | {self._playing.id}] * (len(measures) - now - 1)
         return found
 
@@ -505,6 +518,7 @@ def _match_motion(
     beat: float | None = None,
     passed: list[set[int]] | None = None,
     cursor: tuple[float, float] | None = None,
+    stacked: bool = True,
 ) -> tuple[tuple[float, float], list[Slot | None]] | None:
     """Estimate global displacement between two frames and map current measures to previous slots. Returns None if no alignment holds.
 
@@ -512,7 +526,8 @@ def _match_motion(
     glimpse: True for motion-blurred mid-scroll fill-in frames.
     beat: furthest playback x-coordinate reached up to `previous` (in `previous` coordinates), or None.
     passed: forbidden slot IDs per measure (see Tracker._passed).
-    cursor: playback cursor x-coordinates in (previous, current); see _cursors."""
+    cursor: playback cursor x-coordinates in (previous, current); see _cursors.
+    stacked: rows scroll upward one by one, so `passed` also rules out standing still; in a single-row band that is an ordinary jump back within the screen."""
     old = previous.measures
     new = current.measures
     spacing = current.spacing
@@ -616,7 +631,8 @@ def _match_motion(
         if support == 1 and not still and cursor is not None and cursor[1] < cursor[0] + dx - 2.0 * spacing:
             continue
         # Two-bar loops or long runs of empty measures cannot be disambiguated by appearance alone.
-        if slip >= 2 or rewound and not agree:
+        # Tiny numbers get misread alike now and then (140 and 144 both as 111), so in a single-row band one agreeing pair does not outweigh the highlight.
+        if slip >= 2 or rewound and (not agree if stacked else not still and agree < 2):
             continue
         # Reject backward offsets supported by only one matching measure (common false match on alternating A B A B repeats during page turns).
         forward = dx <= tol_x and dy <= tol_y

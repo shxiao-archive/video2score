@@ -135,9 +135,14 @@ def _small_head(ink: np.ndarray, stem: tuple[int, int, int], spacing: float, wid
     patch = ink[top : int(y1 + 0.8 * spacing) + 1, left : int(x + 0.6 * spacing) + 1].astype(np.uint8)
     disk = max(3, int(round(0.3 * spacing)) | 1)
     solid = cv2.morphologyEx(patch, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (disk, disk)))
-    count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(solid, connectivity=8)
+    count, labels, stats, _centroids = cv2.connectedComponentsWithStats(solid, connectivity=8)
     for index in range(1, count):
         px, py, width, height, area = (int(value) for value in stats[index])
+        # A single pixel left in the corner between head and stem does not count toward the height.
+        rows = np.flatnonzero((labels[py : py + height] == index).sum(axis=1) > 1)
+        above_head = py
+        if rows.size:
+            py, height = py + int(rows[0]), int(rows[-1] - rows[0]) + 1
         if (
             0.55 * spacing <= width <= widest * spacing
             and 0.4 * spacing <= height <= 0.8 * spacing
@@ -145,15 +150,16 @@ def _small_head(ink: np.ndarray, stem: tuple[int, int, int], spacing: float, wid
             and -0.25 * spacing <= x - (left + px + width) <= max(1, 0.1 * spacing)
             and abs(top + py + height / 2.0 - y1) <= 0.5 * spacing
         ):
-            above = patch[max(0, py - int(round(0.5 * spacing))) : py, max(0, x - left - int(round(0.4 * spacing))) : x - left + int(round(0.4 * spacing)) + 1]
+            above = patch[max(0, above_head - int(round(0.5 * spacing))) : above_head, max(0, x - left - int(round(0.4 * spacing))) : x - left + int(round(0.4 * spacing)) + 1]
             thin = [0 < _longest_true_run(row > 0) <= max(3, 0.25 * spacing) for row in above]
             return 2 * sum(thin) > len(thin)
     return False
 
 
-def _ledgered(ink: np.ndarray, head: tuple[float, float, bool], lines: list[float], spacing: float) -> bool:
+def _ledgered(ink: np.ndarray, head: tuple[float, float, bool], lines: list[float], spacing: float, hidden: bool = False) -> bool:
     """A notehead more than ~1 Sp outside the staff must have ledger lines between it and the staff (first ledger line at 1 Sp outside the outer staff line).
-    Objects without ledger lines are non-notehead artifacts outside the staff: tempo-mark notes ("♩ = 156"), text, or small circles above the staff."""
+    Objects without ledger lines are non-notehead artifacts outside the staff: tempo-mark notes ("♩ = 156"), text, or small circles above the staff.
+    `hidden`: something drawn over a stack of four or more may hide one line."""
     hx, hy, _hollow = head
     if lines[0] - 0.75 * spacing <= hy <= lines[-1] + 0.75 * spacing:
         return True
@@ -164,12 +170,13 @@ def _ledgered(ink: np.ndarray, head: tuple[float, float, bool], lines: list[floa
     # Ledger lines are slightly wider than a notehead: require a continuous horizontal ink run >= 1 Sp crossing the center of the head (ignoring nearby noteheads' ledger lines or horizontal strokes).
     middle = (hx - 0.3 * spacing - left, hx + 0.3 * spacing - left)
     # Every ledger line between the staff and the notehead must be present so a distant artifact cannot borrow a neighbor's first ledger line.
-    for step in range(1, max(1, int(away / spacing + 0.25)) + 1):
+    count = max(1, int(away / spacing + 0.25))
+    missing = 0
+    for step in range(1, count + 1):
         row = int(round(lines[0] - step * spacing if above else lines[-1] + step * spacing))
         band = ink[max(0, row - reach) : row + reach + 1, left : int(hx + 1.2 * spacing) + 1]
-        if not any(_crosses(line, middle, spacing) for line in band.astype(bool)):
-            return False
-    return True
+        missing += not any(_crosses(line, middle, spacing) for line in band.astype(bool))
+    return missing <= (count // 4 if hidden else 0)
 
 
 def _crosses(line: np.ndarray, middle: tuple[float, float], spacing: float) -> bool:
@@ -178,14 +185,15 @@ def _crosses(line: np.ndarray, middle: tuple[float, float], spacing: float) -> b
     return any(end - start >= spacing and start <= middle[1] and end - 1 >= middle[0] for start, end in zip(edges[::2], edges[1::2]))
 
 
-def _line_rows(height: int, lines: list[float], spacing: float) -> np.ndarray:
-    """Boolean mask of rows belonging to staff lines and 4 ledger lines above/below (ignored when measuring hollow notehead interiors)."""
+def _line_rows(height: int, lines: list[float], spacing: float, drift: int = 3) -> np.ndarray:
+    """Boolean mask of rows belonging to staff lines and 4 ledger lines above/below (ignored when measuring hollow notehead interiors).
+    `drift`: the first ledger line to be given one more row on either side."""
     rows = np.zeros(height, bool)
     reach = max(1, int(round(0.1 * spacing)))
     positions = [(line, reach) for line in lines]
     for k in range(1, 5):
         # Ledger line positions are extrapolated by spacing and can drift by ~1 row from the 3rd ledger line onward.
-        positions += [(line, reach + (k >= 3)) for line in (lines[0] - k * spacing, lines[-1] + k * spacing)]
+        positions += [(line, reach + (k >= drift)) for line in (lines[0] - k * spacing, lines[-1] + k * spacing)]
     for line, around in positions:
         row = int(round(line))
         if 0 <= row < height:
@@ -202,7 +210,8 @@ def _check_whole_heads(
 ) -> list[tuple[float, float, bool]]:
     """Verify hollow noteheads resemble oval rings: loops enclosed by slurs, stems, beams, or double flags can also fill as holes and must be filtered out."""
     grown = cv2.dilate(ink.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
-    line_rows = _line_rows(ink.shape[0], lines, spacing)
+    # The soft edge of a ledger line fills the narrow inside of a ring centered on it.
+    line_rows = _line_rows(ink.shape[0], lines, spacing, drift=2)
     kept = []
     for hx, hy, hollow in heads:
         # Also score hollow heads adjacent to stems: double flags plus a stem can enclose a false hole.
@@ -562,7 +571,8 @@ _X_BEYOND = np.array([[(sx * 0.9, sy * t) for t in (1.4, 1.7, 2.0)] for sx in (-
 
 def _x_shaped(ink: np.ndarray, line_rows: np.ndarray, x: float, y: float, spacing: float) -> bool:
     """Check for an X-shaped dead-note head within +-0.3 Sp of (x, y): ink at center and along all four diagonal arms, empty in all four cardinal notches (ignoring staff-line rows).
-    Oval heads fill the notches, beam crossings lack full arms, and sharps/naturals have >= 2 vertical extensions vs. at most 1 stem on an X."""
+    Oval heads fill the notches, beam crossings lack full arms, and sharps/naturals have >= 2 vertical extensions vs. at most 1 stem on an X
+    (below an X on a downward stem, the curl of its flags may meet the other arm)."""
     pad = int(2 * spacing)
     height, width = ink.shape
     if not (0 <= x < width and 0 <= y < height):
@@ -586,11 +596,16 @@ def _x_shaped(ink: np.ndarray, line_rows: np.ndarray, x: float, y: float, spacin
     # Natural-sign vertical spacing varies, so dilate horizontally by 0.3 Sp when checking vertical extensions.
     tall = cv2.dilate(patch.astype(np.uint8), np.ones((1, 2 * int(round(0.3 * spacing)) + 1), np.uint8)) > 0
     middle = grown[np.round(ys[:, 0, 0]).astype(int), np.round(xs[:, 0, 0]).astype(int)]
+
+    def tipped(half_w: float, half_h: float) -> np.ndarray:
+        beyond = filled(tall, _X_BEYOND, half_w, half_h) >= 0.9
+        return (beyond.sum(axis=1) <= 1) | ~beyond[:, ::2].any(axis=1)  # Even entries lie above the head
+
     return any(
         bool((
             middle
             & (filled(grown, _X_ARMS, half_w, half_h).min(axis=1) - filled(patch, _X_GAPS, half_w, half_h).max(axis=1) >= 0.9)
-            & ((filled(tall, _X_BEYOND, half_w, half_h) >= 0.9).sum(axis=1) <= 1)
+            & tipped(half_w, half_h)
         ).any())
         for half_w, half_h in ((0.5, 0.4), (0.6, 0.45), (0.6, 0.55))
     )

@@ -52,8 +52,8 @@ def _mend(glyph: _Glyph, region: np.ndarray, typical: float) -> _Glyph | None:
         return None
     index = int(np.bincount(own).argmax())
     x, y, width, height, _area = (int(value) for value in stats[index])
-    # `typical` was measured including broken fragments and may skew slightly low; relax the upper bound.
-    if not 0.85 * typical <= height <= 1.25 * typical or not 0.5 * height <= width <= 0.85 * height:
+    # `typical` was measured including broken fragments and may skew slightly low; relax the upper bound. Grace-note digits are about 0.7 as tall.
+    if not 0.6 * typical <= height <= 1.25 * typical or not 0.5 * height <= width <= 0.85 * height:
         return None
     mask = labels[y : y + height, x : x + width] == index
     if cv2.connectedComponents((mask & (area[y : y + height, x : x + width] >= 110)).astype(np.uint8), connectivity=8)[0] < 3:

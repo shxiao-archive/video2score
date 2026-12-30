@@ -138,6 +138,9 @@ class FrameMeasures:
     beat: float | None = None
     # Column centers of thin colored vertical lines spanning the staves (`_tinted_lines`) in single-system mode (playhead or colored header line).
     tinted_lines: tuple[float, ...] = ()
+    # The stretch left of the first complete measure in a single-system band is tinted unlike the other measures (`_mark_playing`):
+    # the highlighted measure is cut off by the left edge, or a tinted header is pinned there.
+    tinted_start: bool = False
     # Count of complete systems in page view that were detected or left uncollected (used only for song-level warnings; does not alter recognition).
     uncollected_rows: int = 0
     # Paper level behind the band (`still_paper`) this frame was read with, in full-frame pixels, or None.
@@ -172,7 +175,7 @@ def frame_measures(
     # Grayscale and chroma are reused by system detection, darkness mapping, and band-edge detection, so compute once per crop.
     gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
     color = chroma(crop)
-    systems = find_systems(crop, _PAGE_COVER if page else 0.40, gray, color, open_end)
+    systems = find_systems(crop, _PAGE_COVER if page else 0.40, gray, color, open_end, scale)
     if page and len(systems) > 1:
         # Every system in page view shares the same staff layout (e.g., staff+tab). Top/bottom systems with fewer lines
         # are vertically clipped by the viewport (only staff or only TAB showing, where stems mimic barlines); trim from both ends until complete.
@@ -218,8 +221,7 @@ def frame_measures(
         if rows.stop - rows.start >= 2 * spacing:
             pinned = read_pinned(darkness[rows, : int(round(_PINNED_WIDTH * spacing))], spacing)
     uncollected_rows = _uncollected_page_rows(crop, gray, color, systems, measures) if page else 0
-    if not page:
-        _mark_playing(crop, box, measures)
+    tinted_start = False if page else _mark_playing(crop, box, measures)
     return FrameMeasures(
         frame=frame,
         box=box,
@@ -234,6 +236,7 @@ def frame_measures(
         panel_edge=panels[0] + box[0] if len(systems) == 1 and dim is None and panels[0] is not None else None,
         beat=beat,
         tinted_lines=tuple(x + box[0] for x in _tinted_lines(tinted, systems[0])) if len(systems) == 1 else (),
+        tinted_start=tinted_start and len(systems) == 1,
         uncollected_rows=uncollected_rows,
         paper=paper,
     )
@@ -257,19 +260,27 @@ def _cut_row(systems: list[System], height: int) -> System:
     return replace(last, staves=staves, edge=None, clipped=True)
 
 
-def _mark_playing(rgb: np.ndarray, box: tuple[int, int, int, int], measures: list[Measure]) -> None:
-    """Detect a single full-measure active highlight tint (background color distinct from all other measures) and set `Measure.playing`."""
+def _mark_playing(rgb: np.ndarray, box: tuple[int, int, int, int], measures: list[Measure]) -> bool:
+    """Detect a single full-measure active highlight tint (background color distinct from all other measures) and set `Measure.playing`.
+    Return True if the stretch left of the first measure stands out the same way (`FrameMeasures.tinted_start`)."""
     if len(measures) < 3:
-        return
+        return False
     paper = []
     for measure in measures:
         # Sample only the upper standard-staff rows, which are visible even on clipped systems.
         top, bottom = int(measure.top) - box[1], int(measure.top + 3 * measure.spacing) - box[1]
         paper.append(np.median(rgb[top:bottom, measure.left - box[0] : measure.right - box[0] : 6].reshape(-1, 3), axis=0))
-    apart = np.abs(np.stack(paper) - np.median(np.stack(paper), axis=0)).max(axis=1)
+    plain = np.median(np.stack(paper), axis=0)
+    apart = np.abs(np.stack(paper) - plain).max(axis=1)
     index = int(np.argmax(apart))
     others = np.delete(apart, index)
     measures[index].playing = bool(apart[index] >= 12 and others.max() <= 6)
+    first = measures[0]
+    top, start = int(first.top) - box[1], first.left - box[0]
+    if start < 2 * first.spacing or others.max() > 6:
+        return False
+    shade = np.median(rgb[top : top + int(3 * first.spacing), : start - 3 : 2].reshape(-1, 3), axis=0)
+    return bool(np.abs(shade - plain).max() >= 12)
 
 
 class MeasureFinder:
