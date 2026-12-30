@@ -1,4 +1,4 @@
-"""画测试和自检用的 TAB 谱画面。识别器不读这个模块。"""
+"""Render synthetic TAB frames for tests and self-checks. Not used by the recognizer."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ def draw_tab_strip(
     lines: int = 4,
     numbers: bool = True,
 ) -> np.ndarray:
-    """一整条横排的 TAB 谱（RGB）。每小节上方左侧印灰色小节号，品位数字压在最下面一条线上。"""
+    """Draw a horizontal TAB strip (RGB). Prints gray measure numbers above the left of each measure, with fret digits placed on the lines."""
     width = STRIP_MARGIN * 2 + measure_width * len(measures)
     strip = np.full((height, width, 3), 250, np.uint8)
     ys = [top + index * TAB_GAP for index in range(lines)]
@@ -31,7 +31,7 @@ def draw_tab_strip(
     for index, frets in enumerate(measures):
         x0 = STRIP_MARGIN + index * measure_width
         if numbers:
-            # 字高约 14 像素，和 1080p 视频里的小节号差不多。
+            # Text height is ~14 px, matching measure numbers in 1080p videos.
             cv2.putText(
                 strip, str(first_number + index), (x0 + 4, ys[0] - 9),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.65, (110, 110, 110), 1, cv2.LINE_AA,
@@ -47,7 +47,7 @@ def draw_tab_strip(
 
 
 def band_frame(strip: np.ndarray, offset: int, *, size: tuple[int, int] = (640, 360), band_y: int = 110) -> np.ndarray:
-    """把谱条的一段贴在彩色渐变背景上，模拟横滚谱带。返回 RGB。"""
+    """Paste a slice of the strip onto a colored gradient background to simulate a scrolling band. Returns RGB."""
     width, height = size
     gradient = np.linspace(40, 200, width, dtype=np.float32)
     frame = np.zeros((height, width, 3), np.uint8)

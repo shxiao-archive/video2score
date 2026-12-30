@@ -1,5 +1,6 @@
-"""历史作业：列表、详情（含识别摘要）、改曲名、文件、有问题的小节、打开文件夹、删除（移到回收站）、
-清理视频下载缓存、清空回收站。"""
+"""Job history: listing, details (with recognition summary), renaming, artifacts,
+flagged measures, opening folders, deletion (move to trash), clearing video download caches,
+and emptying trash."""
 
 from __future__ import annotations
 
@@ -18,10 +19,10 @@ from video2score.issues import normalize_entry
 from video2score.jobs import load_manifest, replace_text, save_manifest
 from video2score.paths import JOBS_DIR, TRASH_DIR, UPLOADS_DIR
 
-# 作业目录名：年月日-时分秒-4 位十六进制。jobs/ 下以 _ 开头的是测试集、回收站这类，不是作业。
+# Job directory name: YYYYMMDD-HHMMSS-4 hex chars. Directories under jobs/ starting with _ (test sets, trash, etc.) are not jobs.
 _JOB_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{4}")
 
-# manifest 里的产物，按界面上的顺序；(名称, 下载时文件名的后缀)。
+# Manifest artifacts in UI display order: (label, download filename suffix).
 FILES = {
     "engraved_pdf": ("排版 PDF", ".pdf"),
     "pdf": ("截图谱 PDF", "（截图谱）.pdf"),
@@ -44,9 +45,11 @@ def job_dir(job_id: str) -> Path:
 
 
 def list_jobs() -> list[dict[str, Any]]:
-    """所有作业，新的在前。本程序正在跑的不列（进度在"进行中"里）；别的 running 是跑到一半被杀的，列出来能删。
+    """All jobs, newest first. Jobs running in this process are excluded (shown under "In Progress");
+    other running jobs were interrupted mid-run and are listed so they can be deleted.
 
-    shortcut: 只认本进程的 pid，命令行正在跑的作业这里也显示"没跑完"，要两边同时用再改成查进程是否活着。
+    shortcut: Only checks the current process PID, so jobs running from the CLI also appear as "unfinished";
+    if concurrent CLI + web UI usage is needed later, check whether the PID is still alive instead.
     """
     if not JOBS_DIR.is_dir():
         return []
@@ -59,7 +62,7 @@ def list_jobs() -> list[dict[str, Any]]:
             if manifest.get("status") == "running" and manifest.get("pid") == os.getpid():
                 continue
             found.append(summary(path, manifest))
-        except Exception:  # 坏掉的 manifest 不影响别的作业
+        except Exception:  # A corrupted manifest must not break listing other jobs
             continue
     return found
 
@@ -89,7 +92,7 @@ def summary(path: Path, manifest: dict[str, Any]) -> dict[str, Any]:
         "issues": sum(not item["minor"] and not item["checked"] for item in issues(path)),
         "files": files,
         "can_export": (path / "score.musicxml").is_file(),
-        "reread": reread_problem(path, manifest),  # None：能重新识别；否则是不能的原因
+        "reread": reread_problem(path, manifest),  # None if re-recognition is available; otherwise the reason it is not
         "can_retry": manifest.get("status") in ("failed", "running"),
         "cache": _size(cache_dir(path, manifest)),
     }
@@ -107,7 +110,7 @@ def detail(job_id: str) -> dict[str, Any]:
 
 
 def reread_problem(path: Path, manifest: dict[str, Any]) -> str | None:
-    """不能重新识别的原因；能就 None。重新识别只读存下的小节图（矢量谱读 score.pdf），不重跑视频。"""
+    """Reason re-recognition cannot run, or None if it can. Re-recognition reads saved measure images (or score.pdf for vector scores) without reprocessing the video."""
     if manifest.get("status") not in _DONE:
         return "这首没转完，请用“重试”。"
     if "tab" not in (manifest.get("notation") or ""):
@@ -124,7 +127,7 @@ _ALTER = {-1: "♭", 1: "♯"}
 
 
 def score_summary(path: Path, manifest: dict[str, Any]) -> list[list[str]]:
-    """详情里的识别摘要：[(名称, 内容)]，按 score.musicxml 读；旧作业、只有截图谱的作业只给 manifest 里有的。"""
+    """Recognition summary for job details: [(label, value)] read from score.musicxml; legacy or bitmap-only jobs fall back to manifest fields."""
     rows: list[list[str]] = []
     instrument = {"bass": "贝斯", "guitar": "吉他"}.get(manifest.get("instrument") or "")
     xml = path / "score.musicxml"
@@ -149,7 +152,7 @@ def score_summary(path: Path, manifest: dict[str, Any]) -> list[list[str]]:
         rows.append(["乐器", instrument])
     if strings:
         rows.append(["调弦", " ".join(step + _ALTER.get(alter, "") for _line, step, alter, _octave in strings) + f"（{len(strings)} 弦）"])
-    # 第 2 行 TAB 的调号、拍号（number="2"）是重复的。
+    # Key and time signatures on the second staff (TAB, number="2") are duplicates.
     keys = _distinct(int(item.findtext("fifths") or 0) for item in root.iter("key") if item.get("number") in (None, "1"))
     if keys:
         rows.append(["调号", " → ".join("无升降号" if fifths == 0 else f"{abs(fifths)} 个{'升' if fifths > 0 else '降'}号" for fifths in keys)])
@@ -168,8 +171,8 @@ def _distinct(values: Any) -> list[Any]:
 
 
 def rename(job_id: str, title: str, artist: str) -> dict[str, Any]:
-    """改曲名、原唱：存进 manifest（score_info 优先用），并改 score.musicxml 的抬头（以后导出的 GP、排版 PDF 跟着变）。
-    曲名空着就恢复成按视频信息自动取的。"""
+    """Rename title and artist: store in manifest (preferred by score_info) and update the score.musicxml header so future GP and engraved PDF exports follow.
+    An empty title resets to the title inferred from video metadata."""
     title, artist = title.strip(), artist.strip()
     if len(title) > 200 or len(artist) > 200:
         raise ValueError("曲名、原唱都不能超过 200 个字。")
@@ -185,12 +188,12 @@ def rename(job_id: str, title: str, artist: str) -> dict[str, Any]:
         from video2score.run import score_info
 
         _retitle(xml, *score_info(manifest)[:2])
-    save_manifest(path, manifest, strict=manifest.get("status") != "running")  # 没跑完的也能改名
+    save_manifest(path, manifest, strict=manifest.get("status") != "running")  # Allow renaming unfinished jobs as well
     return summary(path, manifest)
 
 
 def _retitle(xml: Path, title: str, artist: str) -> None:
-    """只换 MusicXML 的 work-title 和 composer，别的原样（GP 的处理指令、声明和 DOCTYPE 都留着）。"""
+    """Update only work-title and composer in MusicXML, leaving everything else intact (including GP processing instructions, XML declaration, and DOCTYPE)."""
     from video2score.refxml import parse_musicxml
 
     text = xml.read_text(encoding="utf-8")
@@ -227,8 +230,9 @@ _REVIEW_FILE = "review_state.json"
 
 
 def _review_key(entry: dict[str, Any]) -> str:
-    """稳定的核对勾选键：按小节图路径（或全曲位置）+ 提醒类别组合，不按会变的小节号；出现新类别提醒时自动回到未核对。
-    没有时间的整首提醒带上文字：同一类可以有好几条（缺第 3 小节、缺第 9 小节）。"""
+    """Stable review checkbox key: based on the measure image path (or song-level position) plus the set of issue codes,
+    rather than mutable measure numbers; if a new issue category appears, it automatically resets to unchecked.
+    Song-level alerts without timestamps include the text so multiple alerts of the same type (e.g., missing bar 3 vs. bar 9) stay distinct."""
     codes = ",".join(sorted({str(item.get("code") or "other") for item in entry.get("items") or []}))
     if entry.get("scope") == "song" or entry.get("number") is None:
         sec = entry.get("seconds")
@@ -265,7 +269,7 @@ def set_reviewed(job_id: str, key: str, checked: bool) -> dict[str, Any]:
 
 
 def set_tempo_override(job_id: str, tempo: int) -> int:
-    """保存手动修正的速度（只用于原谱未印速度、由程序估算的情况）；重新识别时沿用。"""
+    """Save a manual tempo override (used when the original score has no printed tempo and it was estimated); preserved across re-recognition."""
     if not isinstance(tempo, int) or isinstance(tempo, bool) or not 20 <= tempo <= 320:
         raise ValueError("速度请填 20 到 320 之间的整数。")
     path = job_dir(job_id)
@@ -276,7 +280,7 @@ def set_tempo_override(job_id: str, tempo: int) -> int:
 
 
 def _attach_neighbors(path: Path, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """给带小节图的提醒补上前后相邻小节的图路径和号，方便界面一眼看出丢格或串格。"""
+    """Attach adjacent previous/next measure image paths and numbers to measure-level alerts so missing or shifted bars are easy to spot in the UI."""
     lib_path = path / "measures.json"
     if not lib_path.is_file():
         return items
@@ -303,10 +307,10 @@ def _attach_neighbors(path: Path, items: list[dict[str, Any]]) -> list[dict[str,
 
 
 def issues(path: Path) -> list[dict[str, Any]]:
-    """有问题的小节：tab_issues.json（带小节图与结构化字段）；旧作业缺少字段或只有 tab_issues.txt 时自动补齐。"""
+    """Flagged measures from tab_issues.json (with measure images and structured fields); fills in missing fields or falls back to tab_issues.txt for legacy jobs."""
     try:
         found = json.loads((path / "tab_issues.json").read_text(encoding="utf-8"))
-    except (FileNotFoundError, ValueError):  # 旧作业没有；写坏了的也退回读 txt，别让整首从列表里消失
+    except (FileNotFoundError, ValueError):  # Missing in legacy jobs; fall back to txt if corrupted so the job still appears in the list
         text = path / "tab_issues.txt"
         if not text.is_file():
             return []
@@ -323,7 +327,7 @@ def issues(path: Path) -> list[dict[str, Any]]:
 
 
 def job_file(job_id: str, relative: str) -> Path:
-    """作业目录里的一个文件；不许跳出作业目录。"""
+    """Resolve a file inside the job directory without allowing path traversal outside it."""
     root = job_dir(job_id).resolve()
     path = (root / relative).resolve()
     if root not in path.parents or not path.is_file():
@@ -332,7 +336,7 @@ def job_file(job_id: str, relative: str) -> Path:
 
 
 def download_name(job_id: str, key: str) -> str:
-    """下载时的文件名：曲名加后缀（去掉文件名里不能用的字符）。"""
+    """Build the download filename: score title plus suffix (stripping invalid filename characters)."""
     from video2score.run import score_info
 
     title = score_info(load_manifest(job_dir(job_id)))[0]
@@ -343,7 +347,7 @@ def download_name(job_id: str, key: str) -> str:
 def open_folder(job_id: str) -> None:
     path = job_dir(job_id)
     if sys.platform == "win32":
-        os.startfile(path)  # noqa: S606 —— 打开资源管理器
+        os.startfile(path)  # noqa: S606 -- open in File Explorer
     elif sys.platform == "darwin":
         subprocess.Popen(["open", str(path)])
     else:
@@ -351,7 +355,7 @@ def open_folder(job_id: str) -> None:
 
 
 def _own_upload(path: Path) -> Path | None:
-    """只有这个作业在用的上传视频；别的作业也在用（或者看不清）就返回 None。"""
+    """Return the uploaded video used exclusively by this job, or None if another job also references it (or cannot be inspected)."""
     source = load_manifest(path)["source"]
     video = Path(source["ref"])
     if source["type"] != "local" or video.parent.resolve() != UPLOADS_DIR.resolve() or not video.is_file():
@@ -368,7 +372,7 @@ def _own_upload(path: Path) -> Path | None:
 
 
 def remove(job_id: str, move_upload: bool = False) -> Path:
-    """删除作业：整个目录移到回收站（trash/），需要时可以拿回来。move_upload：拖进来的视频没别人用，也一起移过去。"""
+    """Delete a job by moving its directory to trash/ so it can be recovered if needed. If move_upload is True, also move an unshared uploaded video."""
     path = job_dir(job_id)
     upload = _own_upload(path) if move_upload else None
     target = _to_trash(path, path.name)
@@ -376,20 +380,20 @@ def remove(job_id: str, move_upload: bool = False) -> Path:
         (target / "upload").mkdir()
         try:
             upload.rename(target / "upload" / upload.name)
-        except OSError:  # 视频正开着：留在 uploads/，作业照样删
+        except OSError:  # Video is currently open: leave it in uploads/ and still delete the job
             (target / "upload").rmdir()
     return target
 
 
 def _to_trash(path: Path, name: str) -> Path:
-    """移进回收站，重名的加 -1、-2……"""
+    """Move path into trash/, appending -1, -2, ... on name collisions."""
     TRASH_DIR.mkdir(parents=True, exist_ok=True)
     target = TRASH_DIR / name
     suffix = 1
     while target.exists():
         target = TRASH_DIR / f"{name}-{suffix}"
         suffix += 1
-    # 整个改名，不用 shutil.move：里面有文件正开着时它会改成复制再删，删到一半停下。
+    # Rename atomically instead of shutil.move: if a file inside is open, shutil.move copies then fails halfway through deleting.
     try:
         path.rename(target)
     except PermissionError as exc:
@@ -398,8 +402,8 @@ def _to_trash(path: Path, name: str) -> Path:
 
 
 def cache_dir(path: Path, manifest: dict[str, Any]) -> Path | None:
-    """作业下载下来的视频（download/）：只在抓帧时用，转完（小节图存好了）就用不着了，重新识别、导出都不读它。
-    本地视频不复制进作业，没有这个文件夹；没转完的留着。"""
+    """Downloaded video directory (download/): only needed during frame capture; unused once measure images are saved (re-recognition and export do not read it).
+    Local videos are not copied into the job and have no download/ folder; unfinished jobs keep theirs."""
     folder = path / "download"
     if manifest["source"]["type"] == "local" or manifest.get("status") not in _DONE or folder.is_symlink() or not folder.is_dir():
         return None
@@ -407,8 +411,8 @@ def cache_dir(path: Path, manifest: dict[str, Any]) -> Path | None:
 
 
 def clear_cache(busy: set[str] | frozenset[str] = frozenset()) -> int:
-    """把转完的作业里下载的视频移进回收站（trash/<作业号>-download），返回移了多少字节；清空回收站才真腾出空间。
-    busy 里的作业（有任务在做）跳过。"""
+    """Move downloaded video caches of completed jobs to trash/<job_id>-download and return total bytes moved; space is reclaimed when trash is emptied.
+    Jobs in busy (currently active) are skipped."""
     moved = 0
     if not JOBS_DIR.is_dir():
         return 0
@@ -431,7 +435,7 @@ def _size(folder: Path | None) -> int:
 
 
 def empty_trash() -> int:
-    """真删回收站里的东西，返回腾出了多少字节。"""
+    """Permanently delete everything in trash/ and return the number of bytes freed."""
     if not TRASH_DIR.is_dir():
         return 0
     freed = 0

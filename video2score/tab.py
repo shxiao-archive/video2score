@@ -1,7 +1,9 @@
-"""读 TAB：压在弦线上的品位数字 → (弦, 品, 横坐标)，再按横坐标合成同时发声的一组。
+"""Read TAB: extract fret numbers seated on string lines -> (string, fret, x),
+then group simultaneous notes by x-coordinate into onsets.
 
-输入是小节库里清洗后的小节图（白底黑字）和 measures.json 里的谱线位置。
-弦从上往下数：第 1 弦是最上面那条线（音最高）。
+Input is a cleaned measure image (black ink on white background) from the
+measure bank together with staff line positions from measures.json.
+Strings are numbered top-to-bottom: string 1 is the top line (highest pitch).
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ import numpy as np
 from video2score.numbers import _DIGIT_BANKS, _fit_glyph, _glyph_corr, corr_all
 from video2score.ocr import _font_paths, fit_gray
 
-# 下面这些名字搬到了子模块；这里照样导出，原来的导入路径都还能用。
+# These symbols moved to submodules; re-export them here so existing import paths keep working.
 from video2score.tab_glyph import (  # noqa: F401
     _CLEAR_MARGIN, _EXTRA, _TWIN, MIN_MARGIN, MIN_SCORE, _Glyph, Bank, FretNote, Onset, TabStaff,
     _chamfer_decide, _circle_digit, _claim, _cluster, _columns, _digit_scores, _distinct, _end_height, _glyph_region, _glyphs, _keep_brackets,
@@ -37,7 +39,7 @@ from video2score.tab_marks import (  # noqa: F401
 
 
 def tab_staff(record: dict) -> TabStaff | None:
-    """从 measures.json 的一条记录里取出 TAB 那组谱线（4、5、6 或 7 条中非五线谱的那组）。"""
+    """Extract the TAB staff lines (the non-standard-notation group of 4, 5, 6, or 7 lines) from a measures.json record."""
     top = float(record["staff_top"])
     lines = [top + float(value) for value in record["lines"]]
     start = 0
@@ -45,7 +47,8 @@ def tab_staff(record: dict) -> TabStaff | None:
         count = int(item[0])
         group = lines[start : start + count]
         start += count
-        # layout 里标了类型就按标记（五弦 TAB 也是 5 条线）；旧作业没标，4、6、7 条的是 TAB。
+        # Use the explicit type tag in layout when present (5-string TAB also has 5 lines);
+        # legacy jobs omit it, so treat 4-, 6-, or 7-line groups as TAB.
         is_tab = item[2] == "tab" if len(item) > 2 else count in (4, 6, 7)
         if is_tab and count >= 4:
             return TabStaff(lines=tuple(group), spacing=(group[-1] - group[0]) / (count - 1))
@@ -53,11 +56,13 @@ def tab_staff(record: dict) -> TabStaff | None:
 
 
 def _digit_height(found: list[int], spacing: float) -> float:
-    """这一小节的字高。只看够高的块：被弦线切成两半的斜线、碎块很多时，全体的中位数会被拉低。"""
+    """Estimate digit height for this measure using only tall components; many split slashes or fragments would otherwise pull the median down."""
     heights = np.array(found, float)
     heights = heights[heights >= 0.6 * np.percentile(heights, 90)]
-    # 半截斜线能到七成字高，数字少的小节里会把中位数拉低，正常的 1 显得偏高、当成括号：够八成的占一半以上、
-    # 又一样高（是数字，不是一两个背景高块），就只看它们。
+    # Half-slashes can reach ~70% of digit height and pull down the median in sparse measures,
+    # making normal '1' glyphs look overly tall and get mistaken for parentheses. If at least half
+    # of the components reach 80% height and share a uniform height (digits rather than stray tall
+    # background blobs), restrict to those.
     full = heights[heights >= 0.8 * np.percentile(heights, 90)]
     if 2 <= full.size < heights.size <= 2 * full.size and full.max() <= min(1.15 * full.min(), 1.25 * spacing):
         heights = full
@@ -70,27 +75,28 @@ def read_frets(
     bank: Bank | None = None,
     bars: tuple[int, int] | None = None,
 ) -> list[FretNote]:
-    """找出压在弦线上的数字。image 是白底黑字的灰度小节图，bars 是左右小节线的横坐标。"""
+    """Detect fret numbers on string lines. `image` is a grayscale black-on-white measure image; `bars` holds left/right barline x-coordinates."""
     bank = bank or tab_bank()
     spacing = staff.spacing
     region, lines, size = _glyph_region(image, staff)
     glyphs = _glyphs(region, lines, spacing, size)
     if bars is not None:
-        # 小节线抹掉后在弦线之间留下的小竖截，紧贴着小节线，会被认成 1。
+        # Short vertical stubs left between string lines after erasing barlines hug the barline and get misread as '1'.
         reach = 0.35 * spacing
         glyphs = [
             glyph
             for glyph in glyphs
-            # 紧贴着小节线的斜线（滑入小节头一个音）留着。
+            # Keep slashes right next to the barline (slide-in to the first note of the measure).
             if not any(glyph.x0 - reach <= bar <= glyph.x1 + reach for bar in bars) or (glyph.width >= 0.3 * spacing and _single_stroke(glyph) and _slash_direction(glyph))
         ]
     if not glyphs:
         return []
-    # 断成两截的斜线先拼回去再量字高：音少的小节里几截斜线会把字高拉低一截。
+    # Rejoin split slash halves before measuring digit height, otherwise slash fragments pull the height down in sparse measures.
     tall = float(np.percentile([glyph.height for glyph in glyphs], 90))
     rows = [_join_slash(sorted((glyph for glyph in glyphs if glyph.string == string), key=lambda glyph: glyph.x0), tall) for string in range(staff.strings)]
     heights = [glyph.height for glyph in glyphs if not 0 <= glyph.string < staff.strings] + [glyph.height for row in rows for glyph in row]
-    # 比弦距高出三成以上的不是字（休止符、弧线被弦线切下的一截），字少的小节里会把字高拉高：有一个字那么高的块就只看它们。
+    # Components >30% taller than the string spacing are non-digits (rests, slur fragments cut by string lines)
+    # and would inflate digit height in sparse measures; prefer components close to a single glyph height when present.
     typical = _digit_height([height for height in heights if 0.6 * size <= height <= 1.3 * size] or heights, size)
     notes: list[FretNote] = []
     for string, row in enumerate(rows):
@@ -98,44 +104,54 @@ def read_frets(
         lone: list[tuple[_Glyph, str]] = []
         for group in _groups(row, typical, region, lines[string], bool(staff.size)):
             read = _read_group(group, region, string, bank, typical)
-            # 没有数字、只有一两块方向一致的斜笔（斜线常被弦线切成上下两半）：一道单独的斜线。
+            # No digits read, only 1–2 consistently sloped strokes (slashes are often split into upper/lower halves by a string line): a standalone slash.
             slashes = [_lone_slash(glyph, region, bank, typical) for glyph in group] if not read and len(group) <= 2 else []
             if slashes and slashes[0] is not None and all(slash == slashes[0] for slash in slashes):
                 box = _Glyph(min(g.x0 for g in group), min(g.y0 for g in group), max(g.x1 for g in group), max(g.y1 for g in group), np.zeros((1, 1), bool), string)
                 lone.append((box, slashes[0]))
             found.extend(read)
         _attach_slashes(found, lone, typical)
-        # 斜线后面的音分在另一组里（隔得稍远）：离斜线不到 1.2 个字宽，也算两个音之间的斜线。
+        # Note after a slash fell into the next group (slightly wider gap): if within 1.2 glyph widths of the slash, treat as a between-note slide.
         ordered = sorted(found, key=lambda note: note.x)
         for first, second in zip(ordered, ordered[1:]):
             if first.slide and not first.slide_next and first.slide_x is not None and second.left - first.slide_x <= 1.2 * typical:
                 first.slide_next = True
             elif first.slide is None and second.slide_in is not None and second.left - first.right <= 2.0 * typical:
-                # 斜线和后一个数字分在了一组（只看间距，和前一个数字隔得稍远一点就这样）：夹在两个挨着的音中间，是两音之间的。
+                # The slash grouped with the following digit (slightly farther from the preceding digit): wedged between two adjacent notes, so it connects them.
                 first.slide, first.slide_x, first.slide_next = second.slide_in, (first.right + second.left) / 2.0, True
                 second.slide_in = None
             elif not first.slide_next:
-                # 前一个音已经挂了斜线也看：很平的长斜线只截到左边一截，会被当成滑出；只截到右边一截，会被当成后一个音滑入。
+                # Check even if the first note already has a slash: a very flat long slash can have only its left end captured (looking like slide-out)
+                # or only its right end captured (looking like slide-in on the next note).
                 _between_slide(image, staff, first, second)
                 if first.slide_next:
                     second.slide_in = None
-        # 这根弦上最后一个音后面一直伸到小节线的斜线：连奏滑音连到下一小节（斜线贴着弦线，找字块时被当成弦线抹掉了）。
-        # 已经挂了斜线的也看：长斜线只截到左边一截，会被当成滑出。小节线前两个线距里也是斜线才算伸过去的；闷音后面的是刮弦的波浪线。
+        # Slash extending from the last note on this string all the way to the barline: legato slide into the next measure
+        # (close to the string line, so glyph extraction erased it as part of the string).
+        # Check even if a slash is already attached (a long slash may only have its left stub detected as a slide-out).
+        # Require a slash within 2 spacings before the barline; wavy marks after a dead note are pick scrapes, not slides.
         if ordered and bars is not None and (
             ordered[-1].slide is None
             or (not ordered[-1].legato and not ordered[-1].dead and _flat_slash(image, staff, ordered[-1].string, int(bars[-1] - 2 * spacing), bars[-1] - 2) is not None)
         ):
             _exit_slide(image, staff, ordered[-1], bars[-1])
-        # 印在 TAB 里的四分休止、符干头和大字差不多高，会被勉强认成 1 或 7（0.6 出头）；大字的真 1、7 都在 0.8 以上。
+        # Quarter rests and stem tips printed inside TAB are similar in height to large digits and weakly match '1' or '7' (~0.6);
+        # true large '1' and '7' digits score above 0.8.
         notes.extend(note for note in found if not (staff.size and note.fret in (1, 7) and note.score < 0.7))
     return sorted(notes, key=lambda note: (note.x, note.string))
 
 
 def _groups(row: list[_Glyph], typical: float, region: np.ndarray, line: float, large: bool = False) -> list[list[_Glyph]]:
-    """同一根弦上左右紧挨着的几个字是一个品位（10、12、17），括号也并进来。
-    等宽字体的 1 很窄、两边留白多，按边量显得隔得远：中心距不到 1.15 个字高、中间又看不到弦线（一个数垫着一整块白底）的也算紧挨着。
-    中心按字身量：2 后面粘着的一截平斜线不算。
-    large：字比弦距大的谱（TabStaff.size），挨着的两个音边上也只隔三四成字高，要中心距不到 0.8 个字高才算一个数（两位数实测 0.6～0.7，挨着的两个音 0.9 以上）。"""
+    """Group horizontally adjacent glyphs on the same string into one fret number (e.g., 10, 12, 17), including parentheses.
+
+    Monospace '1' glyphs are narrow with wide side bearings so edge gaps look large: also merge
+    glyphs whose center distance is under 1.15 glyph heights when no string line is visible between
+    them (a single white-backed fret number). Centers are measured on the digit body, excluding any
+    flat slash stub trailing a '2'.
+    `large`: for scores whose digits exceed string spacing (TabStaff.size), adjacent notes can be
+    only 0.3–0.4 glyph heights apart at the edges, so require center distance < 0.8 glyph heights
+    to merge (two-digit numbers measure 0.6–0.7 vs. >0.9 for separate notes).
+    """
     groups: list[list[_Glyph]] = []
     for glyph in row:
         if groups:
@@ -159,29 +175,30 @@ def _read_group(
     bank: Bank,
     typical: float | None = None,
 ) -> list[FretNote]:
-    """一组挨着的字：逐个认，在滑音斜线处拆成前后两个音，去掉括号。
+    """Recognize a group of adjacent glyphs, split into notes at slide slashes, and strip parentheses.
 
-    认不出的字、字母（TAB 谱号）会让它所在的那一段作废，不影响斜线另一边。
+    Unrecognized glyphs or letters (e.g. the TAB clef) invalidate only their own segment,
+    without affecting notes on the other side of a slash.
     """
     read: list[tuple[_Glyph, str | None, float, np.ndarray]] = []
-    # 搭着弧线的数字：弧线往右伸是 "start"（从它开始击弦、勾弦），往左伸是 "stop"。
+    # Digits touching a slur/tie arc: extending right -> "start" (H/P onset), extending left -> "stop".
     arcs: dict[int, str] = {}
-    joined: set[float] = set()  # 夹在两个数字中间的斜线（中心横坐标）
+    joined: set[float] = set()  # Center x of slashes wedged between two digits.
     for glyph in group:
-        # 一两像素宽的细条（斜线、弦线抹剩的边）不是字，也不能把 "11" 隔成两个 "1"。
+        # 1–2 px slivers (slashes, leftover string-line edges) are not glyphs and must not split "11" into two "1"s.
         if typical and glyph.width < 0.15 * typical:
             continue
-        # 已经拼进前一个数字里的碎块。
+        # Fragment already merged into the previous digit.
         if read and read[-1][0].x0 <= glyph.x0 and glyph.x1 <= read[-1][0].x1 and glyph is not read[-1][0]:
             continue
-        # 左右大半落在同组另一个更宽的块里的小块，是那个字（X、0）被切下来的一笔，不是斜线，也不单独算字。
+        # A narrow piece mostly overlapping a wider glyph in the same group is a detached stroke of that glyph (e.g. X, 0), not a slash or separate digit.
         if any(
             other is not glyph and other.width > glyph.width and min(glyph.x1, other.x1) - max(glyph.x0, other.x0) >= 0.6 * glyph.width
             for other in group
         ):
             continue
-        # 夹在两个数字中间、比数字矮一大截的短斜线是滑音（GP 画得很短，常被认成 7）。
-        # 隔得远的两个音之间的斜线又长又平：宽过高的一笔，不管多长都不是数字。
+        # A short slash much shorter than digits wedged between two digits is a slide (Guitar Pro draws them very short, often misread as '7').
+        # A slash between distant notes is long and flat: any single stroke wider than it is tall is not a digit.
         flat = typical and 0.4 * typical <= glyph.height < min(typical, glyph.width / 1.3) and _single_stroke(glyph)
         slash = _slash_direction(glyph) if typical and (flat or (glyph.height < 0.7 * typical and glyph.width < 1.6 * typical)) else None
         if slash is not None:
@@ -192,31 +209,31 @@ def _read_group(
         if whole is not None:
             whole_label, whole_score, whole_canvas = _read_glyph(whole, region, bank)
             if whole_label is not None and whole_label.isdigit() and whole_score >= 0.75 and whole_score > score:
-                # 前面已经单独读过的左半截并进来了。
+                # Remove left-half fragments that were already read separately and are now merged in.
                 while read and whole.x0 <= read[-1][0].x0 and read[-1][0].x1 <= whole.x1:
                     read.pop()
                 read.append((whole, whole_label, whole_score, whole_canvas))
                 continue
-        # 被弦线穿过的半截斜线也像 X：没把握、又看不出两道交叉斜笔的不算 X。
+        # A half-slash crossed by a string line can resemble 'X'; reject low-confidence 'X' without two crossing diagonals.
         if label in ("x", "X") and score < 0.7 and not _looks_like_x(glyph):
             label = None
-        # 整首自适应的 7 模板只剩一道斜笔时，斜线也会被很有把握地认成 7：7 顶上有一道横，斜线没有。
+        # When a song-adapted '7' template degrades to a single diagonal, slashes can match '7' with high confidence: real '7' has a top bar, a slash does not.
         if label == "7" and typical and glyph.height < 1.15 * typical and not _top_bar(glyph):
             slash = _slash_direction(glyph) if _single_stroke(glyph) else None
             if slash is not None:
                 read.append((glyph, slash, 0.0, np.zeros((20, 12), np.float32)))
                 continue
-        # 斜线和旁边的数字粘成了一块（"6\\"、"/1"）：整块看也像一道斜线，先看切不切得出一个完整的数字，不然这一位就丢了。
+        # A slash fused with an adjacent digit ("6\\", "/1") can look like a single slash as a whole; try splitting out a full digit first so the note is not lost.
         if typical and glyph.width > 0.7 * typical and glyph.height <= 1.2 * typical and (label is None or score < 0.7) and not _looks_like_x(glyph):
             pair = _split_slash(glyph, region, bank, 0.85 * typical)
             if pair is not None:
-                # 斜线贴着后面的数字、前面紧挨着又有一个数字（"6/10"）：两音之间的滑音，不是前一个音滑出。
+                # Slash attached to the following digit while immediately preceded by another digit ("6/10"): between-note slide, not a slide-out.
                 if pair[0][1] in ("/", "\\") and read and (read[-1][1] or "").isdigit():
                     joined.add((pair[0][0].x0 + pair[0][0].x1) / 2.0)
                 read.extend(pair)
                 continue
-        # 滑出的斜线（数字后面拖着的"\\"、"/"）和数字差不多高。认不成有把握的数字、又像斜线，就是它。
-        # 闷音的 X 也是斜笔，认成 X 的不算。
+        # Slide-out slashes trailing a digit ("\\", "/") are about digit height; if it is not a confident digit and looks like a slash, treat it as one.
+        # Dead-note 'X' also consists of diagonal strokes, so skip glyphs recognized as 'X'.
         if typical and glyph.height < 1.15 * typical and glyph.width < 1.6 * typical and label not in ("x", "X") and (label is None or score < 0.7):
             slash = _slash_direction(glyph) if _single_stroke(glyph) or _thick_stroke(glyph, typical) and not _top_bar(glyph) else None
             if slash is not None:
@@ -225,34 +242,37 @@ def _read_group(
         if label is None and glyph.trimmed is not None and glyph.trimmed is not glyph and glyph.trimmed.height >= 0.5 * typical:
             label, score, canvas = _read_glyph(glyph.trimmed, region, bank)
         if (label is None or label.isdigit() and score < 0.75) and typical and glyph.height > 1.25 * typical:
-            # 击勾弦的弧线从上面搭在数字上，连成一个高块：只留下面一个字高再认。已经勉强认成数字的，要认得准得多才换。
+            # H/P slur arc touches a digit from above, merging into a tall blob: keep only the lower digit-height slice and re-read.
+            # If the whole blob already weakly matched a digit, require a much stronger score before replacing it.
             cut = _below_arc(glyph, typical)
             if cut is not None:
                 cut_label, cut_score, cut_canvas = _read_glyph(cut, region, bank)
                 if cut_label is not None and cut_label.isdigit() and (label is None or cut_score >= max(0.85, score + 0.1)):
-                    # 切出来的数字都读不太准，多半是压着背景的碎块，上面那截不当弧线；整块就认得出的只是蹭到弧线的一头，看不出往哪边伸。
+                    # If the cut digit itself scores poorly, it is likely background clutter rather than a real arc;
+                    # if the whole blob already matched a digit, it only grazed an arc tip so the arc direction is unreliable.
                     if label is None and cut_score >= 0.7:
                         arcs[id(cut)] = _arc_side(glyph, cut)
                     glyph, label, score, canvas = cut, cut_label, cut_score, cut_canvas
-        # 整块有半个高那么宽：括号和 1 都没这么宽（弧线的一头断开挂在 4 的脚下，整块会认成 1）。
+        # Blob is wider than half its height: neither parentheses nor '1' are that wide (a detached arc end below '4' can otherwise read as '1').
         wide = glyph.width > 0.5 * glyph.height
         if label in ("(", ")", "1") and typical and (wide or glyph.height >= 1.15 * typical):
-            # 两位数的 1 压着下面那根弦的斜线，隔一两行空白拼成了一个高块，会被当成括号：最大的一块墨自己就是很准的数字，用它。
+            # A '1' in a two-digit number overlapping a slash on the string below can fuse across 1–2 blank rows into a tall blob misread as a parenthesis;
+            # if the largest ink component is itself a confident digit, use it.
             main = _largest_part(glyph)
             if main is not None and (0.7 if wide else 0.85) * typical <= main.height < 0.85 * glyph.height:
                 main_label, main_score, main_canvas = _read_glyph(main, region, bank)
                 if main_label is not None and main_label.isdigit() and main_score >= (0.7 if wide and main_label != "1" else 0.85):
                     glyph, label, score, canvas = main, main_label, main_score, main_canvas
         if label in ("(", ")", "1") and typical and glyph.height > 1.5 * typical:
-            # 括号只比数字高三成左右。高出一半以上的是 "1" 和挂在下面的弧线（延音、sl.）、弦线残段连成的一块，
-            # 模板认成括号或 1（后面又会被当成淡的括号）：只留上面一个字高再认，认成有把握的数字才换。
+            # Parentheses are only ~30% taller than digits; blobs >1.5x digit height are a '1' fused with a lower arc (tie, sl.) or string stub,
+            # which templates misread as a parenthesis or '1' (later promoted to a faint parenthesis). Keep the top digit-height slice if it reads cleanly.
             cut = _below_arc(glyph, typical, upper=True)
             if cut is not None:
                 cut_label, cut_score, cut_canvas = _read_glyph(cut, region, bank)
                 if cut_label is not None and cut_label.isdigit() and cut_score >= 0.7:
                     glyph, label, score, canvas = cut, cut_label, cut_score, cut_canvas
         if label is None and typical and glyph.width > 0.9 * typical:
-            # 斜线和数字粘成了一块（"\2"、"5/"）：竖着切开，一半是斜线、一半认得出数字就拆成两块。
+            # Slash fused with a digit ("\2", "5/"): split vertically if one half is a slash and the other reads as a digit.
             pair = _split_slash(glyph, region, bank)
             if pair is not None:
                 read.extend(pair)
@@ -261,8 +281,9 @@ def _read_group(
             if cut_digit is not None:
                 read.append(cut_digit)
                 continue
-            # 斜线斜穿过后面那个数字（"(5)\2"）：切不出认得的数字，但紧跟在一个音后面、左半截是完整的一道斜线，
-            # 斜线记到前一个音上；剩下的当认不出的块（五线谱上有音时按符头补）。
+            # Slash cutting diagonally through the following digit ("(5)\2"): cannot isolate a readable digit,
+            # but immediately after a note with a full slash on its left half, attach the slash to the previous note
+            # and leave the remainder unreadable (to be filled from the standard staff notehead if present).
             previous = read[-1][1] if read else None
             prefix = _slash_prefix(glyph, typical) if previous is not None and (previous.isdigit() or previous == ")") else None
             if prefix is not None:
@@ -275,63 +296,63 @@ def _read_group(
             if body_label is not None and body_label.isdigit() and body_score >= 0.7:
                 glyph, label, score, canvas = body, body_label, body_score, body_canvas
         if label is None and _looks_like_x(glyph):
-            # 闷音的 X 被弦线穿过、笔画粗细不一，模板对不上，看形状：两道斜笔交叉。
+            # Dead-note 'X' crossed by a string line varies in stroke thickness and fails templates; detect by shape (two crossing diagonals).
             label, score = "X", 0.6
         if label is None and typical and glyph.width > 1.1 * typical:
             crossed = _x_beside(glyph, region, bank, typical)
             if crossed is not None:
                 glyph, label, score, canvas = crossed
         if label is None:
-            # 数字和旁边拖出去的滑音线、弦线残段拼成了一块：只取最大的一块连通墨再认。
-            # 不到半个字高的不是数字（右括号被弦线切成两半，剩下的一小截像个 1，"(2)" 会读成 21）。
+            # Digit fused with a trailing slide line or string stub: re-read only the largest connected ink component.
+            # Reject pieces shorter than half a digit height (a split right parenthesis leaves a '1'-like stub that would turn "(2)" into 21).
             main = _largest_part(glyph)
             if main is not None and main.height >= 0.5 * typical:
                 main_label, main_score, main_canvas = _read_glyph(main, region, bank)
-                # 不够高的 "1" 是斜线的半截。
+                # A short '1' is a slash fragment.
                 if main_label is not None and main_label.isdigit() and not (main_label == "1" and main.height < 0.85 * typical):
                     glyph, label, score, canvas = main, main_label, main_score, main_canvas
         if label is None and bank is not tab_bank():
-            # 整首自适应的模板里有和它很像的类、分不开时，退回通用模板再认一次（只出现一两次的字形）。
+            # If the song-adapted bank has an ambiguous near-tie (e.g. a rare glyph), fall back to the generic bank.
             label, score, canvas = _read_glyph(glyph, region, tab_bank())
-        # 没把握的 1、不到八成字高的 7，可能是休止符、弧线、符干被弦线切下的一截。
+        # Low-confidence '1' or short (<80% height) '7' may be a rest, arc, or stem fragment sliced by a string line.
         scrap = typical and score < 0.8 and (label == "1" or label == "7" and glyph.height < 0.8 * typical)
         if label == "7" and _looks_like_rest(glyph) or scrap and _in_symbol(glyph, region, typical):
             label = "rest"
         read.append((glyph, label, score, canvas))
-    # 淡的括号常被认成 1：比一般数字高出一截、又紧挨着数字的 "1"，在数字左边是 "("，右边是 ")"。
-    # 模板也常把左右括号认反：笔画看得出弯向的，按弯向定左右。
+    # Faint parentheses are often misread as '1': a '1' notably taller than normal digits and adjacent to a digit is '(' on the left or ')' on the right.
+    # Templates also frequently swap '(' and ')'; orient them by stroke curvature when detectable.
     if typical:
         brackets = [glyph.height for glyph, label, _score, _canvas in read if label in ("(", ")")]
         for index, (glyph, label, score, canvas) in enumerate(read):
             digits = [read[other][0].height for other in (index - 1, index + 1) if 0 <= other < len(read) and (read[other][1] or "").isdigit()]
-            # 整小节只有一个 "(5)" 时字高是从括号来的：和已认出的那半边括号一样高、又高过旁边的数字，也算。
+            # When a measure only contains a single "(5)", `typical` comes from the parentheses; match the paired parenthesis height above adjacent digits.
             pair = bool(brackets and digits) and glyph.height >= max(0.9 * max(brackets), 1.15 * max(digits))
             tall_one = label == "1" and (glyph.height >= 1.15 * typical or pair)
             if label not in ("(", ")") and not tall_one:
                 continue
             after = read[index + 1][1] if index + 1 < len(read) else None
             before = read[index - 1][1] if index else None
-            # 高 "1" 要挨着数字、括号或认不出的块（括号里的数字常常淡得认不出）才可能是括号。
+            # A tall '1' can only be a parenthesis when next to a digit, parenthesis, or unreadable blob (parenthesized digits are often very faint).
             neighbours = [read[other][1] for other in (index - 1, index + 1) if 0 <= other < len(read)]
             beside = any(item is None or item.isdigit() or item in ("(", ")") for item in neighbours)
             side = _paren_side(glyph, typical) if label != "1" or beside else None
             if side is not None:
                 read[index] = (glyph, side, score, canvas)
             elif label != "1" and len(read) == 1 and glyph.height <= 1.1 * typical and not _in_symbol(glyph, region, typical):
-                # 括号不会单独一个，也比数字高、有弯度：和数字一样高的直竖笔是脚粗的 1。
+                # Parentheses never stand alone and are taller and curved; a straight vertical stroke at digit height is a wide-footed '1'.
                 read[index] = (glyph, "1", score, canvas)
             elif tall_one and after is not None and after.isdigit():
                 read[index] = (glyph, "(", score, canvas)
             elif tall_one and before is not None and before.isdigit():
                 read[index] = (glyph, ")", score, canvas)
-        # 一对括号正好夹着一个认不出的块：括号里只会是品位，放宽门槛按数字重认。
+        # An unreadable blob bracketed by '(' and ')' must be a fret number; re-classify with a relaxed threshold.
         for index in range(1, len(read) - 1):
             glyph, label, score, canvas = read[index]
             if label is None and read[index - 1][1] == "(" and read[index + 1][1] == ")":
                 digit, digit_score, _margin = classify(canvas, bank, narrow=_narrow(glyph))
                 if digit is not None and digit.isdigit() and digit_score >= 0.5:
                     read[index] = (glyph, digit, digit_score, canvas)
-    # 一个数里的数字一样高：比后面那个数字矮两成以上的 "1" 是陡的滑音斜线（装饰音后面的 "4/6"）。
+    # Digits in one number share the same height; a '1' >20% shorter than the following digit is a steep slide slash (e.g. grace-note "4/6").
     for index, (glyph, label, score, canvas) in enumerate(read[:-1]):
         following = read[index + 1]
         if label == "1" and (following[1] or "").isdigit() and glyph.height < 0.8 * following[0].height:
@@ -351,15 +372,15 @@ def _read_group(
         note = _segment_note(segment, string)
         if note is None:
             continue
-        # 斜线在这个音后面：后面还有音就是从它滑到下一个音，没有就是滑出。
+        # Slash following this note: connects to the next note if one follows, otherwise slide-out.
         if slides[index] is not None:
             note.slide, note.slide_x = slides[index]
             note.legato = note.slide_x in joined
         note.arc = next((arcs[id(item[0])] for item in segment if id(item[0]) in arcs), None)
         digits = [item[0] for item in segment if item[1] is not None and item[1].isdigit()]
-        # 括号里的延音不算（括号比数字高，把字高拉高了）；一两个像素宽的细竖条是小节线、弦线的碎段，也不算。
-        # 小一号的字是整个按比例缩小的，高宽比不变（1.4 以上，粗体的 4 只有 1.2：看宽度也缩到六成以下）；
-        # 被弦线、光标削掉一截的普通数字只是变矮，宽度不变。
+        # Exclude parenthesized tied notes (parentheses inflate height) and 1–2 px slivers (barline/string fragments).
+        # True grace-note digits scale down proportionally (aspect ratio >= 1.4, or >= 1.15 with width < 0.6*typical for bold '4');
+        # ordinary digits clipped by a string line or playhead lose height without narrowing.
         note.small = bool(
             typical
             and digits
@@ -378,7 +399,7 @@ def _read_group(
 
 
 def onsets(notes: list[FretNote], spacing: float) -> list[Onset]:
-    """横坐标差不到半个线距、又不在同一根弦上的，是同时发声的和弦。"""
+    """Group notes within half a staff space horizontally on distinct strings into simultaneous chord onsets."""
     groups: list[Onset] = []
     for note in sorted(notes, key=lambda item: item.x):
         if groups:
@@ -394,10 +415,11 @@ def onsets(notes: list[FretNote], spacing: float) -> list[Onset]:
 
 
 def vote_frets(readings: list[list[FretNote]], spacing: float) -> list[FretNote]:
-    """同一小节几帧各读一遍，按位置投票。
+    """Read the same measure across multiple video frames and vote by position.
 
-    同一根弦上横坐标差不到 0.6 个线距的读数算同一个音；一半以上的帧读到它才留下（单帧的缺笔、
-    背景里的碎块只影响一两帧）。品位按置信度加权取票数最多的，括号、滑音按多数。
+    Readings on the same string within 0.6 staff spaces belong to one note; keep a note only if
+    detected in at least half of the frames (filtering single-frame missing strokes and background
+    fragments). Fret value is chosen by confidence-weighted voting; parentheses and slides by majority.
     """
     if len(readings) <= 1:
         return list(readings[0]) if readings else []
@@ -417,7 +439,7 @@ def vote_frets(readings: list[list[FretNote]], spacing: float) -> list[FretNote]
     voted: list[FretNote] = []
     for cluster in clusters:
         frames = {frame for frame, _note in cluster}
-        # 一半以上的帧读到才算。只有两帧、只有一帧读到时，要读得很有把握（背景里的细竖线常在一帧里被认成 1）。
+        # Require at least half of the frames; with only 2 frames and 1 hit, demand high confidence (thin background verticals often read as '1' in one frame).
         if len(frames) * 2 < len(readings):
             continue
         if len(readings) == 2 and len(frames) == 1 and max(note.score for _f, note in cluster) < 0.8:
@@ -462,7 +484,7 @@ def vote_frets(readings: list[list[FretNote]], spacing: float) -> list[FretNote]
                 slide_weak=slide is not None and len(slides) * 2 == len(cluster),
             )
         )
-    # 斜线的位置正落在同一根弦上另一个音的数字上：那是 7 的斜笔被切下来当成了斜线，不是滑音。
+    # If a slash sits directly on another note on the same string, it was a detached diagonal stroke of a '7', not a slide.
     for note in voted:
         if note.slide and note.slide_x is not None and any(
             other is not note and other.string == note.string and abs(other.x - note.slide_x) <= 0.35 * spacing for other in voted
@@ -472,21 +494,22 @@ def vote_frets(readings: list[list[FretNote]], spacing: float) -> list[FretNote]
 
 
 def fill_frets(voted: list[FretNote], extra: list[FretNote], spacing: float, min_score: float = 0.7) -> list[FretNote]:
-    """清洗过的小节图上读到、各帧投票里没有的音补进来（原帧里被背景花纹、光标盖住的数字）。
+    """Fill in notes detected on the cleaned measure image that were missed by multi-frame voting (digits occluded by background art or the playhead in raw frames).
 
-    只补不改：同一根弦 0.6 个线距以内已经有音的不动；清洗图读得不够有把握的不补。
+    Additive only: existing notes within 0.6 staff spaces on the same string are preserved,
+    and low-confidence cleaned-image detections are skipped.
     """
-    # 清洗图上字形大小不准（线重画过），补进来的音不算装饰音。
-    # 它那道斜线的位置上各帧其实读到了一个音：斜线是被读歪的数字，去掉。
+    # Glyph sizes on cleaned images are inaccurate (lines were redrawn), so filled notes are not marked as grace notes.
+    # If the filled note's slash coincides with a voted note on the same string, drop the spurious slash.
     def cleaned(note: FretNote) -> FretNote:
         fake = note.slide_x is not None and any(other.string == note.string and abs(other.x - note.slide_x) <= 0.6 * spacing for other in voted)
         if fake:
             return replace(note, small=False, slide=None, slide_next=False, slide_x=None)
         return replace(note, small=False)
 
-    # 原帧被插画盖住时，背景纹理常被读成一串没把握的 "1"（相关值 0.6 出头），票还能过半；或者两位数被盖掉一位，
-    # 只读出 "10" 里的 "1"。清洗图在同一处读得很有把握（0.85 以上）就信清洗图：投票结果里没把握的、或者品位只是
-    # 清洗图那个数的一部分的，落在清洗图那个数字范围里就换掉。
+    # When raw frames are covered by background artwork, textures can yield low-confidence '1's (~0.6) with a majority of frames,
+    # or occlude one digit of a two-digit fret (reading only '1' from '10'). When the cleaned image is highly confident (>= 0.85)
+    # at the same spot, replace weak voted hits or partial-digit matches falling inside its horizontal span.
     sure = [note for note in extra if note.score >= 0.85]
     replaced = [
         note
@@ -494,7 +517,7 @@ def fill_frets(voted: list[FretNote], extra: list[FretNote], spacing: float, min
         if any(
             other.string == note.string
             and other.left - 0.6 * spacing <= note.x <= other.right + 0.6 * spacing
-            # 清洗图把两位数拆成两个一位数时（字距被重画的线撑开）不能拿它换：位数不能比投票结果少。
+            # Do not replace when the cleaned image split a two-digit fret into two single digits (redrawn lines widened the gap): require at least as many digits.
             and len(str(other.fret)) >= len(str(note.fret))
             and (note.score < 0.75 or (note.fret != other.fret and str(note.fret) in str(other.fret)))
             for other in sure
@@ -507,7 +530,7 @@ def fill_frets(voted: list[FretNote], extra: list[FretNote], spacing: float, min
             for other in extra
         ):
             note.slide, note.slide_next, note.slide_x = None, False, None
-    # 只有一半的帧读到的音（只有两帧时就是一帧），清洗图同一处读不出同一个品（或读得没把握）的，多半是背景纹理。
+    # Notes detected in exactly half of the frames (1 of 2 frames) that cannot be confirmed with high confidence at the same fret on the cleaned image are likely background texture.
     voted = [
         note
         for note in voted
@@ -517,11 +540,11 @@ def fill_frets(voted: list[FretNote], extra: list[FretNote], spacing: float, min
     added = [
         cleaned(note)
         for note in extra
-        # 落在已有的两位数里面的是它的一位（清洗图重画的弦线把字距大的两位数隔成了两个数）。
+        # Skip glyphs falling inside an existing two-digit fret (redrawn string lines can split a wide-tracked two-digit fret into two numbers).
         if note.score >= min_score
         and not any(other.string == note.string and (abs(other.x - note.x) <= 0.6 * spacing or other.left <= note.right and note.left <= other.right) for other in voted)
     ]
-    # 反过来也一样：各帧把后面那个数字（7 的斜笔）读成了斜线，清洗图在斜线的位置上读出了一个音，这道斜线去掉。
+    # Conversely, if raw frames misread a following digit (e.g. diagonal stroke of '7') as a slash and the cleaned image recovered a note there, drop the slash.
     for note in voted:
         if note.slide and note.slide_x is not None and any(
             other.string == note.string and abs(other.x - note.slide_x) <= 0.35 * spacing for other in added

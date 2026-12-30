@@ -1,9 +1,10 @@
-"""视频的标题、作者、链接，和由此得到的曲名、原唱：曲名、原唱写进谱里，视频作者和链接印在每页页脚（注明出处）。
+"""Video metadata (title, author, link) and derived song title/artist: song and artist go into score headers,
+while video author and link are printed in every page footer as source credit.
 
-- B 站：视频信息接口给标题、UP 主（用网页版同样的 WBI 签名接口：没登录时不签名的接口会被拒，HTTP 412）；
-  B 站自己识别出的背景音乐（播放器接口的 bgm_info）给曲名和原唱。
-- 其他网站：yt-dlp 给标题、上传者，音乐类视频还有曲名（track）和演唱者（artist）。
-- 没识别出背景音乐时，从视频标题里取曲名：见 song_from_title。
+- Bilibili: view API provides title and uploader (uses the same WBI-signed endpoint as the web client because
+  unsigned requests get HTTP 412 when logged out); Bilibili's audio recognition (`bgm_info` in player API) supplies song and artist.
+- Other sites: yt-dlp provides title/uploader plus `track` and `artist` on music videos.
+- When BGM metadata is unavailable, falls back to parsing the video title via `song_from_title`.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ from video2score.fetch import _api_headers, bvid_from_source, part_from_source
 _VIEW = "https://api.bilibili.com/x/web-interface/view?bvid={bvid}"
 _WBI_VIEW = "https://api.bilibili.com/x/web-interface/wbi/view?{query}"
 _NAV = "https://api.bilibili.com/x/web-interface/nav"
-# WBI 签名：把 nav 接口给的两段密钥按这个顺序重排，取前 32 位（和 B 站网页版的做法一样）。
+# WBI signing key permutation: reorder the two key strings from the nav API and take the first 32 chars (matching Bilibili web).
 _MIXIN = (
     46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
     37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
@@ -34,13 +35,13 @@ _TAGS = "https://api.bilibili.com/x/tag/archive/tags?bvid={bvid}"
 @dataclass
 class VideoInfo:
     link: str
-    title: str = ""  # 视频标题
-    author: str = ""  # 视频作者（UP 主、频道）
-    song: str = ""  # 曲名
-    artist: str = ""  # 原唱（演唱者、乐队）
+    title: str = ""  # Video title
+    author: str = ""  # Video creator (uploader / channel)
+    song: str = ""  # Song title
+    artist: str = ""  # Original artist (singer / band)
 
     def credit(self) -> str:
-        """每页页脚的出处："视频：作者 链接"。"""
+        """Footer credit line printed on each page containing the localized prefix, creator name, and video URL."""
         return "视频：" + "  ".join(item for item in (self.author, self.link) if item)
 
     def to_dict(self) -> dict[str, str]:
@@ -52,7 +53,7 @@ class VideoInfo:
 
 
 def lookup(kind: str, ref: str) -> VideoInfo | None:
-    """按视频来源查信息；本地文件没有可查的，返回 None。"""
+    """Look up video metadata by source type; returns None for local files."""
     if kind == "bilibili":
         from video2score.source import _expand_short_link
 
@@ -73,7 +74,7 @@ def bilibili_info(source: str) -> VideoInfo:
         view = _data(session.get(_WBI_VIEW.format(query=_wbi_sign(session, headers, {"bvid": bvid})), headers=headers, timeout=20), "视频信息")
     except Exception:
         view = _data(session.get(_VIEW.format(bvid=bvid), headers=headers, timeout=20), "视频信息")
-    # 多 P 视频：大标题常是合集名，这一 P 的名字才是曲名；背景音乐也按这一 P 查。
+    # Multi-part videos: the main title is often a collection name, while the part name is the song; look up BGM for this part's cid.
     part = part_from_source(source)
     pages = view.get("pages") or []
     page = pages[part - 1] if part <= len(pages) else {}
@@ -82,7 +83,7 @@ def bilibili_info(source: str) -> VideoInfo:
         title=str((len(pages) > 1 and page.get("part")) or view.get("title") or ""),
         author=str((view.get("owner") or {}).get("name") or ""),
     )
-    # 曲名、原唱查不到不要紧（下面从标题里取），视频作者和链接有了就行。
+    # Missing song/artist is non-fatal (parsed from title below) as long as creator and link are present.
     try:
         player = _data(session.get(_PLAYER.format(bvid=bvid, cid=page.get("cid") or view.get("cid")), headers=headers, timeout=20), "播放器信息")
         bgm = player.get("bgm_info") or {}
@@ -102,7 +103,7 @@ def bilibili_info(source: str) -> VideoInfo:
 
 
 def _wbi_sign(session: Any, headers: dict[str, str], params: dict[str, Any]) -> str:
-    """给参数加上 wts（时间戳）和 w_rid（签名），返回查询串。"""
+    """Append `wts` (timestamp) and `w_rid` (WBI signature) to query params and return the encoded query string."""
     images = (_body(session.get(_NAV, headers=headers, timeout=20), "nav", allow_error=True) or {}).get("wbi_img") or {}
     raw = "".join(str(images.get(name) or "").rsplit("/", 1)[-1].split(".")[0] for name in ("img_url", "sub_url"))
     if len(raw) < 64:
@@ -133,14 +134,15 @@ def ytdlp_info(url: str) -> VideoInfo:
 
 
 def song_from_title(title: str, tags: list[str], online: bool = True) -> tuple[str, str]:
-    """从视频标题里取 (曲名, 原唱)。
+    """Extract `(song, artist)` from a video title.
 
-    去掉【】、[] 里的栏目字样和表情符号后：有《》就取书名号里的曲名；按 " / " 分段时，相邻两段"曲名 / 原唱"得到证实才用：
-    第二段是视频标签之一（乐队、歌手名常打成标签），或者 MusicBrainz（开放的音乐资料库）里有这个原唱的这首歌（online 时查）。
-    都不是就把整个标题当曲名，原唱空着（宁可不填，不猜错）。
+    After stripping bracketed section tags (`【...】`, `[...]`) and emoji: if `《...》` quotes are present,
+    take the quoted text as the song title; if split on `" / "`, accept an adjacent `"song / artist"` pair only
+    when confirmed by either video tags (band/singer names are often tagged) or MusicBrainz (when `online=True`).
+    Otherwise use the cleaned title as the song name and leave artist blank (prefer blank over guessing wrong).
     """
     text = re.sub(r"【[^】]*】|\[[^\]]*\]", " ", title)
-    # 表情符号（💕 之类）谱上的字体大多画不出，去掉。
+    # Strip emoji (e.g. hearts) that most score fonts cannot render.
     text = " ".join("".join(" " if unicodedata.category(char) in ("So", "Cs") or 0xFE00 <= ord(char) <= 0xFE0F else char for char in text).split())
     named = re.search(r"《([^》]+)》", text)
     if named:
@@ -160,9 +162,9 @@ _MUSICBRAINZ = "https://musicbrainz.org/ws/2/recording?{query}"
 
 
 def _musicbrainz_has(song: str, artist: str) -> bool:
-    """MusicBrainz 里有没有 artist 唱的 song（名字去掉空格、不分大小写后一样）。查不到、出错都当没有。
+    """Check whether MusicBrainz has a recording of `song` by `artist` (whitespace-insensitive, case-insensitive). Returns False on error or miss.
 
-    MusicBrainz 要求每秒最多一次请求、带上能联系到的 User-Agent。
+    MusicBrainz enforces a 1 req/s rate limit and requires a contactable User-Agent.
     """
     import json
     import urllib.request
@@ -202,7 +204,7 @@ def _list(response: Any) -> list:
 
 
 def _body(response: Any, label: str, allow_error: bool = False) -> Any:
-    """接口回的 data。allow_error：code 不是 0 也照样取 data（nav 没登录时回 -101，但 data 里有 WBI 密钥）。"""
+    """Extract the API response `data`. With `allow_error=True`, returns `data` even on non-zero code (e.g., nav returns -101 when logged out but still includes WBI keys)."""
     if response.status_code != 200:
         raise RuntimeError(f"{label} HTTP {response.status_code}")
     body = response.json()

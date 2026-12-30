@@ -1,9 +1,9 @@
-"""在本机的测试视频上跑一遍，和人工核对过的结果比。视频不在就跳过。
+"""Run local test videos and compare against manually verified expectations; skips missing videos.
 
-python -m video2score.bench                 全部
-python -m video2score.bench <名字>     只跑一个（tests/golden/<名字>.json）
+python -m video2score.bench            all cases
+python -m video2score.bench <name>     single case (tests/golden/<name>.json)
 
-比两样：小节格数；读出的小节号序列和印在谱上的序列（缺号、重号、顺序错）。
+Checks two metrics: measure count, and detected measure-number sequence vs. printed sequence (missing, duplicates, out-of-order).
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ def parse_labels(spec: str) -> list[int]:
 
 
 def compare_labels(expected: list[int], got: list[int | None]) -> dict[str, object]:
-    """读出的号（按输出顺序，读不出为 None）和期望序列比。"""
+    """Compare detected measure numbers (in output order; None if unread) against the expected sequence."""
     read = [number for number in got if number is not None]
     expected_set = set(expected)
     seen: dict[int, int] = {}

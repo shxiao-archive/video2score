@@ -1,6 +1,6 @@
-"""按五线谱符头核对 TAB：从符头音高推品位（X 音、读不出的品位）、读不出调弦字母时推调弦、核对曲中改调。
+"""Cross-check TAB against standard-notation noteheads: infer frets from notehead pitch (dead notes and unreadable digits), infer tuning when tuning letters are unreadable, and validate mid-song key changes.
 
-由 tabscore 再导出。
+Re-exported by tabscore.
 """
 
 from __future__ import annotations
@@ -9,18 +9,21 @@ from collections import Counter
 from video2score.tabscore_model import _STEPS, TUNINGS, Marks, ScoreMeasure, _measure_keys, standard_tuning
 
 
-# 核对曲中改调：一根弦上不受这次改调影响的单音至少这么多，才拿它们定这根弦的基准。
+# Key-change validation: minimum number of single notes unaffected by the key change required on a string to establish its baseline.
 _KEY_REFERENCE = 3
 
 
 def _check_key_changes(measures: list[ScoreMeasure], start: int, bass: bool, tuning: tuple[int, ...] | None = None) -> None:
-    """曲中印的新调号要和 TAB 对得上，对不上就当没印（measure.fifths 置 None）。
+    """Validate mid-song printed key signatures against TAB; discard mismatches by setting measure.fifths to None.
 
-    小节开头符干朝下的音符（符干加符尾）会被认成一个降号；横向滚动的谱没有行首重印，认错一次后面就全错。
-    从左往右扫，当前调号随撤销或接受更新：从改调处到下一次印了别的调号为止，取单音（筛法和 tuning_from_heads 一样），
-    每个单音按旧、新调号各算一次“记谱音高 − 品位”（就是这根弦的空弦音）。
-    两个调号算得一样的音（音名不受这次改调影响）给出这根弦的基准；不够时用调弦字母读出的调弦，没有就不看这根弦。
-    受影响的音看哪个调号和基准对得上，旧调号明显占优（领先超过两倍标准差）才撤销，证据不够就保留。
+    A downward-stemmed note at the start of a measure (stem + flag) can be misread as a flat sign; in horizontally
+    scrolling scores without line-start key reminders, a single false positive corrupts the rest of the piece.
+    Scanning left to right and updating the active key as changes are accepted or rejected: from each key change up
+    to the next different printed key, collect single notes (same filter as tuning_from_heads) and compute
+    "written pitch - fret" (the implied open-string pitch) under both the old and new keys.
+    Notes unaffected by the key change establish each string's baseline (falling back to the read tuning letters if
+    too few samples exist; otherwise the string is skipped). Affected notes then vote for the old vs. new key against
+    the baseline; reject the change only if the old key clearly wins (by more than 2 standard deviations).
     """
     current = start
     for index, measure in enumerate(measures):
@@ -28,7 +31,7 @@ def _check_key_changes(measures: list[ScoreMeasure], start: int, bass: bool, tun
         if new is None or new == current:
             continue
         end = next((later for later in range(index + 1, len(measures)) if measures[later].fifths not in (None, new)), len(measures))
-        samples: list[tuple[int, int, int]] = []  # (弦, 旧调号算的空弦音, 新调号算的空弦音)
+        samples: list[tuple[int, int, int]] = []  # (string, open pitch under old key, open pitch under new key)
         for item in measures[index:end]:
             for note in item.notes:
                 if note.rest or note.grace or note.tie_from_previous or note.staff_y is None or len(note.frets) != 1:
@@ -53,8 +56,9 @@ def _check_key_changes(measures: list[ScoreMeasure], start: int, bass: bool, tun
 
 
 def _settle_dead_frets(measures: list[ScoreMeasure], tuning: tuple[int, ...], keys: list[int] | int, bass: bool) -> None:
-    """闷音在 TAB 上只写 X，没有品位：按五线谱上符头的高度推（GP 照这个音高画 x 符头；同一小节前面有一样高的音时
-    照抄它的品，临时升降号也就跟着带上了），推不出时用同一小节里同一根弦上离它最近的音。"""
+    """Infer frets for dead notes (printed only as X on TAB) from their staff notehead height (GP draws the X notehead at that pitch;
+    if an earlier note in the same measure sits at the same height, reuse its fret to preserve measure-level accidentals).
+    Falls back to the nearest non-dead note on the same string within the same measure."""
     if isinstance(keys, int):
         keys = [keys] * len(measures)
     for measure, fifths in zip(measures, keys):
@@ -64,7 +68,7 @@ def _settle_dead_frets(measures: list[ScoreMeasure], tuning: tuple[int, ...], ke
                     continue
                 guess = None
                 if note.staff_y is not None and len(note.frets) == 1:
-                    # 同一小节前面同一根弦上、符头一样高的音：临时升降号管到小节末，照抄它的品。
+                    # Earlier note on the same string at the same staff height: accidentals carry to the end of the measure, so copy its fret.
                     same = [
                         item.fret
                         for other in reversed(measure.notes[:index])
@@ -72,7 +76,7 @@ def _settle_dead_frets(measures: list[ScoreMeasure], tuning: tuple[int, ...], ke
                         for item in other.frets
                         if item.string == fret.string and not item.dead
                     ]
-                    # 临时升降号管到小节末：前面一样高的 X 印过的也算。
+                    # Accidentals carry through the end of the measure: an earlier X at the same height with a printed accidental also applies.
                     natural = any(
                         other.altered and other.staff_y is not None and abs(other.staff_y - note.staff_y) < 0.3
                         for other in measure.notes[: index + 1]
@@ -93,8 +97,9 @@ def _settle_dead_frets(measures: list[ScoreMeasure], tuning: tuple[int, ...], ke
 
 
 def _settle_split_votes(measures: list[ScoreMeasure], marks: Marks) -> None:
-    """几帧把同一个数字读成两样（背景盖住一笔，9 像 7）、按把握投票选出的那个和五线谱符头对不上，
-    而另一样照符头和调号算正好相等：用对得上的。只差一个半音的不动，多半是临时升降号（不认）。"""
+    """Resolve split multi-frame digit votes (e.g., background occluding a stroke so 9 looks like 7): if the confidence-voted
+    fret disagrees with the staff notehead while an alternate candidate matches the notehead + key signature exactly, switch to
+    the matching candidate. Leave 1-semitone discrepancies untouched, as they are usually unparsed accidentals."""
     if not marks.tuning:
         return
     bass = marks.bass if marks.bass is not None else min(marks.tuning) < 36
@@ -110,15 +115,15 @@ def _settle_split_votes(measures: list[ScoreMeasure], marks: Marks) -> None:
 
 _LETTERS = "CDEFGAB"
 _SHARP_ORDER = "FCGDAEB"
-# 一根弦至少有这么多单音，才拿来核对调弦。
+# Minimum single-note samples required on a string before using it to infer/verify tuning.
 _TUNE_SAMPLES = 20
 
 
 def _fret_from_head(staff_y: float, string: int, tuning: tuple[int, ...], fifths: int, bass: bool, dead: bool = False, natural: bool = False) -> int | None:
-    """符头在五线谱上的位置（从第一线往下数几个线距）→ 记谱音高 → 实际音高（低八度）→ 这根弦上的品位。
-    natural：左边印着临时升降号；调号给这个音升降过时它是还原号，按还原后的音高算。
-    dead（闷音）：GP 的 X 大多画在空弦的音高上，比空弦还低的不可能：低一两个半音是还原号没认出来，或者
-    X 和还原号粘在一起、量低了半格，就是空弦。"""
+    """Convert staff notehead height (staff spaces below the top line) -> written pitch -> sounding pitch (octave lower) -> fret on the given string.
+    natural: an accidental is printed to the left; when the key signature alters this pitch, it acts as a natural sign, so compute with fifths=0.
+    dead (dead note): GP usually draws X at the open-string pitch, and pitches below the open string are impossible;
+    1-2 semitones below open usually means a missed natural sign or an X merged with a natural sign shifting y down by half a space, so clamp to open string (0)."""
     fret = _written_from_head(staff_y, 0 if natural else fifths, bass) - 12 - tuning[min(string, len(tuning)) - 1]
     if dead and -2 <= fret < 0:
         return 0
@@ -126,8 +131,8 @@ def _fret_from_head(staff_y: float, string: int, tuning: tuple[int, ...], fifths
 
 
 def _written_from_head(staff_y: float, fifths: int, bass: bool) -> int:
-    """符头高度和调号 → 记谱音高（MIDI）。临时升降号还不认。"""
-    # 第一线：低音谱号 A3，高音谱号 F5（音名序号, 八度）。
+    """Map notehead height and key signature to written MIDI pitch (accidentals are not yet recognized)."""
+    # Top staff line: A3 in bass clef, F5 in treble clef (letter index, octave).
     letter_index, octave = (5, 3) if bass else (3, 5)
     diatonic = octave * 7 + letter_index - int(round(staff_y * 2))
     letter, octave = _LETTERS[diatonic % 7], diatonic // 7
@@ -140,12 +145,15 @@ def _written_from_head(staff_y: float, fifths: int, bass: bool) -> int:
 
 
 def tuning_from_heads(measures: list[ScoreMeasure], marks: Marks) -> tuple[int, ...] | None:
-    """调弦字母读不出时，拿五线谱核对 TAB：单音的记谱音高 − 12 − 品位就是这根弦的空弦音，每根弦各自投票。
+    """Infer instrument tuning by cross-checking standard-notation noteheads against TAB when tuning letters are unreadable:
+    for each single note, `written_pitch - 12 - fret` gives the implied open-string pitch, and each string votes independently.
 
-    临时升降号还不认，带升降号的音会偏一个半音，所以每根弦要单音够多、第一名领先第二名超过两倍标准差才算看清了。
-    升降号全写成临时记号的谱（没印调号、满是升号）多数音都偏，看音名能分出来，见里面的 raised_by_accidentals。
-    再按调弦的规律合起来：上面几根弦一致（整体平移 0 到 −2 个半音），最低弦和它们一样或再低两个半音（Drop）；
-    只看清最低弦时，降 0、1 个半音是整体平移，降 2 个半音以上当 Drop。对不上规律、调号没读出来、没有五线谱，都返回 None。
+    Because accidentals are not yet parsed, altered notes are off by 1 semitone; therefore each string must have enough
+    samples and a top-1 lead exceeding 2 standard deviations to be trusted. Scores that omit a key signature and spell
+    all sharps as accidentals bias most notes by a semitone and are detected via note-letter distribution (see raised_by_accidentals).
+    Combine per-string votes using standard tuning patterns: upper strings share a uniform transposition (0 to -2 semitones),
+    and the lowest string matches them or drops by an extra 2 semitones (Drop tuning); if only the lowest string is clear,
+    0 or -1 is treated as uniform transposition and <= -2 as Drop. Returns None if no pattern matches, key is unknown, or no staff is present.
     """
     if marks.key is None or not measures:
         return None
@@ -159,11 +167,13 @@ def tuning_from_heads(measures: list[ScoreMeasure], marks: Marks) -> tuple[int, 
         return pitch % 12 in {7 * step % 12 for step in range(fifths - 1, fifths + 6)}
 
     def raised_by_accidentals() -> bool:
-        """投票选出的调弦是不是低了半音：多数音左边印着升号，符头看着就比实际低半音。
+        """Check whether the voted tuning is 1 semitone too low because most notes carry sharp accidentals, making bare noteheads appear a semitone lower.
 
-        升号不会写在升完还是调内音的音上（C 大调里没有升 E、升 B）；真调低了半音的话，调内七个音都会出现，这样的音该占七分之二。
-        高出半音的那一批（没印升号的音）反过来也要对得上：照选出的调弦它们得是印了降号的音，里面却有降了还是调内音的（降 C、降 F）。
-        两样都清楚才算；只用少数几个音的谱（五声音阶的低音线）看不出来，照旧信投票。
+        A sharp is never placed on a pitch whose sharpened value is still diatonic (e.g., no E# or B# in C major); if the
+        tuning were genuinely a semitone lower, all seven scale degrees would appear and ~2/7 would have diatonic pitch+1.
+        Conversely, the notes 1 semitone higher (unsharpened) would have to be flat accidentals under the lowered tuning,
+        yet some of them have diatonic pitch-1 (Cb, Fb). Both signals must be clear; sparse pitch sets (e.g., pentatonic
+        basslines) remain indeterminate and keep the raw vote.
         """
         gaps = [(off - (low if string == strings else shift), written, fifths) for string, off, written, fifths in heads]
         chosen = [natural(written + 1, fifths) for gap, written, fifths in gaps if gap == 0]
@@ -176,10 +186,10 @@ def tuning_from_heads(measures: list[ScoreMeasure], marks: Marks) -> tuple[int, 
         )
 
     votes: list[Counter] = [Counter() for _ in range(strings)]
-    heads: list[tuple[int, int, int, int]] = []  # (弦, 偏几个半音, 符头的记谱音高, 调号)
+    heads: list[tuple[int, int, int, int]] = []  # (string, semitone offset, written notehead pitch, key fifths)
     for measure, fifths in zip(measures, _measure_keys(measures, marks.key)):
         for note in measure.notes:
-            # 只要单音：和弦的符头配不准弦；延音、装饰音、闷音不算。
+            # Single notes only: chord noteheads cannot be unambiguously paired to strings; skip ties, grace notes, and dead notes.
             if note.rest or note.grace or note.tie_from_previous or note.staff_y is None or len(note.frets) != 1:
                 continue
             fret = note.frets[0]
@@ -213,14 +223,15 @@ def tuning_from_heads(measures: list[ScoreMeasure], marks: Marks) -> tuple[int, 
     return tuple(pitch + shift for pitch in standard[:-1]) + (standard[-1] + low,)
 
 
-# 符头和 TAB 差这么多半音才提醒：临时升降号不认，差 1、2 个半音很常见；48 首统计里差 3 个以上的才有漏认的十位数。
+# Minimum semitone discrepancy between staff notehead and TAB fret to trigger an issue: unparsed accidentals often cause 1-2 semitone diffs; across 48 benchmark songs, >=3 semitones reliably indicates missed tens digits.
 _HEAD_GAP = 3
 
 
 def _check_heads(measures: list[ScoreMeasure], marks: Marks) -> None:
-    """逐音核对：TAB 品位算出的记谱音高和五线谱符头差太多，记进这一小节的 issues。只提醒，不改品位和音高。
+    """Note-by-note consistency check: record an issue when the written pitch implied by a TAB fret deviates too far from the staff notehead. Advisory only—never mutates frets or pitches.
 
-    只看单音（和弦、闷音、括号音、装饰音、延音后半截都跳过）。正好差整八度的不报：八度记号还不认，这种多半是谱面写高/低了八度。
+    Single notes only (skips chords, dead notes, parenthesized notes, grace notes, and tied continuations). Exact octave
+    differences are ignored because octave clefs/8va signs are not yet recognized and usually reflect octave-shifted notation.
     """
     if not measures:
         return

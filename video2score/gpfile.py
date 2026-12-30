@@ -1,11 +1,12 @@
-"""把识别出的 MusicXML（tabscore.write_musicxml 写的、或 GP 导出的那种两行谱）转成 Guitar Pro 文件：
+"""Convert recognized MusicXML (dual-staff output from `tabscore.write_musicxml` or Guitar Pro exports) to Guitar Pro files:
 
-- `.gp`（GP7/8）：zip 包，乐谱在 Content/score.gpif；样式、版面配置用 gp_template 里 GP8 自己存的那几份。
-- `.gpx`（GP6）：同样的 score.gpif，装进 GP6 的 BCFS 文件系统，再按 BCFZ 的格式"压缩"（只用不压缩的字面块）。
-- `.gp5`（GP5）：用 pyguitarpro 写。
+- `.gp` (GP7/8): ZIP archive with score data in `Content/score.gpif`, reusing style/layout templates from `gp_template` saved by GP8.
+- `.gpx` (GP6): same `score.gpif` packed into GP6's BCFS filesystem and wrapped in BCFZ (uncompressed literal chunks only).
+- `.gp5` (GP5): written via `pyguitarpro`.
 
-只读 TAB 那一行（弦、品都在上面）：时值、附点、连音、休止、装饰音、延音、闷音、滑音（两音之间、滑入滑出）、
-击勾弦、推弦、揉弦、跳音、重音、拍弦勾弦（GP 的处理指令）、延长记号，以及调号、拍号、速度、调弦。
+Reads only the TAB staff (which carries string and fret): duration, dots, tuplets, rests, grace notes,
+ties, dead notes, slides (between notes, slide-in/out), hammer-ons/pull-offs, bends, vibrato, staccato,
+accents, slap/pop (GP processing instructions), fermatas, plus key/time signatures, tempo, and tuning.
 """
 
 from __future__ import annotations
@@ -31,33 +32,33 @@ _FLAT_NAMES = ("C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B")
 _NOTE_VALUES = {"whole": 1, "half": 2, "quarter": 4, "eighth": 8, "16th": 16, "32nd": 32, "64th": 64}
 _GPIF_VALUES = {1: "Whole", 2: "Half", 4: "Quarter", 8: "Eighth", 16: "16th", 32: "32nd", 64: "64th"}
 GP5_ENCODING = "gbk"
-# GPIF 的滑音标记位。
+# GPIF slide bitflags.
 SHIFT_SLIDE, LEGATO_SLIDE, OUT_DOWN, OUT_UP, IN_BELOW, IN_ABOVE = 1, 2, 4, 8, 16, 32
 
 
 @dataclass
 class GpNote:
-    string: int  # 1 是最高的那根弦（和 MusicXML、TAB 一样）
+    string: int  # 1 is the highest string (matching MusicXML and TAB)
     fret: int
     tie_origin: bool = False
     tie_destination: bool = False
     dead: bool = False
-    slide: int = 0  # 上面的标记位
+    slide: int = 0  # Bitmask of slide flags above
     hopo_origin: bool = False
     hopo_destination: bool = False
     vibrato: bool = False
-    bend: float = 0.0  # 推到的半音数
+    bend: float = 0.0  # Target bend interval in semitones
     staccato: bool = False
-    accent: bool = False  # 重音 ">"
-    heavy_accent: bool = False  # 重音 "^"
-    palm: bool = False  # 闷音 P.M.
+    accent: bool = False  # Accent ">"
+    heavy_accent: bool = False  # Marcato "^"
+    palm: bool = False  # Palm mute (P.M.)
 
 
 @dataclass
 class GpBeat:
-    value: int  # 1 全音符、2 二分、4 四分……
+    value: int  # 1=whole, 2=half, 4=quarter, ...
     dots: int = 0
-    tuplet: tuple[int, int] | None = None  # (几个音, 占几个音的时值)，三连音是 (3, 2)
+    tuplet: tuple[int, int] | None = None  # (actual_notes, normal_notes), e.g., (3, 2) for a triplet
     notes: list[GpNote] = field(default_factory=list)
     grace: bool = False
     slap: bool = False
@@ -66,7 +67,7 @@ class GpBeat:
 
     @property
     def length(self) -> Fraction:
-        """占的时值（全音符为 1）。装饰音不占。"""
+        """Beat duration as a fraction of a whole note (0 for grace notes)."""
         if self.grace:
             return Fraction(0)
         base = Fraction(1, self.value) * (2 - Fraction(1, 2**self.dots))
@@ -80,18 +81,18 @@ class GpBar:
     time: tuple[int, int]
     key: int
     beats: list[GpBeat] = field(default_factory=list)
-    repeat_start: bool = False  # 左边是正向反复线
-    repeat_count: int = 0  # 右边是反向反复线时这一段一共演几遍，0 是没有
+    repeat_start: bool = False  # Forward repeat barline on the left
+    repeat_count: int = 0  # Total play count for a backward repeat barline on the right (0 if none)
 
 
 @dataclass
 class GpScore:
     title: str
-    tuning: list[int]  # 第 1 弦（最高）在前的 MIDI 音高
+    tuning: list[int]  # MIDI pitches with string 1 (highest) first
     tempo: int
     bars: list[GpBar]
-    artist: str = ""  # 原唱
-    copyright: str = ""  # 出处（视频作者和链接），印在每页页脚
+    artist: str = ""  # Original artist
+    copyright: str = ""  # Source credit (video creator and URL), printed in page footers
 
     @property
     def bass(self) -> bool:
@@ -99,7 +100,7 @@ class GpScore:
 
 
 def read_score(path: Path, title: str | None = None) -> GpScore:
-    """读 MusicXML 的 TAB 那一行。没有 TAB 行（只有五线谱）时读不出弦和品，报错。"""
+    """Parse the TAB staff from a MusicXML file; raises ValueError if no TAB staff with tuning is present."""
     root = parse_musicxml(path)
     part = root.find("part")
     if part is None:
@@ -128,7 +129,7 @@ def read_score(path: Path, title: str | None = None) -> GpScore:
             for details in attributes.findall("staff-details"):
                 lines = sorted(details.findall("staff-tuning"), key=lambda item: int(item.get("line", "0")))
                 if lines and not tuning:
-                    # line 1 是最低的弦：倒过来，第 1 弦（最高）在前。
+                    # Line 1 is the lowest string: reverse so string 1 (highest) comes first.
                     tuning = [_midi(item.findtext("tuning-step"), item.findtext("tuning-alter"), item.findtext("tuning-octave")) for item in reversed(lines)]
         for sound in measure.iter("sound"):
             if not tempo and sound.get("tempo"):
@@ -181,7 +182,7 @@ def _add_note(bar: GpBar, element: ET.Element, divisions: int) -> None:
         slide_start = any(item.get("type") == "start" for item in notations.findall("slide"))
         slur_start = any(item.get("type") == "start" for item in notations.findall("slur"))
         if slide_start:
-            # 两音之间的滑音：同时起了连线（"sl."）的是连奏滑音，否则是普通的换把滑音。
+            # Slide between two notes: legato slide if paired with a slur start ("sl."), otherwise shift slide.
             note.slide |= LEGATO_SLIDE if slur_start else SHIFT_SLIDE
         articulations = notations.find("articulations")
         if articulations is not None:
@@ -222,7 +223,7 @@ def _beat_of(element: ET.Element, divisions: int) -> GpBeat:
     if kind in _NOTE_VALUES:
         value = _NOTE_VALUES[kind]
     else:
-        # 整小节休止只写了时值：按时值找最接近的音符（附点）。
+        # Whole-measure rests specify only duration: find the closest matching note value (with dots).
         length = Fraction(int(element.findtext("duration") or divisions * 4), divisions * 4)
         value, dots = _value_of(length)
     if grace:
@@ -238,11 +239,11 @@ def _value_of(length: Fraction) -> tuple[int, int]:
     return 1, 0
 
 
-# ---------------------------------------------------------------- GPIF（.gp 和 .gpx 共用）
+# ---------------------------------------------------------------- GPIF (shared by .gp and .gpx)
 
 
 def _footer_line(text: str) -> str:
-    """GP 页脚（Qt 富文本）里的一行小字，靠左。"""
+    """Left-aligned small text line in Qt rich text for the GP page footer."""
     if not text:
         return ""
     return (
@@ -252,14 +253,14 @@ def _footer_line(text: str) -> str:
 
 
 def gpif(score: GpScore) -> str:
-    """GP7/8 的 score.gpif：开头（标题、速度、音轨、调弦）照 GP8 存的模板，后面是小节、拍、音、时值。"""
+    """Build GP7/8 score.gpif: header (title, tempo, track, tuning) from the GP8 template, followed by bars, beats, notes, and rhythms."""
     head = (TEMPLATE / "score_head.gpif").read_text(encoding="utf-8")
     for key, value in (("{{TITLE}}", score.title), ("{{ARTIST}}", score.artist), ("{{COPYRIGHT}}", score.copyright)):
         head = head.replace(key, value.replace("]]>", "]] >"))
-    # 出处印在每页页脚（页码上面一行）。
+    # Print source credit in every page footer (one line above the page number).
     head = head.replace("{{SOURCE}}", _footer_line(score.copyright).replace("]]>", "]] >"))
     head = head.replace("%TEMPO%", str(score.tempo))
-    # GPIF 的调弦从最低的弦写起。
+    # GPIF lists tuning pitches from lowest string to highest.
     head = head.replace("%TUNING%", " ".join(str(pitch) for pitch in reversed(score.tuning)))
     if not score.bass:
         head = (
@@ -346,7 +347,7 @@ def _note_gpif(index: int, note: GpNote, tuning: list[int], key: int) -> str:
         parts.append(f'<Tie origin="{str(note.tie_origin).lower()}" destination="{str(note.tie_destination).lower()}" />')
     if note.vibrato:
         parts.append("<Vibrato>Slight</Vibrato>")
-    # GP 的 Accent 按位记：1 跳音，4 重音 "^"，8 重音 ">"。
+    # GP Accent bitmask: 1=staccato, 4=marcato "^", 8=accent ">".
     accent = (1 if note.staccato else 0) | (4 if note.heavy_accent else 0) | (8 if note.accent else 0)
     if accent:
         parts.append(f"<Accent>{accent}</Accent>")
@@ -376,7 +377,7 @@ def _note_gpif(index: int, note: GpNote, tuning: list[int], key: int) -> str:
         parts.append('<Property name="PalmMuted"><Enable /></Property>')
     if note.slide:
         parts.append(f'<Property name="Slide"><Flags>{note.slide}</Flags></Property>')
-    # GPIF 的弦从最低的那根数起（0 是最粗的弦）。
+    # GPIF counts strings from lowest (0 = thickest string).
     parts.append(f'<Property name="String"><String>{strings - note.string}</String></Property>')
     parts.append(f'<Property name="TransposedPitch">{_pitch(midi, key, 1)}</Property>')
     parts.append("</Properties></Note>")
@@ -386,15 +387,15 @@ def _note_gpif(index: int, note: GpNote, tuning: list[int], key: int) -> str:
 def _pitch(midi: int, key: int, octave_shift: int) -> str:
     name = (_FLAT_NAMES if key < 0 else _SHARP_NAMES)[midi % 12]
     octave = midi // 12 + octave_shift
-    # GP 的八度号是 MIDI // 12（MIDI 28 的 E 记作 E2）。降号名的 C♭ 不会出现（只用到黑键）。
+    # GP octave numbers equal MIDI // 12 (MIDI 28 E is E2). Flat C-flat never occurs since flats are only used on black keys.
     return f"<Pitch><Step>{name[0]}</Step><Accidental>{escape(name[1:])}</Accidental><Octave>{octave}</Octave></Pitch>"
 
 
-# ---------------------------------------------------------------- .gp（GP7/8）
+# ---------------------------------------------------------------- .gp (GP7/8)
 
 
 def write_gp(path: Path, score: GpScore) -> None:
-    """GP7/8 的 .gp：zip 包。样式、版面配置用模板里 GP8 自己存的。"""
+    """Write a GP7/8 .gp ZIP archive using stylesheet and layout files from the GP8 template."""
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("VERSION", (TEMPLATE / "VERSION").read_bytes())
         archive.writestr("meta.json", (TEMPLATE / "meta.json").read_bytes())
@@ -407,13 +408,13 @@ def write_gp(path: Path, score: GpScore) -> None:
         archive.writestr("Content/score.gpif", gpif(score).encode("utf-8"))
 
 
-# ---------------------------------------------------------------- .gpx（GP6）
+# ---------------------------------------------------------------- .gpx (GP6)
 
 _SECTOR = 0x1000
 
 
 def write_gpx(path: Path, score: GpScore) -> None:
-    """GP6 的 .gpx：几个文件装进 BCFS 文件系统（按 0x1000 字节分扇区），再写成 BCFZ。"""
+    """Write a GP6 .gpx file by packing files into a 0x1000-byte-sector BCFS container wrapped in BCFZ."""
     files = [
         ("score.gpif", gpif(score).encode("utf-8")),
         ("BinaryStylesheet", (TEMPLATE / "Content" / "BinaryStylesheet").read_bytes()),
@@ -424,7 +425,7 @@ def write_gpx(path: Path, score: GpScore) -> None:
 
 
 def bcfs(files: list[tuple[str, bytes]]) -> bytes:
-    """BCFS：第 0 扇区空着；每个文件一个目录扇区（类型 2、文件名、大小、数据扇区号表，以 0 结尾），后面跟数据扇区。"""
+    """Pack files into BCFS: empty sector 0, then per file one directory sector (type 2, filename, size, 0-terminated data sector table) followed by data sectors."""
     sectors: list[bytes] = [bytes(_SECTOR)]
     for name, data in files:
         count = max(1, -(-len(data) // _SECTOR))
@@ -447,7 +448,7 @@ def bcfs(files: list[tuple[str, bytes]]) -> bytes:
 
 
 def bcfz(data: bytes) -> bytes:
-    """BCFZ：头 + 解压后的长度 + 位流。只用字面块：1 位标志 0、2 位长度（低位在前）、再逐字节 8 位（高位在前）。"""
+    """Encode BCFZ: header + uncompressed length + bitstream using literal chunks only (1-bit flag 0, 2-bit LSB-first length, 8-bit MSB-first bytes)."""
     bits = _BitWriter()
     for start in range(0, len(data), 3):
         chunk = data[start : start + 3]
@@ -486,16 +487,16 @@ class _BitWriter:
         return out
 
 
-# ---------------------------------------------------------------- .gp5（GP5）
+# ---------------------------------------------------------------- .gp5 (GP5)
 
 
 def write_gp5(path: Path, score: GpScore) -> None:
-    """GP5：用 pyguitarpro 写。GP5 的装饰音是主音上的效果，延长记号没有，略去。"""
+    """Write a GP5 file via pyguitarpro. Grace notes attach as effects on the main note; fermatas are unsupported and omitted."""
     import guitarpro
     from guitarpro import models as gp
 
     song = gp.Song(title=score.title, artist=score.artist, copyright=score.copyright, tempo=score.tempo)
-    # 版权一栏原样印（默认的两行模板会加上 "Copyright ..."、"All Rights Reserved ..."）；第二行空着。
+    # Print copyright verbatim (the default two-line template prepends "Copyright ..." and "All Rights Reserved ..."); leave line 2 empty.
     song.pageSetup.copyright = "%copyright%\n"
     track = song.tracks[0]
     track.name = "Electric Bass" if score.bass else "Electric Guitar"
@@ -509,7 +510,7 @@ def write_gp5(path: Path, score: GpScore) -> None:
         header.timeSignature.denominator.value = bar.time[1]
         header.keySignature = _gp5_key(gp, bar.key)
         header.isRepeatOpen = bar.repeat_start
-        header.repeatClose = bar.repeat_count - 1 if bar.repeat_count else -1  # pyguitarpro 记的是“再演几遍”
+        header.repeatClose = bar.repeat_count - 1 if bar.repeat_count else -1  # pyguitarpro stores the number of additional repeats
         song.measureHeaders.append(header)
         measure = gp.Measure(track, header)
         track.measures.append(measure)
@@ -530,7 +531,7 @@ def write_gp5(path: Path, score: GpScore) -> None:
             pending_grace = None
             voice.beats.append(out)
             if beat.dots == 2:
-                # GP5 只有单附点：第二个附点写成接着的延音短音，连到后一个音的滑音、击勾弦挪到它上面。
+                # GP5 only supports single dots: emit the second dot as a tied short note and move outgoing slides/HOPO onto it.
                 tail = _gp5_beat(gp, voice, beat, beat.value * 4, False)
                 leaving = (gp.SlideType.intoFromBelow, gp.SlideType.intoFromAbove)
                 for note in out.notes:
@@ -540,7 +541,7 @@ def write_gp5(path: Path, score: GpScore) -> None:
                     tied.effect.hammer, note.effect.hammer = note.effect.hammer, False
                     tail.notes.append(tied)
                 voice.beats.append(tail)
-    # GP5 的文字按系统代码页存（不是 UTF-8）：中文系统上 GP 按 GBK 读。GBK 里没有的字换成问号。
+    # GP5 stores strings in the system codepage (not UTF-8); Guitar Pro reads GBK on Chinese systems, replacing unencodable characters with '?'.
     for name in ("title", "artist", "copyright"):
         setattr(song, name, getattr(song, name).encode(GP5_ENCODING, errors="replace").decode(GP5_ENCODING))
     track.name = track.name.encode(GP5_ENCODING, errors="replace").decode(GP5_ENCODING)
@@ -581,7 +582,7 @@ def _gp5_note(gp, beat, note: GpNote, grace: GpBeat | None):
             slides.append(kind)
     effect.slides = slides
     if note.bend:
-        # GP5 的推弦幅度：value 100 是一个全音（每半音 50）；折线上的点以四分之一音为单位（value ÷ 25）。
+        # GP5 bend value: 100 = 1 whole tone (50 per semitone); curve points are in quarter-tones (value // 25).
         value = int(round(note.bend * 50))
         effect.bend = gp.BendEffect(
             type=gp.BendType.bend,
@@ -605,14 +606,14 @@ def _gp5_key(gp, fifths: int):
     return gp.KeySignature.CMajor
 
 
-# ---------------------------------------------------------------- 入口
+# ---------------------------------------------------------------- Entry point
 
 
 WRITERS = {"gp": write_gp, "gpx": write_gpx, "gp5": write_gp5}
 
 
 def _keep_old(target: Path) -> None:
-    """用户可能在 Guitar Pro 里改过这个文件：改名留着（score.20261101-120000.gp），不覆盖。"""
+    """Preserve an existing file by renaming it (e.g., score.20261101-120000.gp) in case the user edited it in Guitar Pro."""
     if not target.exists():
         return
     stamp = datetime.fromtimestamp(target.stat().st_mtime).strftime("%Y%m%d-%H%M%S")
@@ -626,7 +627,7 @@ def _keep_old(target: Path) -> None:
 
 
 def export(musicxml: Path, formats: list[str], out_dir: Path | None = None, stem: str | None = None, title: str | None = None) -> list[Path]:
-    """把一份 MusicXML 转成要的几种 Guitar Pro 格式，和它放在一起（或 out_dir 里），返回写出的文件。"""
+    """Export a MusicXML file to the requested Guitar Pro formats alongside it (or into `out_dir`) and return the written paths."""
     wanted = [item for item in formats if item in WRITERS]
     if not wanted:
         return []

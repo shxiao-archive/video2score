@@ -1,50 +1,50 @@
-# video2score 视频转谱
+# video2score
 
-把 B 站等网站上的动态谱视频（贝斯、吉他的五线谱 + TAB）转成：
+Convert scrolling notation videos (bass and guitar staff + TAB) from Bilibili, YouTube, and other video sites into:
 
-- 截图谱 PDF：视频截图拼成的干净乐谱；
-- MusicXML、Guitar Pro 文件（.gp / .gpx / .gp5），可以导入 Guitar Pro 8；
-- 排版 PDF：按识别结果重新排版的谱。
+- **Capture PDF**: clean sheet music stitched from video frames;
+- **MusicXML & Guitar Pro files** (`.gp` / `.gpx` / `.gp5`), ready to import into Guitar Pro 8;
+- **Engraved PDF**: typeset sheet music rendered from the recognized score.
 
-不用安装 Python、Node，解压就能用。
+No Python or Node.js installation required—just unzip and run.
 
-## 打开
+## Launching
 
-- **Windows**：双击 `video2score.exe`。会弹出一个黑色窗口（显示运行地址和日志），并自动在浏览器里打开操作页面。用完关掉黑色窗口，或在页面上点"退出"。
-- **macOS**：双击 `video2score.app`，浏览器里会自动打开操作页面。用完在页面上点"退出"。
-  - 第一次打开时系统会提示"无法验证开发者"：在访达里**右键 → 打开**，再点"打开"。
-  - 如果页面顶上提示"程序放在了临时的只读位置运行"，先把整个 `video2score` 文件夹挪到别的位置（比如"应用程序"或"文稿"）再打开；或者照提示在终端运行那一行命令。
+- **Windows**: Double-click `video2score.exe`. A console window opens showing the server address and logs, and the web UI opens automatically in your browser. Close the console window or click Quit in the web UI when done.
+- **macOS**: Double-click `video2score.app` to open the web UI automatically in your browser. Click Quit in the web UI when done.
+  - On first launch, macOS may warn that the developer cannot be verified: **Right-click → Open** in Finder, then click Open.
+  - If a banner at the top says the app is running from a temporary read-only location, move the entire `video2score` folder somewhere else (such as Applications or Documents) and reopen it, or run the command shown in the banner in Terminal.
 
-如果浏览器没有自动打开，就复制黑色窗口里显示的地址（`http://127.0.0.1:…`）到浏览器。
+If your browser does not open automatically, copy the URL printed in the console window (`http://127.0.0.1:...`) into your browser.
 
-## 使用
+## Usage
 
-1. 粘贴视频链接（B 站链接、BV 号、YouTube 链接或其他视频网站链接），或者把视频文件拖进页面。拖入本地视频时可以另填原视频链接，这样能补上曲名、原唱，页脚印上出处。
-2. 勾选要导出的格式，点"开始转谱"。进度显示在"进行中"。一首歌通常要一到几分钟。
-3. 做好的谱在"我的谱"里：点文件名下载或打开；"看要核对的小节"列出识别时没把握的小节（带截图），建议在 Guitar Pro 里对照视频看一下。
-4. 右上角"B 站登录"用手机扫码登录后，能下载更清晰的视频，识别更准。
+1. Paste a video URL (Bilibili URL, BV ID, YouTube URL, or another supported video URL), or drag and drop a local video file onto the page. When dropping a local video, you can optionally enter the original video URL to fill in the song title, artist, and footer credit.
+2. Select the output formats you want and start the conversion. Progress is displayed in the active tasks section; a song typically takes one to several minutes.
+3. Finished scores appear in the score list: click any file to download or open it, and use the review button to inspect measures with low-confidence recognition (with cropped screenshots) so you can double-check them against the video in Guitar Pro.
+4. Use the Bilibili login button in the top-right corner to scan a QR code with the mobile app for higher-resolution downloads and better recognition accuracy.
 
-YouTube 视频要能正常访问 YouTube：平时用代理的话，打开系统代理后再转。
+For YouTube videos, ensure YouTube is reachable from your machine; if you use a proxy, enable your system proxy before converting.
 
-## 文件存在哪里
+## Where Files Are Stored
 
-所有东西都在 `video2score` 这个文件夹里，不往别处写：
+Everything stays inside the `video2score` folder—nothing is written elsewhere:
 
 ```text
 video2score/
-  data/jobs/      每首谱一个文件夹
-  data/uploads/   拖进来的视频
-  data/trash/     页面上删除的谱和只有它用的视频（需要时可以拿回来）
-  data/config/    B 站登录信息
-  data/logs/      运行日志（出问题时可以发给作者）
+  data/jobs/      One folder per score
+  data/uploads/   Local video files dropped into the UI
+  data/trash/     Deleted scores and videos used only by them (recoverable until emptied)
+  data/config/    Bilibili login credentials
+  data/logs/      Runtime logs (helpful when reporting issues)
 ```
 
-- **腾空间**：页面上"我的谱"右边的"清空回收站"会真的删掉 `data/trash/` 里的东西。
-- **卸载**：直接删掉整个 `video2score` 文件夹。
-- **升级**：有新版本时页面顶上会提示，点"更新并重启"就自动下载、安装、重新打开，`data` 里的东西都保留（要能访问 GitHub）。也可以手动：解压新版本后，把旧版本的 `data` 文件夹拷进去。
+- **Free up space**: Clicking the Empty Trash button next to the score list permanently deletes everything in `data/trash/`.
+- **Uninstall**: Delete the entire `video2score` folder.
+- **Upgrade**: When a new version is available, a banner appears at the top of the page. Click Update & Restart to download, install, and relaunch automatically while keeping everything in `data/` (requires access to GitHub). You can also upgrade manually by unzipping the new release and copying your old `data/` folder into it.
 
-## 版权
+## Copyright
 
-转出的谱只供个人学习、练习使用。每页页脚都印着原视频的作者和链接，请尊重扒谱作者的劳动，不要把转出的谱拿去转卖或冒充原创。
+Converted scores are for personal study and practice only. Every page footer prints the original video creator and URL. Please respect transcribers' work—do not resell converted scores or pass them off as original work.
 
-本程序用到的第三方软件和它们的许可证见 `THIRD_PARTY_NOTICES.txt`。
+Third-party software bundled with this application and their licenses are listed in `THIRD_PARTY_NOTICES.txt`.

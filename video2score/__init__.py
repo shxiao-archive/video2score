@@ -1,3 +1,3 @@
-"""动态谱视频到位图 PDF，五线谱再转 MusicXML。"""
+"""Convert scrolling-score videos to bitmap PDFs, and convert staff/TAB scores to MusicXML."""
 
 __version__ = "1.13.6"

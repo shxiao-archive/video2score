@@ -1,6 +1,7 @@
-"""按需生成核对图：tab_issues.json 里每个要核对的小节拼一张图（小节号、视频时间、提醒、识别出的音、原图、干净图）。
+"""On-demand review image generator: stitches one inspection image per flagged measure in `tab_issues.json`
+(measure number, video timestamp, alert text, recognized notes, raw image, and cleaned image).
 
-不进默认转谱流程，也不调 alphaTab / 浏览器；`video2score review --job <作业>` 才跑。
+Not part of the default pipeline and does not invoke alphaTab or a browser; run via `video2score review --job <job>`.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from video2score.images import read_gray, write_image
 from video2score.ocr import _FONT_DIRS
 from video2score.xmldiff import _read
 
-# 能显示中文的字体，按顺序找第一个有的。
+# Candidate CJK-capable fonts, tried in order.
 _CJK_FONTS = ("msyh.ttc", "simhei.ttf", "simsun.ttc", "NotoSansCJK-Regular.ttc", "NotoSansSC-Regular.otf", "wqy-microhei.ttc", "PingFang.ttc", "Hiragino Sans GB.ttc")
 _WIDTH = 900
 _FONT_SIZE = 18
@@ -33,7 +34,7 @@ def _font():
                     return ImageFont.truetype(str(path), _FONT_SIZE)
                 except OSError:
                     continue
-    # shortcut: 找不到中文字体时用 Pillow 自带字体，中文会显示成方框；要在这种机器上用再带一份字体。
+    # shortcut: falls back to Pillow's built-in font when no CJK font is found (Chinese renders as tofu); bundle a font if needed on such hosts.
     return ImageFont.load_default()
 
 
@@ -45,7 +46,7 @@ def _clock(seconds) -> str | None:
 
 
 def notes_text(measure) -> str:
-    """一小节 TAB 行识别出的音，按拍点排：“弦/品”，同一拍的和弦用 + 连，休止写“休”。"""
+    """Format recognized TAB notes in a measure by onset: "string/fret", chords joined with '+', and rests with the localized rest label."""
     groups: list[tuple[tuple, list[str]]] = []
     for note in sorted(measure.staves.get("tab", []), key=lambda item: (item.onset, item.grace)):
         f = note.features
@@ -87,13 +88,13 @@ def _pad(image: np.ndarray, width: int) -> np.ndarray:
 
 
 def write_review(job_dir: Path, out: Path | None = None) -> list[Path]:
-    """给作业里每个有小节图的提醒拼一张核对图，写到 out（默认作业目录的 review/），返回写出的图。"""
+    """Stitch a review image for each flagged measure with an image into `out` (default `<job>/review/`), returning written paths."""
     listed = json.loads((job_dir / "tab_issues.json").read_text(encoding="utf-8"))
     score = job_dir / "score.musicxml"
     measures = _read(score, False) if score.is_file() else {}
     if out is None:
         out = job_dir / "review"
-        # 默认目录只放核对图：上次的先清掉，免得已经修好的小节还留着图。--out 指的目录不动。
+        # Default folder holds only review images: clear stale PNGs so fixed measures do not linger; leave custom --out untouched.
         for old in out.glob("*.png"):
             old.unlink()
     font = _font()
@@ -102,10 +103,10 @@ def write_review(job_dir: Path, out: Path | None = None) -> list[Path]:
         if item.get("number") is None or not item.get("image"):
             continue
         images = [(label, read_gray(job_dir / item[key])) for key, label in (("raw", "原图"), ("image", "干净图")) if item.get(key)]
-        # 窄小节放大到看得清（整数倍、最近邻，不糊）。
+        # Upscale narrow measures by an integer factor (nearest-neighbor) so details stay crisp.
         images = [(label, np.kron(image, np.ones((k, k), np.uint8))) for label, image in images if image is not None for k in [min(4, max(1, _WIDTH // 3 // image.shape[1]))]]
         width = max([_WIDTH] + [image.shape[1] for _label, image in images])
-        # shortcut: 按 tab_issues 里的小节号去 MusicXML 里找；读出的小节号不连续时 MusicXML 会改号，可能对不上，那时摘要写“找不到”。
+        # shortcut: looks up MusicXML by the measure number from tab_issues; if detected numbers were non-contiguous and renumbered in MusicXML, falls back to "not found".
         measure = measures.get(str(item["number"]))
         lines = [f"第 {item['number']} 小节" + (f"  视频 {_clock(item.get('seconds'))}" if _clock(item.get("seconds")) else "")]
         lines += [f"· {text}" for text in item.get("issues") or []]
@@ -115,7 +116,7 @@ def write_review(job_dir: Path, out: Path | None = None) -> list[Path]:
             parts += [_header([label], width, font), _pad(image, width)]
         path = out / f"{int(item['number']):04d}.png"
         if path in written:
-            # 小节号重了（视频印的号回跳）：后面的加序号，不覆盖前面的。
+            # Duplicate measure number (printed numbers jumped backward in video): append index to avoid overwriting.
             path = out / f"{int(item['number']):04d}-{len(written)}.png"
         out.mkdir(parents=True, exist_ok=True)
         write_image(path, np.vstack(parts))

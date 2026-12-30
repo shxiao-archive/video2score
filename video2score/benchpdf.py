@@ -1,17 +1,20 @@
-"""在"视频 + 标准答案"配对上跑一遍，看拼出来的小节全不全、干净图有没有丢音符、识别对不对。
+"""Run benchmark evaluation on "video + ground-truth reference" pairs to check measure completeness,
+ink preservation in cleaned images, and recognition accuracy.
 
-python -m video2score bench-pdf                                   全部（复用每个视频最近一次的作业）
-python -m video2score bench-pdf --rerun                           重新跑视频
-python -m video2score bench-pdf <曲名> <曲名>                      只跑这几首（jobs/_user_test 下的文件夹名）
-python -m video2score bench-pdf --pdf                             改成从原谱 PDF（GP 导出的矢量谱）转
-python -m video2score bench-pdf --jobs=6                          几首同时跑（每首一个新进程，内存峰值就是这一首的），输出照旧按曲名顺序
-python -m video2score bench-pdf --against=<基线.json> [--exact]    和上次基线逐首对比，有退步（或 --exact 下有字节变化）返回非零
-python -m video2score bench-pdf --from-jobs=<作业目录>             在临时目录里用已有小节图重读 TAB，不改动原作业目录
-python -m video2score bench-pdf --snapshot=<作业目录>              只读统计已有作业目录并写基线 JSON，不重跑
-python -m video2score bench-pdf --diff <旧.json> <新.json>         直接对比两份已保存的基线 JSON
+python -m video2score bench-pdf                                     run all (reusing each video's latest job)
+python -m video2score bench-pdf --rerun                             reprocess videos from scratch
+python -m video2score bench-pdf <song> <song>                       run only the listed song folders under jobs/_user_test
+python -m video2score bench-pdf --pdf                               transcribe from reference vector PDFs (GP export) instead
+python -m video2score bench-pdf --jobs=6                            run N songs in parallel (one process per song, keeping per-song peak RSS); output stays ordered
+python -m video2score bench-pdf --against=<base.json> [--exact]     compare per song against baseline JSON; non-zero exit on regression (or byte diff under --exact)
+python -m video2score bench-pdf --from-jobs=<jobs_dir>              re-read TAB from existing measure images in a temp dir without mutating source jobs
+python -m video2score bench-pdf --snapshot=<jobs_dir>               read-only stats snapshot of existing jobs to JSON without re-running
+python -m video2score bench-pdf --diff <old.json> <new.json>        diff two saved baseline JSON snapshots directly
 
-测试集在 jobs/_user_test/<曲名>/：标准答案（MusicXML 优先，.musicxml 或 GP8 导出的 .xml；没有就用 Guitar Pro 导出的原谱 PDF；只有 .gp 时只比小节数），
-加上视频（source-1080.mp4 或 source.mp4；没有的话按 source.txt 里的 B 站链接下载成 source.mp4）。每首的明细写到作业目录的 compare.txt。
+Test corpus layout under jobs/_user_test/<song>/: ground truth (MusicXML preferred: .musicxml or GP8 .xml;
+otherwise Guitar Pro reference PDF; if only .gp exists, only measure counts are compared) plus video
+(source-1080.mp4 or source.mp4; if missing, downloaded from the Bilibili URL in source.txt to source.mp4).
+Per-song details are written to compare.txt in each job directory.
 """
 
 from __future__ import annotations
@@ -88,7 +91,7 @@ def _flag_value(args: list[str], name: str) -> str | None:
 
 
 def _strip_flags(args: list[str]) -> list[str]:
-    """去掉所有选项和它们紧跟的值，只留位置参数（曲名，或 --diff 后的两个 JSON 路径）。"""
+    """Strip all CLI options and their values, keeping only positional arguments (song names, or two JSON paths after --diff)."""
     valued = {"--jobs", "--against", "--from-jobs", "--snapshot", "--out", "--jobs-dir", "--test-dir"}
     out: list[str] = []
     skip = False
@@ -143,8 +146,8 @@ def main(argv: list[str] | None = None) -> int:
     for folder in sorted(TEST_DIR.iterdir()):
         if not folder.is_dir() or (wanted and folder.name not in wanted):
             continue
-        # 标准答案：有 MusicXML 用 MusicXML（逐音校对过），没有再读原谱 PDF。
-        # GP8 导出的 MusicXML 扩展名是 .xml。
+        # Ground truth: prefer MusicXML (note-by-note verified), then reference PDF.
+        # GP8 exports MusicXML with the .xml extension.
         answers = sorted(folder.glob("*.musicxml")) or sorted(folder.glob("*.xml")) or sorted(folder.glob("*.pdf")) or sorted(folder.glob("*.gp"))
         if answers:
             songs.append((folder, answers))
@@ -174,16 +177,16 @@ def main(argv: list[str] | None = None) -> int:
             metrics["songs"][folder.name] = song_metrics
         _report_peaks({os.getpid(): _peak_memory()})
     else:
-        # 要下载的视频先在这里一首一首下好；时长最长的先交出去，最后不会只剩一首长的在跑。
+        # Download any missing videos sequentially first; schedule longest videos first to avoid a long tail at the end.
         lengths = []
         for folder, _answers in songs:
             try:
                 video = _video(folder)
                 fps, count = video_info(video)
                 lengths.append((count / fps, video.stat().st_size))
-            except Exception:  # 子进程里再找一次视频，出错照常记到这一首
+            except Exception:  # Worker will try again and record the error under this song
                 lengths.append((0.0, 0))
-        # 每个进程只用一个线程：几个进程同时跑，各自再开满线程只会互相抢核。要在建进程之前设，子进程导入 numpy 时读。
+        # Limit each worker process to a single thread so parallel workers do not oversubscribe CPU cores; must be set before spawning so numpy reads it on import.
         os.environ["OPENBLAS_NUM_THREADS"] = "1"
         os.environ["OMP_NUM_THREADS"] = "1"
         rows: list[str | None] = [None] * len(songs)
@@ -199,7 +202,7 @@ def main(argv: list[str] | None = None) -> int:
                     peaks[pid] = peak
                     song_metrics["peak_mb"] = round(peak / 2**20) if peak else None
                     metrics["songs"][songs[index][0].name] = song_metrics
-                except Exception as exc:  # 进程整个挂了（比如内存不够被杀）：没跑完的每首都记出错
+                except Exception as exc:  # Worker crashed (e.g., OOM kill): record error for every unfinished song
                     rows[index] = f"{songs[index][0].name}: 出错 {exc!r}"
                     metrics["songs"][songs[index][0].name] = {"status": "error", "error": repr(exc)}
                 while printed < len(rows) and rows[printed] is not None:
@@ -210,12 +213,12 @@ def main(argv: list[str] | None = None) -> int:
     written = _write_metrics(metrics, Path(out_path) if out_path else None)
     if against:
         return _print_comparison(Path(against), written, exact=exact)
-    # 没有基线可比：至少每首都得跑成，曲名打错（一首都没有）也算失败。
+    # Without a baseline to compare against, require at least one song and all songs to succeed (typos in song names fail).
     return 0 if songs and all(song.get("status") == "ok" for song in metrics["songs"].values()) else 1
 
 
 def _init_worker(jobs_dir: str, test_dir: str) -> None:
-    """子进程是重新导入的模块：作业目录按父进程当时的设置（可能被换到别处）再设一遍。"""
+    """Reapply parent JOBS_DIR and TEST_DIR overrides in newly spawned worker processes."""
     global JOBS_DIR, TEST_DIR
     jobs.JOBS_DIR = JOBS_DIR = Path(jobs_dir)
     TEST_DIR = Path(test_dir)
@@ -228,7 +231,7 @@ def _one_in_worker(folder: Path, answers: list[Path], mode: str, latest: dict[st
 
 
 def _stage_reread_copy(source_job: Path) -> tuple[tempfile.TemporaryDirectory[str], Path, Path | None]:
-    """在临时目录里给已有作业建一份轻量化只读副本（图片目录用 junction/symlink，不复制图片、不改原目录）。"""
+    """Create a lightweight read-only staging copy of an existing job in a temp dir (junction/symlink for measures/ to avoid copying images or mutating the source job)."""
     temp = tempfile.TemporaryDirectory(prefix="v2s-bench-")
     staged = Path(temp.name) / source_job.name
     staged.mkdir()
@@ -252,7 +255,7 @@ def _stage_reread_copy(source_job: Path) -> tuple[tempfile.TemporaryDirectory[st
 
 def _cleanup_stage(temp: tempfile.TemporaryDirectory[str] | None, linked: Path | None) -> None:
     if linked is not None and linked.exists():
-        # 先断开目录联接再删临时目录，避免影响原作业里的 measures/。
+        # Unlink the directory junction/symlink before cleaning up the temp dir so the source job's measures/ is untouched.
         linked.unlink()
     if temp is not None:
         temp.cleanup()
@@ -265,7 +268,7 @@ def _one(
     latest: dict[str, Path],
     metrics: dict[str, Any] | None = None,
 ) -> str:
-    """跑一首、和答案比，返回要打印的那几行。"""
+    """Run one song, compare against ground truth, and return formatted summary lines."""
     started = time.time()
     temp_stage: tempfile.TemporaryDirectory[str] | None = None
     linked_measures: Path | None = None
@@ -292,12 +295,12 @@ def _one(
         else:
             job_dir = source_job
             if job_dir is None:
-                # 和界面、命令行的步骤一样：先抓小节，再读 TAB（run 里 _tab_and_export 也只调 write_tab_score）。
-                # 读 TAB 放到 run 返回后、同一进程里做：直接拿到读出的小节比结构，不用再读一遍。
+                # Mirror the UI/CLI pipeline: capture measures first, then read TAB (run's _tab_and_export also just calls write_tab_score).
+                # Run TAB recognition here in the same process so we retain the returned measure list for structure alignment without re-reading.
                 timer = _PhaseTimer()
                 job_dir = run(str(video), Options(instrument=instrument, tab=False), progress=timer)
                 timer("读 TAB 和节奏……")
-            # 复用作业时也按现在的识别代码重新读 TAB、导出 MusicXML（不用重跑视频）。
+            # Even when reusing a job, re-run current TAB recognition and MusicXML export without reprocessing the video.
             manifest = load_manifest(job_dir)
             manifest.setdefault("artifacts", {})
             manifest["instrument"] = instrument
@@ -322,7 +325,7 @@ def _one(
                 metrics["measures_sha256"] = _measures_png_sha256(job_dir / "measures")
 
         if answers[0].suffix.lower() == ".gp":
-            # 没有读 .gp 的代码，只比小节数：丢没丢小节一眼能看出来。
+            # No .gp parser here; compare measure counts only so dropped measures are immediately visible.
             ours_bars = sum(1 + item.rests_after for item in measures) if measures is not None else _xml_bar_count(job_dir / "score.musicxml")
             ans_bars = _gp_bars(answers[0])
             bars = f"小节数 答案 {ans_bars} / 我们 {ours_bars}"
@@ -341,7 +344,7 @@ def _one(
             result = compare_xml(job_dir / "score.musicxml", answers[0])
             core = result.core
             lines = core.lines
-            # 再直接对照两个 XML 的原文（双谱表、符杠、符干、闷音、拍号的写法），明细写 xmldiff.txt。
+            # Also diff raw MusicXML elements directly (dual staves, beams, stems, mutes, time signatures) and write details to xmldiff.txt.
             diff_out = None if mode in ("snapshot", "from_jobs") else (job_dir / "xmldiff.txt")
             direct = run_diff(job_dir / "score.musicxml", answers[0], diff_out)
         else:
@@ -388,7 +391,7 @@ def _one(
                     role: {key: value[1] for key, value in items.items() if value[1]}
                     for role, items in direct.counts.items()
                 }
-    except Exception as exc:  # 一首出错不影响别的
+    except Exception as exc:  # Error in one song must not abort the remaining songs
         if metrics is not None:
             metrics["status"] = "error"
             metrics["error"] = str(exc)
@@ -463,10 +466,10 @@ def _bar_sort_key(value: str) -> tuple[int, str]:
 
 
 def compare_snapshots(base: dict[str, Any], current: dict[str, Any], *, exact: bool = False) -> dict[str, Any]:
-    """逐首对比两份基准快照，返回变化明细和是否退步。"""
+    """Compare two benchmark snapshots per song and return change details and regression status."""
     base_songs: dict[str, Any] = base.get("songs") or {}
     curr_songs: dict[str, Any] = current.get("songs") or {}
-    if current.get("wanted"):  # 只跑了指定的几首：基线里别的歌不算缺
+    if current.get("wanted"):  # Only a subset of songs was run: other baseline songs are not treated as missing
         base_songs = {name: song for name, song in base_songs.items() if name in current["wanted"]}
     only_base = sorted(set(base_songs) - set(curr_songs))
     only_curr = sorted(set(curr_songs) - set(base_songs))
@@ -537,7 +540,7 @@ def compare_snapshots(base: dict[str, Any], current: dict[str, Any], *, exact: b
 
         count_ups: list[str] = []
         old_marks, new_marks = old.get("marks") or {}, new.get("marks") or {}
-        for key in old_marks:  # 每一项都是越大越好；旧基线没记的不比
+        for key in old_marks:  # Higher is better for every mark metric; skip metrics absent from older baselines
             ov, nv = old_marks[key], new_marks.get(key, 0)
             if nv != ov:
                 reasons.append(f"{key} {abs(ov)}→{abs(nv)}")
@@ -615,7 +618,7 @@ def _print_comparison(base_path: Path, current_path: Path, *, exact: bool = Fals
 
 
 def _peak_memory() -> int | None:
-    """本进程到现在为止的内存峰值。Windows 用 PeakWorkingSetSize，macOS/Linux 用 rusage。"""
+    """Return peak memory usage (bytes) of the current process: PeakWorkingSetSize on Windows, rusage on macOS/Linux."""
     if sys.platform != "win32":
         try:
             import resource
@@ -651,7 +654,7 @@ def _peak_memory() -> int | None:
 
 
 def _report_peaks(peaks: dict[int, int | None]) -> None:
-    """每个进程的内存峰值打到 stderr，不混进比对结果。"""
+    """Print per-process peak memory to stderr so it does not pollute stdout comparison output."""
     known = sorted((peak for peak in peaks.values() if peak), reverse=True)
     if known:
         text = "、".join(f"{peak / 2**20:.0f}" for peak in known)
@@ -659,7 +662,7 @@ def _report_peaks(peaks: dict[int, int | None]) -> None:
 
 
 def _write_metrics(metrics: dict[str, Any], out_path: Path | None = None) -> Path:
-    """把基准指标写到 jobs/_bench（或指定路径），避免混入作业产物和比较结果。"""
+    """Write benchmark metrics to jobs/_bench (or out_path), separate from job artifacts and comparison outputs."""
     if out_path is not None:
         path = out_path
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -673,7 +676,7 @@ def _write_metrics(metrics: dict[str, Any], out_path: Path | None = None) -> Pat
 
 
 def _pdf_bench(wanted: set[str]) -> int:
-    """PDF 输入：每首的原谱 PDF 转一遍，和 MusicXML 答案比。"""
+    """PDF input benchmark: transcribe each song's reference PDF and compare against its MusicXML answer."""
     for folder in sorted(TEST_DIR.iterdir()):
         answers = sorted(folder.glob("*.musicxml")) or sorted(folder.glob("*.xml"))
         if not folder.is_dir() or (wanted and folder.name not in wanted) or not answers:
@@ -691,7 +694,7 @@ def _pdf_bench(wanted: set[str]) -> int:
 
 
 def _instrument(answer: Path) -> str:
-    """测试时替用户选乐器：MusicXML 答案按调弦（最低弦低于 C2 是贝斯），别的答案都是贝斯谱。"""
+    """Infer instrument for benchmark runs from MusicXML tuning (lowest string below C2 -> bass); default to bass otherwise."""
     from video2score.refxml import read_tuning
 
     tuning = read_tuning(answer) if answer.suffix.lower() in (".musicxml", ".xml") else None
@@ -719,7 +722,7 @@ def _video(folder: Path) -> Path:
 
 
 def _latest_jobs(root: Path | None = None) -> dict[str, Path]:
-    """每个视频（source.ref 或所在曲名目录）最近一次跑完的作业。整个作业目录只扫一遍。"""
+    """Map each video (by source.ref or parent song directory name) to its most recent completed job in a single directory scan."""
     folder = root or JOBS_DIR
     found: dict[str, Path] = {}
     if not folder.is_dir():

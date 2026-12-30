@@ -1,4 +1,4 @@
-"""把用户粘贴的东西变成本地视频文件：本地路径、B 站链接或 BV 号、YouTube 和其他视频网站链接（yt-dlp）。"""
+"""Resolve user-provided video sources into a local video file: local path, Bilibili URL/BV ID, or YouTube/other sites via yt-dlp."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from video2score.fetch import _BVID_RE, download_bilibili, percent_steps
 
 
 def classify_source(source: str) -> tuple[str, str]:
-    """返回 (类型, 引用)。类型是 local、bilibili 或 url。"""
+    """Return `(kind, ref)` where `kind` is one of `'local'`, `'bilibili'`, or `'url'`."""
     text = source.strip().strip('"')
     if not text:
         raise ValueError("缺少视频来源。")
@@ -19,7 +19,7 @@ def classify_source(source: str) -> tuple[str, str]:
             raise ValueError(f"不是文件：{path}")
         return "local", str(path.resolve())
     lowered = text.lower()
-    # B 站上不是普通视频的页面（番剧、直播）没有 BV 号，走不了 fetch.py，交给 yt-dlp。
+    # Non-standard Bilibili pages (bangumi, live streams) lack a BV ID and cannot use fetch.py; delegate to yt-dlp.
     if _BVID_RE.fullmatch(text) or "b23.tv" in lowered or ("bilibili.com" in lowered and _BVID_RE.search(text)):
         return "bilibili", text
     if lowered.startswith(("http://", "https://")):
@@ -28,7 +28,7 @@ def classify_source(source: str) -> tuple[str, str]:
 
 
 def fetch_video(source: str, kind: str, download_dir: Path, progress: Callable[[str], None] | None = None) -> Path:
-    """本地文件直接用；B 站走 fetch.py；YouTube 和其他网站交给 yt-dlp（progress 收到"取视频…… 35%"这样的下载进度）。"""
+    """Use local files directly; download Bilibili via fetch.py; delegate YouTube and other sites to yt-dlp (emitting percentage download progress)."""
     if kind == "local":
         return Path(source.strip().strip('"')).resolve()
     if kind == "bilibili":
@@ -37,8 +37,8 @@ def fetch_video(source: str, kind: str, download_dir: Path, progress: Callable[[
 
 
 def ytdlp_options() -> dict[str, Any]:
-    """yt-dlp 的公共设置：不打印进度条；YouTube 要用 JavaScript 运行环境解签名，用包里带的 Node（没有就找系统的）。
-    代理照系统设置（环境变量 HTTP(S)_PROXY，或 Windows / macOS 的系统代理）。"""
+    """Shared yt-dlp options: suppress console progress; configure Node as JS runtime for YouTube signature deciphering (bundled first, then PATH).
+    Proxies follow system settings (HTTP(S)_PROXY env vars or Windows/macOS system proxy)."""
     from video2score.paths import node
 
     options: dict[str, Any] = {
@@ -46,7 +46,7 @@ def ytdlp_options() -> dict[str, Any]:
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
-        # YouTube 对一次拉完的大文件常中途回 403：分成 10 MB 一段请求，出错重试。
+        # YouTube often returns 403 mid-stream on large single-request downloads: fetch in 10 MB chunks with retries.
         "http_chunk_size": 10 * 1024 * 1024,
         "retries": 10,
         "fragment_retries": 10,
@@ -58,7 +58,7 @@ def ytdlp_options() -> dict[str, Any]:
 
 
 def _expand_short_link(source: str) -> str:
-    """b23.tv 短链里没有 BV 号，先跟一次跳转。"""
+    """Resolve b23.tv short links via redirect since they do not contain a BV ID."""
     if _BVID_RE.search(source) or "b23.tv" not in source.lower():
         return source
     from curl_cffi import requests
@@ -68,7 +68,7 @@ def _expand_short_link(source: str) -> str:
 
 
 def _download_with_ytdlp(url: str, download_dir: Path, progress: Callable[[str], None] | None = None) -> Path:
-    """只要视频轨。优先 H.264，OpenCV 读 AV1 和部分 VP9 会失败。"""
+    """Download video track only, preferring H.264 because OpenCV fails on AV1 and some VP9 streams."""
     try:
         import yt_dlp
     except ImportError as exc:

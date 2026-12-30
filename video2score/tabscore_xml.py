@@ -1,6 +1,6 @@
-"""把合好的小节写成带弦、品的 MusicXML（五线谱 + TAB 两行谱）。
+"""Export assembled measures to MusicXML with string and fret markings (dual staff: standard notation + TAB).
 
-由 tabscore 再导出。
+Re-exported by tabscore.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from video2score.tabscore_tuning import _settle_dead_frets
 
 
 def written_numbers(measures: list[ScoreMeasure]) -> list[int]:
-    """每一格写进 MusicXML 的小节号：识别出的号（比已经写过的大才用），否则接着上一个号。"""
+    """Compute the MusicXML measure number for each cell: use the recognized number when strictly greater than the last written number, otherwise increment sequentially."""
     numbers: list[int] = []
     last = 0
     for measure in measures:
@@ -35,15 +35,15 @@ def write_musicxml(
     artist: str = "",
     rights: str = "",
 ) -> None:
-    """写成 Guitar Pro 8 能导入的 MusicXML：一个声部、两行谱（和 GP 导出、标准答案一样）。
+    """Write a Guitar Pro 8-compatible MusicXML file: single part with two staves (matching GP export and ground truth).
 
-    曲名写 work-title；原唱写 composer（GP 导出也是这样）；出处（视频作者和链接）写 rights，GP 读成版权一栏。
+    Song title goes into work-title; original artist goes into composer (matching GP export); attribution (video creator and URL) goes into rights (imported by GP as copyright).
 
-    - 第 1 行五线谱（贝斯低音谱号、吉他高音谱号，都按习惯高八度记谱，`<transpose>` 移回）：符干、符杠、
-      闷音的 x 符头、延音、连音、滑音、连线、击勾弦、滑入滑出、跳音、装饰音。
-    - 第 2 行 TAB（带调弦）：同样的音再写一遍，`dynamics="0"` 不发声，带弦和品。
+    - Staff 1 (standard notation: bass clef for bass, treble clef for guitar, notated an octave higher by convention with `<transpose>` shifting back): stems, beams,
+      x-noteheads for dead notes, ties, tuplets, slides, slurs, hammer-ons/pull-offs, slide-ins/slide-outs, staccato, and grace notes.
+    - Staff 2 (TAB with tuning): repeats the same notes with `dynamics="0"` (silent playback) plus string and fret numbers.
     """
-    # 下面推闷音的品会改小节里的音：在副本上改，调用方手里的 measures 保持读出来的样子。
+    # Inferring dead-note frets below mutates notes in place; work on a deep copy so the caller's measures remain untouched.
     measures = deepcopy(measures)
     marks = marks or Marks()
     strings = max((measure.strings for measure in measures), default=4)
@@ -127,11 +127,11 @@ def _attributes(
     if first:
         parts.append(f"        <divisions>{DIVISIONS}</divisions>")
     if fifths is not None:
-        # 调号只在开头和转调的小节写。
+        # Emit key signature only on the opening measure and on key changes.
         parts.append(f'        <key number="1"><fifths>{fifths}</fifths></key>')
         parts.append(f'        <key number="2" print-object="no"><fifths>{fifths}</fifths></key>')
     if time is not None:
-        # 拍号只在开头和换拍的小节写。
+        # Emit time signature only on the opening measure and on meter changes.
         beats, beat_type = time
         parts.append(f'        <time number="1"><beats>{beats}</beats><beat-type>{beat_type}</beat-type></time>')
         parts.append(f'        <time number="2" print-object="no"><beats>{beats}</beats><beat-type>{beat_type}</beat-type></time>')
@@ -144,9 +144,9 @@ def _attributes(
         parts.append('        <clef number="2"><sign>TAB</sign><line>5</line></clef>')
         parts.append('        <staff-details number="2">')
         parts.append(f"          <staff-lines>{len(tuning)}</staff-lines>")
-        # MusicXML 的 line 1 是最下面那条线（音最低的弦）。
+        # In MusicXML, line 1 is the bottom line (lowest-pitched string).
         for line, midi in enumerate(reversed(tuning), start=1):
-            # 调弦的黑键写成降号：降半音调弦是 E♭ A♭ D♭ G♭，不写成 D♯ G♯ C♯ F♯（GP 和谱面都这么印）。
+            # Spell black-key tuning pitches with flats: half-step down is Eb Ab Db Gb, not D# G# C# F# (matching GP and printed scores).
             step, alter, octave = _spell(midi, -1)
             alter_xml = f"<tuning-alter>{alter}</tuning-alter>" if alter else ""
             parts.append(
@@ -154,12 +154,12 @@ def _attributes(
                 f"<tuning-octave>{octave}</tuning-octave></staff-tuning>"
             )
         parts.append("        </staff-details>")
-        # 五线谱按习惯高八度记谱，实际音高低八度。
+        # Standard notation is written an octave higher by convention; transpose playback down one octave.
         parts.append(
             '        <transpose number="1"><diatonic>0</diatonic><chromatic>0</chromatic><octave-change>-1</octave-change></transpose>'
         )
     if multirest > 1:
-        # GP 里显示成合并休止（每小节照样写休止）。
+        # Displayed as a multi-measure rest in GP (while still writing individual rest measures).
         parts.append(f'        <measure-style><multiple-rest use-symbols="no">{multirest}</multiple-rest></measure-style>')
     parts.append("      </attributes>")
     return "\n".join(parts)
@@ -169,10 +169,12 @@ _LEVELS = {"eighth": 1, "16th": 2, "32nd": 3}
 
 
 def _beams(notes: list[ScoreNote], time: tuple[int, int]) -> list[list[tuple[int, str]]]:
-    """每个音的符杠（第几道、begin / continue / end / hook）。
+    """Compute beam specs for each note: list of (beam level, begin / continue / end / hook).
 
-    两个相邻的发声的音（装饰音不算，中间可以隔休止）连不连：图上读到了就按图（ScoreNote.beam_next），
-    没读到按拍子分组（x/8 拍里三个八分一组，其余一拍一组）。第二、三道杠只连两边都够短的音，单出来的写成小钩。
+    Whether two adjacent sounding notes (excluding grace notes; rests may intervene) are beamed together follows the
+    detected image flag (ScoreNote.beam_next) when available, otherwise falls back to metric grouping (3 eighths per
+    group in compound x/8 meters, 1 beat per group otherwise). Secondary/tertiary beams connect only notes that are
+    short enough on both sides; isolated sub-beams become hooks.
     """
     main = [index for index, note in enumerate(notes) if not note.grace]
     beats, beat_type = time
@@ -209,8 +211,8 @@ def _beams(notes: list[ScoreNote], time: tuple[int, int]) -> list[list[tuple[int
             elif before:
                 value = "end"
             elif number > 1 and (index in links or index in back):
-                # GP 导出的小钩一律写 forward hook（组尾的也是），朝哪边由它自己排，照它写。
-                # 组尾带延音的音写成 backward hook 时，导入 GP 后延音线不见了。
+                # GP always exports sub-beam hooks as "forward hook" (even at group end) and lays out direction itself; match that convention.
+                # Using "backward hook" on a tied note at the end of a beam group causes GP to drop the tie on import.
                 value = "forward hook"
             else:
                 continue
@@ -224,8 +226,8 @@ def _stems(
     bass: bool,
     beams: list[list[tuple[int, str]]],
 ) -> list[str | None]:
-    """五线谱的符干方向：图上读到的照用；没读到的按符头在中线以上朝下、以下朝上；同一组符杠下的音统一朝多数那边。"""
-    middle = 50 if bass else 71  # 低音谱号中线 D3、高音谱号中线 B4（记谱音高）
+    """Resolve stem directions on the standard staff: use detected directions when present; otherwise default to down on/above the middle line and up below it; unify each beam group to its majority direction."""
+    middle = 50 if bass else 71  # Middle line written pitch: D3 (bass clef) or B4 (treble clef)
     stems: list[str | None] = []
     for note in notes:
         if note.rest or not note.frets:
@@ -247,7 +249,7 @@ def _stems(
         if value == "end" and group:
             directions = [stems[i] for i in group if stems[i]]
             if directions:
-                common = max(directions, key=directions.count)  # 平票取组里靠前的音，不看集合的哈希顺序
+                common = max(directions, key=directions.count)  # Tie-break by earliest note in the group (deterministic, independent of set hash order)
                 for i in group:
                     stems[i] = common
             group = []
@@ -262,7 +264,7 @@ def _note_xml(
     beams: list[tuple[int, str]] | None = None,
     stem: str | None = None,
 ) -> list[str]:
-    """一个音（和弦是几个 <note>）。staff 1 是五线谱（记谱高八度、符干、符杠），staff 2 是 TAB（不发声、弦和品）。"""
+    """Serialize a note (or chord as multiple <note> elements). Staff 1 is standard notation (octave-up pitch, stems, beams); staff 2 is TAB (silent, string and fret)."""
     tab = staff == 2
     voice = 2 if tab else 1
     head = '<note dynamics="0">' if tab else "<note>"
@@ -324,7 +326,7 @@ def _note_xml(
             inner += _ornaments_xml(note.marks, number) + _articulations_xml(note.marks)
             if "fermata" in note.marks:
                 inner += '<fermata type="upright"/>'
-            # 拍弦、勾弦 GP 写成 <notations> 里的处理指令（MusicXML 没有对应元素），GP 导入时照这个还原。
+            # GP writes slap/pop as a processing instruction inside <notations> (MusicXML has no native element) and restores it on import.
             for attack in ("slap", "pop"):
                 if attack in note.marks:
                     inner += f'<?GP <root><bass-attack type="{attack}"/></root>?>'
@@ -341,7 +343,7 @@ def _note_xml(
 
 
 def _mark_xml(marks: set[str], number: int = 1) -> str:
-    """两音之间的滑音、击勾弦的连线（MusicXML 的 <slide>、<slur> 成对写起止）。五线谱编号 1，TAB 编号 2。"""
+    """Emit paired <slide> and <slur> start/stop elements between notes. Numbered 1 on the standard staff and 2 on TAB."""
     out = ""
     if "slide-stop" in marks:
         out += f'<slide type="stop" number="{number}" line-type="solid"/>'
@@ -355,7 +357,7 @@ def _mark_xml(marks: set[str], number: int = 1) -> str:
 
 
 def _technical_xml(marks: set[str], number: int = 1) -> str:
-    """击弦、勾弦：前一个音写 start（带 H / P 字样），后一个音写 stop。推弦写幅度（半音数，GP 谱上标的是全音数）。"""
+    """Emit hammer-on/pull-off (start with H/P label on the first note, stop on the second) and bends (in semitones; GP displays whole steps)."""
     out = ""
     for mark in sorted(marks):
         if mark.startswith("bend-"):
@@ -370,7 +372,7 @@ def _technical_xml(marks: set[str], number: int = 1) -> str:
 
 
 def _ornaments_xml(marks: set[str], number: int = 1) -> str:
-    """揉弦：GP 导出成波浪线，揉弦的音写 start、下一个音写 stop。"""
+    """Emit vibrato wavy lines as GP exports them: start on the vibrato note, stop on the following note."""
     items = ""
     if "vibrato-stop" in marks:
         items += f'<wavy-line type="stop" number="{number}"/>'
@@ -380,7 +382,7 @@ def _ornaments_xml(marks: set[str], number: int = 1) -> str:
 
 
 def _articulations_xml(marks: set[str]) -> str:
-    """滑入、滑出、跳音写在 <articulations> 里（GP 导入认 scoop / plop / doit / falloff）。"""
+    """Emit slide-ins, slide-outs, staccato, and accents inside <articulations> (GP recognizes scoop / plop / doit / falloff)."""
     items = [f"<{name}/>" for name in ("scoop", "plop", "doit", "falloff", "staccato", "accent") if name in marks]
     if "strong-accent" in marks:
         items.append('<strong-accent type="up"/>')
@@ -388,7 +390,7 @@ def _articulations_xml(marks: set[str]) -> str:
 
 
 def _spell(midi: int, fifths: int = 0) -> tuple[str, int, int]:
-    """音名：降号调（fifths < 0）里黑键写成降号（B♭ 而不是 A♯），其余写成升号。"""
+    """Spell a MIDI pitch as (step, alter, octave): use flats in flat keys (fifths < 0, e.g., Bb instead of A#), sharps otherwise."""
     if fifths < 0 and _ALTERS[midi % 12]:
         step = _STEPS[(midi + 1) % 12]
         return step, -1, (midi + 1) // 12 - 1

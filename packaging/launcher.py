@@ -1,4 +1,4 @@
-"""video2score 的启动入口（PyInstaller 打包用）：打开本机网页界面。"""
+"""Entry point for video2score (used by PyInstaller): launches the local web UI."""
 
 import sys
 

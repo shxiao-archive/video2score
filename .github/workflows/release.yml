@@ -1,5 +1,5 @@
-# 打包 video2score 免安装包：Windows x64、macOS arm64（Apple 芯片）、macOS x64（Intel，macos-15-intel 是最后一个 Intel 镜像）。
-# 手动触发时只上传构建产物；推送 v* 标签（如 v1.0.0）时另外发布成 GitHub Release。
+# Build portable video2score packages: Windows x64, macOS arm64 (Apple Silicon), and macOS x64 (Intel; macos-15-intel is the final Intel runner image).
+# Manual runs upload build artifacts only; pushing a v* tag (e.g. v1.0.0) also publishes a GitHub Release.
 name: release
 
 on:
@@ -19,18 +19,18 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-      # 包名用 __version__，自动更新按标签拼包名去找：两者不一致，用户就收不到更新。
-      - name: 核对标签和版本号
+      # Archive names use __version__, and auto-update builds the expected archive name from the tag; a mismatch breaks updates.
+      - name: Verify tag and version
         if: startsWith(github.ref, 'refs/tags/v')
-        run: python -c "import os, sys, video2score as v; tag = os.environ['GITHUB_REF_NAME']; sys.exit(None if tag == 'v' + v.__version__ else f'标签 {tag} 和 video2score/__init__.py 的版本 {v.__version__} 不一致')"
+        run: python -c "import os, sys, video2score as v; tag = os.environ['GITHUB_REF_NAME']; sys.exit(None if tag == 'v' + v.__version__ else f'Tag {tag} does not match version {v.__version__} in video2score/__init__.py')"
         env:
           PYTHONIOENCODING: utf-8
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
-      - name: 装依赖
+      - name: Install dependencies
         run: python -m pip install -r requirements.txt -r requirements-build.txt
-      - name: 打包并自检
+      - name: Build and self-test
         run: python packaging/build.py
         env:
           PYTHONIOENCODING: utf-8
@@ -51,8 +51,8 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      # 重跑时 Release 已经在了：补传并覆盖附件。上次传到一半断了会留下草稿，所以最后再公开一次。
-      - name: 发布
+      # On reruns the Release already exists: upload and overwrite assets. An interrupted upload may leave a draft, so publish it again at the end.
+      - name: Publish release
         run: |
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"; then
             gh release upload "$GITHUB_REF_NAME" dist/*.zip --clobber --repo "$GITHUB_REPOSITORY"

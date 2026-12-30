@@ -1,13 +1,13 @@
-# PyInstaller 打包配置（onedir）。由 packaging/build.py 调用，不要直接跑：它先准备好 build/node 里的 Node、build/chrome 里的浏览器。
+# PyInstaller build spec (onedir). Invoked by packaging/build.py — do not run directly, as build.py prepares Node in build/node and the browser in build/chrome first.
 #
-# 包里的布局（paths.py 按这个找）：
-#   _internal/（mac 是 video2score.app/Contents/Frameworks 与 Resources）
-#     resources/            glyphs.npz、font_widths.json、gp_template/
-#     web/                  界面的 index.html、app.js、style.css
-#     alphatab/             render.mjs、print.mjs、node_modules（alphaTab、Puppeteer）
-#     node/node(.exe)       自带的 Node
-#     chrome/               打印 PDF 用的 chrome-headless-shell（固定版本；mac 上不经过 PyInstaller，
-#                           由 build.py 原样拷进 video2score.app/Contents/Resources/chrome/）
+# Bundle layout (resolved by paths.py):
+#   _internal/ (on macOS: video2score.app/Contents/Frameworks and Resources)
+#     resources/            glyphs.npz, font_widths.json, gp_template/
+#     web/                  Web UI index.html, app.js, style.css
+#     alphatab/             render.mjs, print.mjs, node_modules (alphaTab, Puppeteer)
+#     node/node(.exe)       Bundled Node.js binary
+#     chrome/               Pinned chrome-headless-shell for printing PDFs (on macOS, bypasses PyInstaller
+#                           and is copied verbatim by build.py into video2score.app/Contents/Resources/chrome/)
 import sys
 from pathlib import Path
 
@@ -29,12 +29,12 @@ datas = [
     (str(PACKAGE / "alphatab" / "node_modules"), "alphatab/node_modules"),
 ]
 if sys.platform == "win32":
-    # 整个文件夹原样放进去：可执行文件要和旁边的 .pak、icudtl.dat、动态库在一起。
-    # mac 上 PyInstaller 会去改动态库的装载路径（Google 的库不让改，改了签名也就坏了），所以 mac 另外拷。
+    # Bundle the entire directory verbatim: the executable requires the adjacent .pak, icudtl.dat, and shared libraries.
+    # On macOS, PyInstaller rewrites dylib load paths (which breaks Google's signed libraries), so build.py copies it separately.
     datas.append((str(CHROME), "chrome"))
 binaries = [(str(NODE), "node")]
 hiddenimports = collect_submodules("video2score") + collect_submodules("yt_dlp")
-# 这几个库没有现成的 PyInstaller hook：把它们的数据文件和动态库都带上。
+# These packages lack built-in PyInstaller hooks: collect their data files and shared libraries explicitly.
 for package in ("curl_cffi", "pymupdf", "certifi", "qrcode", "yt_dlp_ejs"):
     found = collect_all(package)
     datas += found[0]
@@ -58,7 +58,7 @@ exe = EXE(
     exclude_binaries=True,
     name="video2score",
     icon=str(ICONS / ("video2score.ico" if sys.platform == "win32" else "video2score.icns")),
-    # Windows 留一个控制台窗口：显示地址和日志，关掉它就退出。mac 的 .app 没有窗口，在界面上点"退出"。
+    # Keep a console window on Windows to show the URL and logs (closing it exits the app). macOS .app has no console; users quit from the web UI.
     console=sys.platform != "darwin",
     upx=False,
 )

@@ -1,4 +1,4 @@
-"""读写图片。cv2.imread/imwrite 碰到中文路径会失败（返回 None / False），这里绕开文件名这一层。"""
+"""Image I/O helpers. `cv2.imread`/`imwrite` fail on non-ASCII (e.g., Chinese) paths by returning None/False, so this bypasses OpenCV's filename layer."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import numpy as np
 
 
 def read_gray(path: Path | str) -> np.ndarray | None:
-    """读成灰度图。文件不存在或损坏时返回 None，和 cv2.imread 一样。"""
+    """Read an image as grayscale. Returns None if missing or corrupted, matching `cv2.imread`."""
     try:
         data = np.fromfile(str(path), dtype=np.uint8)
     except OSError:

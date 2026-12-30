@@ -1,7 +1,7 @@
 {
   "name": "score-alphatab-render",
   "private": true,
-  "description": "用 alphaTab 把 Guitar Pro 文件排版成 SVG，再用 Puppeteer 控制无界面 Chrome 打印成 PDF（video2score/engrave.py 调用）",
+  "description": "Engraves Guitar Pro files to SVG with alphaTab and prints them to PDF using headless Chrome via Puppeteer (invoked by video2score/engrave.py)",
   "type": "module",
   "dependencies": {
     "@coderline/alphatab": "1.6.3",

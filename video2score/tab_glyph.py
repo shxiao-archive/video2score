@@ -1,6 +1,7 @@
-"""读 TAB 的底层：谱线和品位的数据结构、数字模板库（带缓存）、从小节图切出字形、认单个字形、按本视频字体校准模板。
+"""Low-level TAB reading primitives: staff/fret data structures, cached digit template bank,
+glyph extraction from measure images, single-glyph classification, and song-level font adaptation.
 
-模板库 tab_bank 的缓存只在这里有一份；tab、tab_segment、tab_marks 都从这里取。
+The `tab_bank` cache lives solely here; `tab`, `tab_segment`, and `tab_marks` all share it.
 """
 
 from __future__ import annotations
@@ -13,11 +14,11 @@ from video2score.numbers import _DIGIT_BANKS, _HOLES, _fit_glyph, _glyph_corr, _
 from video2score.ocr import _font_paths, fit_gray
 
 
-# 认一个字至少要这么像，并且比第二名高出这么多。
+# Minimum correlation and margin over runner-up required to classify a glyph.
 MIN_SCORE = 0.60
 MIN_MARGIN = 0.04
 
-# 模板里除了数字，还有 TAB 谱号的字母、括号和滑音斜线：认成它们的块不当品位。
+# Non-digit templates (TAB clef letters, parentheses, dead-note X, slide slashes) so matching blobs are not read as frets.
 _EXTRA = ("T", "A", "B", "(", ")", "x", "X", "/", "\\")
 
 Bank = tuple[tuple[str, np.ndarray], ...]
@@ -25,11 +26,12 @@ Bank = tuple[tuple[str, np.ndarray], ...]
 
 @dataclass
 class TabStaff:
-    """一组 TAB 谱线。lines 是小节图里的绝对 y，从上到下。"""
+    """A TAB staff's string lines. `lines` holds absolute y-coordinates in the measure image, top to bottom."""
 
     lines: tuple[float, ...]
     spacing: float
-    # 这首谱的字号：字块的大小按它量。0 是和弦距差不多，按弦距量；粗体大字比弦距高出两成以上时是字高（见 _large_digits）。
+    # Effective glyph height for this score: 0 means roughly equal to string spacing;
+    # for bold oversized digits (>1.2x spacing), holds the measured glyph height (see `_large_digits`).
     size: float = 0.0
 
     @property
@@ -53,43 +55,43 @@ class FretNote:
     left: int
     right: int
     score: float
-    # 带括号：延音（接前一个音）。GP、MuseScore 都这样画延音后的音。
+    # Parenthesized: tied continuation of the preceding note (Guitar Pro and MuseScore convention).
     paren: bool = False
-    # 后面紧跟的滑音斜线："/" 往上滑，"\\" 往下滑。slide_next：斜线后面同一组里还有音（从它滑到那个音），
-    # 否则是滑出（"/" 向上滑出，"\\" 向下滑出）。
+    # Trailing slide slash: "/" slides up, "\\" slides down. `slide_next` means another note follows
+    # in the same group (slide to that note); otherwise it is a slide-out ("/" up, "\\" down).
     slide: str | None = None
     slide_next: bool = False
-    # 前面紧挨的斜线（一组数字开头的斜线）：滑入，"/" 是从下滑入。
+    # Leading slide slash (at the start of a digit group): slide-in ("/" slides in from below).
     slide_in: str | None = None
-    # 后面那道斜线的横坐标（离前后哪个音近）。
+    # Horizontal center of the trailing slide slash (used to judge proximity to neighboring notes).
     slide_x: float | None = None
-    # 和下一个音之间既有斜线、又有弧线：连奏滑音，另写连线。
+    # Both a slash and an arc connect to the next note: legato slide (also emit a slur).
     slur_next: bool = False
-    # 斜线上方印着 "sl."：连奏滑音（只写滑音，不写连线）。
+    # "sl." printed above the slash: legato slide (emit slide only, no slur).
     legato: bool = False
-    # 闷音：TAB 上写 X，品位记 0。
+    # Dead note / mute: written as X in TAB, stored with fret = 0.
     dead: bool = False
-    # 上面搭着的弧线（击弦、勾弦）："start" 弧线往右伸，"stop" 往左伸。
+    # Slur/tie arc touching from above (H/P): "start" extends right, "stop" extends left.
     arc: str | None = None
-    # 和下一个音（同一根弦）之间有一道分开画的弧线（数字上方或下方）。
+    # Separate arc drawn above or below the digits connecting to the next note on the same string.
     arc_next: bool = False
-    # 弧线从这个音往右伸出去、从左边伸进来（只看得到靠着音的一截）。
+    # Arc extending right out of / left into this note (only the end near the note is visible).
     arc_out: bool = False
     arc_in: bool = False
-    # 比一般的数字小一号：装饰音。
+    # Smaller-than-normal digit: grace note.
     small: bool = False
-    # 投票时正好一半的帧读到它（两帧里只有一帧）：要清洗图也读得出来才留。
+    # Seen in exactly half of the frames (1 of 2 frames): keep only if confirmed on the cleaned image.
     weak: bool = field(default=False, repr=False)
-    # 斜线是一半对一半投出来的（两帧里只有一帧看到）：清洗图上同一个音没有斜线就去掉。
+    # Slide won a 50/50 frame tie (1 of 2 frames): drop if the same note on the cleaned image has no slide.
     slide_weak: bool = field(default=False, repr=False)
-    # 几帧里有的读成了别的品位：那些读法，留给五线谱符头定（tabscore_tuning._settle_split_votes）。
+    # Alternate fret candidates seen across frames, deferred to standard-staff notehead resolution (`tabscore_tuning._settle_split_votes`).
     others: tuple[int, ...] = field(default=(), repr=False)
     canvases: list[np.ndarray] = field(repr=False, default_factory=list)
 
 
 @dataclass
 class Onset:
-    """同一时刻发声的一组音（单音或和弦）。"""
+    """A group of notes sounding simultaneously (single note or chord)."""
 
     x: float
     notes: list[FretNote]
@@ -103,7 +105,7 @@ class _Glyph:
     y1: int
     mask: np.ndarray
     string: int = -1
-    # 去掉粘在两端的弦线残段后的样子。原样认不出时再试它（括号后面常粘一段线）。
+    # Variant with trailing string-line stubs trimmed from the sides; tried if raw classification fails (common on parentheses).
     trimmed: "_Glyph | None" = None
 
     @property
@@ -117,7 +119,7 @@ class _Glyph:
 
 @lru_cache(maxsize=1)
 def tab_bank() -> Bank:
-    """数字（手工模板 + 字体）以及字母、括号（字体）：用冻结的（resources/glyphs.npz），没有才用本机字体现画。"""
+    """Digits (hand-crafted + font templates) plus letters and parentheses (font): load frozen `resources/glyphs.npz` when present, else render from local fonts."""
     from video2score.glyphs import frozen_bank
 
     return frozen_bank("tab") or _tab_bank_from_fonts()
@@ -149,8 +151,8 @@ def _render(path: object, characters: str) -> list[tuple[str, np.ndarray]]:
         crop = ink[rows[0] : rows[-1] + 1, cols[0] : cols[-1] + 1]
         rendered.append((character, _fit_glyph(crop)))
         if character.isdigit():
-            # 有的谱面数字压在弦线上、线不断开，数字里穿过一道横线（0 看起来像 θ）。
-            # 线穿过的高度因字体而异：有的在中间，有的正好压着 7 的上横，所以顶、1/4、中、3/4、底各做一个。
+            # Some scores print fret numbers directly over an unbroken string line, leaving a horizontal bar across the digit ('0' looks like θ).
+            # The crossing height varies by font (e.g. centered, or flush with the top bar of '7'), so render at 0, 1/4, 1/2, 3/4, and 1.
             thickness = max(1, crop.shape[0] // 14)
             for fraction in (0.0, 0.25, 0.5, 0.75, 1.0):
                 crossed = crop.copy()
@@ -161,16 +163,16 @@ def _render(path: object, characters: str) -> list[tuple[str, np.ndarray]]:
 
 
 def _glyph_region(image: np.ndarray, staff: TabStaff) -> tuple[np.ndarray, list[float], float]:
-    """读品位的那一条（黑底白字），各弦在里面的 y，和量字块用的字号。"""
+    """Return the inverted (white-ink-on-black) TAB strip, per-string y-coordinates inside it, and effective glyph size."""
     size = max(staff.spacing, staff.size)
-    margin = size if staff.size else 0.8 * size  # 大字外面再套一个圈（二分、全音符）有 1.6 个字高
+    margin = size if staff.size else 0.8 * size  # A ring around a large digit (half/whole note) reaches ~1.6 glyph heights.
     y0 = max(0, int(staff.top - margin))
     y1 = min(image.shape[0], int(staff.bottom + margin) + 1)
     return (255 - image[y0:y1]).astype(np.uint8), [line - y0 for line in staff.lines], size
 
 
 def _string_bands(ink: np.ndarray, lines: list[float], spacing: float) -> tuple[np.ndarray, np.ndarray, int]:
-    """(长横线, 弦线那几行, 弦线上下各几行)。只在弦线那几行里抹长横线：数字的横笔若和弦线连成一片，也只丢这两三行。"""
+    """Return `(long_runs, band, reach)` for string-line erasure. Only erase horizontal runs inside the string bands so horizontal digit strokes at most lose those few rows."""
     length = max(9, int(round(1.2 * spacing)))
     long_runs = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (length, 1)))
     band = np.zeros_like(ink)
@@ -182,8 +184,12 @@ def _string_bands(ink: np.ndarray, lines: list[float], spacing: float) -> tuple[
 
 
 def _large_digits(measures: list[tuple[np.ndarray, TabStaff, tuple[int, int] | None]]) -> float:
-    """有的谱品位是粗体大字，比弦距高出两成到七成：竖笔够得上符干的长度，会被当成符干抹掉。返回字高是弦距的几倍，不是大字返回 0。
-    数单独成块、正压在一根弦上、比弦距高的字，平均每小节够一个才算；开头的 TAB 谱号（三个字母叠在一列）不数。"""
+    """Detect bold oversized fret digits (1.2x–1.7x string spacing) whose vertical strokes are long enough to be mistaken for stems.
+
+    Returns the median height-to-spacing ratio, or 0 if digits are normal-sized.
+    Counts standalone components centered on a single string taller than spacing, requiring at least
+    one per measure on average; stacked TAB clef letters are excluded.
+    """
     found: list[float] = []
     for image, staff, _bars in measures:
         spacing = staff.spacing
@@ -204,36 +210,36 @@ def _large_digits(measures: list[tuple[np.ndarray, TabStaff, tuple[int, int] | N
 
 
 def _glyphs(region: np.ndarray, lines: list[float], spacing: float, size: float = 0.0) -> list[_Glyph]:
-    """弦线附近、像一个字那么大的墨迹块。size 是字号（TabStaff.size），比弦距小就按弦距。"""
+    """Extract glyph-sized ink components near the string lines. `size` is the effective glyph height (`TabStaff.size`, floored at `spacing`)."""
     size = max(size, spacing)
     ink = (region >= 110).astype(np.uint8)
     if size > spacing:
         ink = _without_rings(ink, lines, size)
-    # 先抹符干和小节线：比 1.1 个字号长的竖线（数字的竖笔没这么长）。
-    # 要在抹弦线之前做：这时符干还是穿过弦线的一整条；弦线抹掉后它断成几小截，就抹不干净了。
+    # First erase stems and barlines: vertical lines longer than 1.1x glyph size (no single digit stroke is that tall).
+    # Must happen before erasing string lines while stems are still unbroken across strings.
     tall = max(9, int(round(1.1 * size)))
     column = cv2.getStructuringElement(cv2.MORPH_RECT, (1, tall))
     stems = cv2.morphologyEx(ink, cv2.MORPH_OPEN, column)
-    # 弦线抹断的字下面再拼回去。
+    # Digits split by string erasure are rejoined below.
     long_runs, band, reach = _string_bands(ink, lines, spacing)
     if _part_stacked(ink, stems, long_runs & band, lines, size, reach):
         stems = cv2.morphologyEx(ink, cv2.MORPH_OPEN, column)
     _keep_brackets(stems, cv2.subtract(ink, long_runs & band), size)
-    # 竖线穿过弦线的那一点也属于弦线，留着，免得把弦线切断。
+    # Preserve intersections of vertical lines with string lines so horizontal opening does not break string lines.
     without_stems = cv2.subtract(ink, stems)
     cleaned = cv2.subtract(without_stems, long_runs & band)
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(cleaned, connectivity=8)
     pieces: list[_Glyph] = []
     for index in range(1, count):
         x, y, width, height, area = (int(value) for value in stats[index])
-        # 小碎块先留着：抹线切下来的一小截字尾，要拼回去。
-        # 圈起来的数字（GP 的二分、全音符）连着后面的延音弧，会比一个字宽不少，也先留着。
+        # Keep small fragments for now: detached digit tails cut off by line erasure will be rejoined.
+        # Circled digits (Guitar Pro half/whole notes) attached to a trailing tie arc are wider than a normal digit; keep them too.
         circle_like = 1.0 * size <= height and width <= 1.35 * height
         if width > (1.6 if circle_like else 1.3) * size and height <= 1.8 * size:
-            # 圈起来的数字后面拖着一条长延音弧（⑤⌣⌣(5)），抹线后下半圈和弧连成一长条：
-            # 截下最左边一截留着（圈在左边），能和上半圈拼回去；右边的弧不要。
-            # 滑音斜线把两边的数字连成一长条时，右端也有一个字那么高（弧和斜线的末端没有）：右边一截也留着；
-            # 左端不到一个字高的（斜线从那头起），只留右边。
+            # A circled digit trailing a long tie arc (e.g. ⑤⌣⌣(5)) merges its bottom semicircle with the arc after line erasure:
+            # keep the leftmost slice (where the circle sits) so it rejoins with the top semicircle, and drop the trailing arc.
+            # When a slide slash fuses two digits into a long strip, the right end is also digit-tall (arc/slash ends are not),
+            # so keep the right slice as well; if the left end is shorter than a digit (slash starts there), keep only the right slice.
             keep = int(round(1.25 * size))
             block = labels[y : y + height, x : x + width] == index
             digit = int(round(0.6 * size))
@@ -254,19 +260,19 @@ def _glyphs(region: np.ndarray, lines: list[float], spacing: float, size: float 
         pieces.append(_Glyph(x, y, x + width, y + height, labels[y : y + height, x : x + width] == index))
     glyphs = [part for glyph in _rejoin(pieces, ink, reach, spacing, band, 1.3 * size, 0.85 * size if size > spacing else None) for part in _open_circle(glyph, size, ink)]
     glyphs = _distinct([glyph for glyph in glyphs if int(glyph.mask.sum()) >= 4])
-    # 已经端正压在一根弦上的括号是完整的：再往外够，弦距窄时会把旁边那根弦的一截接上来，变得有两个字高。
-    # 字比弦距高的谱，上下两头本来就快挨着旁边的弦，数字也一样。
+    # Parentheses cleanly centered on a string are already complete; extending them into adjacent string lines when spacing is tight
+    # would pull in a piece of the next string and double their height. Same for digits in oversized-digit scores.
     glyphs = [
         glyph if (size > spacing or glyph.width < 0.45 * glyph.height) and _on_string(glyph, lines, spacing) is not None else _through_line(glyph, ink, band)
         for glyph in glyphs
     ]
     kept: list[_Glyph] = []
     for glyph in glyphs:
-        # 太宽的块多半是数字的底边连上了旁边的弦线（12 的 2），先剪掉两端只在线上的部分。
+        # Overly wide blobs usually have a digit's bottom edge fused with a string line (e.g. '2' in '12'); trim side stubs lying solely on string lines.
         if glyph.width > 1.1 * size:
             glyph = _trim_line_stubs(glyph, lines, reach, force=True)
         glyph.trimmed = _trim_line_stubs(glyph, lines, reach)
-        # 括号比数字高，放到 1.7 个线距。比一个字宽的（"0/" 这种数字粘着斜线）也留着，读的时候再拆。
+        # Allow up to 1.7x size for tall parentheses, and up to 1.6x width for digits fused with slashes (e.g. "0/"), split later.
         if not 0.40 * size <= glyph.height <= 1.7 * size or glyph.width > 1.6 * size:
             continue
         centre = (glyph.y0 + glyph.y1) / 2.0
@@ -279,8 +285,11 @@ def _glyphs(region: np.ndarray, lines: list[float], spacing: float, size: float 
 
 
 def _without_rings(ink: np.ndarray, lines: list[float], size: float) -> np.ndarray:
-    """大字外面的圈（二分、全音符）比弦距大得多，抹弦线后断成几道弧，_open_circle 拼不出整圈：先在原图上找出来抹掉，留下里面的字。
-    圈是一道细线画的正圆，圆心在弦上、半径 0.65～0.95 个字号：一圈九成以上有墨，再往外一点大半是白的。"""
+    """Erase thin circular rings around oversized digits (half/whole notes) on the raw ink image so the inner digit survives string erasure.
+
+    A ring is a clean circle centered on a string line with radius 0.65–0.95 glyph sizes:
+    >=90% inked along the circumference and mostly blank just outside it.
+    """
     height, width = ink.shape
     angles = np.linspace(0.0, 2.0 * np.pi, 72, endpoint=False)
     columns = np.arange(width)[:, None]
@@ -288,7 +297,7 @@ def _without_rings(ink: np.ndarray, lines: list[float], size: float) -> np.ndarr
     outer = max(3, int(round(0.15 * size)))
 
     def covered(image: np.ndarray, line: float, radius: float) -> np.ndarray:
-        """圆心在弦上每一列时，圆周上有墨的比例。伸出图外的算没有墨。"""
+        """Fraction of circumference pixels inked for each column center on `line`; out-of-bounds samples count as blank."""
         ys = np.round(line + radius * np.sin(angles)).astype(int)
         xs = np.round(columns + radius * np.cos(angles)).astype(int)
         inside = (ys >= 0) & (ys < height) & (xs >= 0) & (xs < width)
@@ -309,8 +318,8 @@ def _without_rings(ink: np.ndarray, lines: list[float], size: float) -> np.ndarr
 
 
 def _end_height(cleaned: np.ndarray, band: np.ndarray, y0: int, y1: int, x0: int, x1: int) -> int:
-    """一块（y0～y1 行）在 x0～x1 这一头有几行墨。隔着抹掉的弦线正对着的另一截也算：
-    12 后面拖着滑落的弧线时，弧线只连着 2 的下半截，光看这半截不到一个字高。"""
+    """Count inked rows in `[y0, y1)` across columns `[x0, x1)`, including the matching half across an erased string band
+    (e.g. a slide-out arc after '12' attaches only to the bottom half of '2', which alone is shorter than a full digit)."""
     used = cleaned[:, x0:x1].any(axis=1)
     rows = int(np.count_nonzero(used[y0:y1]))
     for edge, step in ((y0 - 1, -1), (y1, 1)):
@@ -325,9 +334,12 @@ def _end_height(cleaned: np.ndarray, band: np.ndarray, y0: int, y1: int, x0: int
 
 
 def _part_stacked(ink: np.ndarray, stems: np.ndarray, strings: np.ndarray, lines: list[float], size: float, reach: int) -> bool:
-    """相邻两根弦上的和弦，上下两个数字贴在一起：两个竖笔（1、4）接成一条，长得像符干，会被整条抹掉。
-    符干总要伸到数字外面去；这条竖线不出上面那个字的顶、下面那个字的底，两根弦上也各有一个完整的字高、再往外是空的，
-    就在两根弦正中间把它俩切开（直接改 ink）。休止符、圈、谱号字母不是正好压着两根弦的两个字高。"""
+    """Split vertically touching chord digits on adjacent strings (e.g. stacked '1'/'4' whose vertical strokes join into a stem-like line).
+
+    True stems extend beyond the digits. If a vertical run stays within the top of the upper digit and
+    bottom of the lower digit, with a full digit on each string and blank space outside, cut `ink`
+    in-place along the midpoint row between the two strings. Rests, rings, and clef letters do not fit this geometry.
+    """
     count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(stems, connectivity=8)
     if count < 2:
         return False
@@ -340,7 +352,7 @@ def _part_stacked(ink: np.ndarray, stems: np.ndarray, strings: np.ndarray, lines
             if not (upper - 0.65 * size <= y < middle < y + height <= lower + 0.65 * size):
                 continue
             left, right = max(0, int(x - 1.3 * size)), int(x + width + 1.3 * size)
-            # 从上面那根弦一直连到下面那根弦的才是两个字；括号的尾巴过了正中间就没了，不切。
+            # Only cut components spanning from the upper string to the lower string; parenthesis tips stop before the midpoint.
             touching = [
                 block for block in np.unique(blocks[middle, left:right])
                 if block and spans[block, 1] <= upper + reach + 2 and spans[block, 1] + spans[block, 3] >= lower - reach - 1
@@ -361,24 +373,24 @@ def _part_stacked(ink: np.ndarray, stems: np.ndarray, strings: np.ndarray, lines
 
 
 def _keep_brackets(stems: np.ndarray, ink: np.ndarray, spacing: float) -> None:
-    """字体的括号高、中段又直，那一段会被当成符干抹掉，只剩两条边：单独一块、高 1.1～1.4 个线距、比自己的笔画宽一倍左右的弯笔不抹。
-    字比弦距还高一点时（1.1～1.2 个线距），4 的竖笔也够长：单独一块、有一个字宽（0.5～0.9 个线距，粗体的 4 到 1.05）的也不抹。"""
+    """Prevent stem erasure from wiping out tall parentheses (whose straight midsection looks like a stem)
+    or vertical strokes of digits like '4' when digits slightly exceed string spacing (1.1x–1.2x)."""
     if not stems.any():
         return
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(ink, connectivity=8)
     for index in range(1, count):
         x, y, width, height, area = (int(value) for value in stats[index])
-        # 只有两个像素宽的是符干，边上粘着一两点。
+        # Components only 2 px wide are stems with a stray pixel attached.
         bracket = height <= 1.4 * spacing and max(3, 1.8 * area / height) <= width <= 0.5 * spacing
         digit = height <= 1.2 * spacing and 0.5 * spacing < width <= 1.05 * spacing
-        # 顶着上下沿的是截短的符干（线脚上还粘着一点弦线，显得有笔画两倍宽），不是括号。
+        # Components flush with the top or bottom border are clipped stems (with string-line pixels widening their foot), not parentheses.
         inside = 0 < y and y + height < ink.shape[0]
         if inside and height >= max(9, int(round(1.1 * spacing))) and (bracket or digit):
             stems[y : y + height, x : x + width][labels[y : y + height, x : x + width] == index] = 0
 
 
 def _distinct(glyphs: list[_Glyph]) -> list[_Glyph]:
-    """外框几乎一样的只留一个：弦线把圈切成上下两截时，两截打开后是同一个数字。"""
+    """Deduplicate nearly identical bounding boxes (e.g. when a circled digit split by a string line opens into the same digit twice)."""
     kept: list[_Glyph] = []
     for glyph in sorted(glyphs, key=lambda item: -item.width * item.height):
         area = glyph.width * glyph.height
@@ -395,13 +407,13 @@ def _distinct(glyphs: list[_Glyph]) -> list[_Glyph]:
 
 
 def _through_line(glyph: _Glyph, ink: np.ndarray, band: np.ndarray) -> _Glyph:
-    """字形的上沿或下沿紧挨着一条弦线时，那几行弦线很可能是字的一部分（压在线上的 7 的上横）。
+    """Extend a glyph box across an immediately adjacent string band when that string likely overlaps part of the glyph (e.g. top bar of '7').
 
-    把字框延伸过去，框内的弦线像素也算进字形；模板里有带横线的版本来对它。
+    String pixels inside the box are added to the mask so the crossed-line templates can match it.
     """
     rows = band[:, 0].astype(bool)
     y0, y1 = glyph.y0, glyph.y1
-    # 中间可能隔着一两行抗锯齿的浅色过渡，3 行以内都算紧挨着。
+    # Allow up to 3 rows for faint anti-aliased transition rows between glyph and string line.
     above = [row for row in range(max(0, y0 - 3), y0) if rows[row]]
     if above:
         y0 = above[0]
@@ -423,9 +435,9 @@ def _through_line(glyph: _Glyph, ink: np.ndarray, band: np.ndarray) -> _Glyph:
 
 
 def _trim_line_stubs(glyph: _Glyph, lines: list[float], reach: int, force: bool = False) -> _Glyph:
-    """字形左右两端只落在弦线那几行里的列，是粘上的一小段弦线（括号后面常有），裁掉。
+    """Trim left/right columns whose ink falls strictly inside string-line bands (string stubs often attached to parentheses).
 
-    默认只修窄字形；force 时不论宽窄都修（整块比一个字还宽时）。
+    By default only trims narrow glyphs; set `force=True` for oversized-width blobs.
     """
     rows = np.arange(glyph.y0, glyph.y1)
     in_band = np.zeros(len(rows), bool)
@@ -440,7 +452,7 @@ def _trim_line_stubs(glyph: _Glyph, lines: list[float], reach: int, force: bool 
     left, right = int(columns[0]), int(columns[-1]) + 1
     if left == 0 and right == glyph.width:
         return glyph
-    # 只修窄字形（括号、1）。4 的横笔、2 的底笔也压在线上并伸出去，不能剪。
+    # Only trim narrow glyphs (parentheses, '1'); horizontal strokes of '4' and bottom bars of '2' legitimately extend along the line.
     if not force and right - left >= 0.45 * glyph.height:
         return glyph
     mask = glyph.mask[:, left:right]
@@ -450,19 +462,19 @@ def _trim_line_stubs(glyph: _Glyph, lines: list[float], reach: int, force: bool 
 
 
 def _open_circle(glyph: _Glyph, spacing: float, ink: np.ndarray | None = None) -> list[_Glyph]:
-    """圈起来的品位（GP 的 ⑤、⑫）：外面一圈细环，里面一个或两个数字。只留里面的数字，两位数拆成两个字。
+    """Unwrap circled fret numbers (Guitar Pro half/whole notes like ⑤, ⑫): remove the outer ring and split two-digit numbers into separate glyphs.
 
-    弦线常从圈里的数字中间穿过，抹线后数字缺了一截。给了 ink 时，数字框里的墨按原图取，
-    穿过的那段弦线也留着，交给带横线的模板去认。
+    When `ink` is provided, sample the interior from the original ink image so any string line
+    crossing the digit is preserved for the crossed-line templates.
     """
     height, width = glyph.mask.shape
-    # 圈比数字大，而且接近正圆。
+    # Rings are larger than digits and roughly circular.
     if not 1.1 * spacing <= height <= 1.8 * spacing or not 0.75 <= width / max(1, height) <= 1.3:
         return [glyph]
     border = max(2, int(round(0.18 * min(height, width))))
     ring = np.zeros_like(glyph.mask)
     ring[:border], ring[-border:], ring[:, :border], ring[:, -border:] = True, True, True, True
-    # 四条边都有四成以上被墨盖住：是一个圈。4 的上边只有一个尖、下边只有一根竖笔，不算。
+    # Require >=40% ink coverage along all four border strips (a '4' has only a tip on top and a stem on bottom).
     sides = [
         glyph.mask[:border].any(axis=0).mean(),
         glyph.mask[-border:].any(axis=0).mean(),
@@ -489,7 +501,7 @@ def _open_circle(glyph: _Glyph, spacing: float, ink: np.ndarray | None = None) -
 
 
 def _columns(glyph: _Glyph) -> list[_Glyph]:
-    """按空列切开：圈里的 12 是 1 和 2 两个字，和不带圈的两位数一样一个一个认。"""
+    """Split on blank vertical columns so a circled two-digit number (e.g. '12') yields separate single-digit glyphs."""
     used = glyph.mask.any(axis=0)
     edges = np.flatnonzero(np.diff(np.concatenate([[False], used, [False]]).astype(int)))
     parts: list[_Glyph] = []
@@ -502,10 +514,11 @@ def _columns(glyph: _Glyph) -> list[_Glyph]:
 
 
 def _circle_digit(glyph: _Glyph, ink: np.ndarray) -> _Glyph | None:
-    """圈里的数字。数字常贴着圈，连通块分不开，按几何切：
+    """Extract the digit inside a circle geometrically when it touches the ring and cannot be separated by connected components.
 
-    圈的直径取字框的高（后面粘着的延音弧、滑音线只会让框变宽），圆心在左边往右半个直径处；
-    量出圈的线宽，只留内圆里的墨。GP 画圈时把圈里涂白，弦线不会穿过数字。
+    Circle diameter is taken from the bounding-box height (trailing tie/slide arcs only add width),
+    centered half a diameter right of the left edge. Measure the ring stroke width at the top and
+    keep ink strictly inside the inner disk (Guitar Pro masks the interior white, so string lines do not cross).
     """
     height = glyph.height
     radius = height / 2.0
@@ -513,7 +526,7 @@ def _circle_digit(glyph: _Glyph, ink: np.ndarray) -> _Glyph | None:
     column = int(round(cx))
     if column >= ink.shape[1]:
         return None
-    # 圈顶的线宽：正上方那一列从上往下第一段墨的长度。
+    # Ring thickness at top: length of the first vertical ink run along the center column.
     top_run = 0
     for row in range(glyph.y0, glyph.y1):
         if ink[row, column]:
@@ -528,7 +541,7 @@ def _circle_digit(glyph: _Glyph, ink: np.ndarray) -> _Glyph | None:
     ys, xs = np.mgrid[y0:y1, x0:x1]
     disk = (ys + 0.5 - cy) ** 2 + (xs + 0.5 - cx) ** 2 < inner**2
     interior = ink[y0:y1, x0:x1].astype(bool) & disk
-    # 圈的两侧比顶上粗，内圆边上还会剩几小截圈。整块都贴着内圆边的是圈的残段，去掉。
+    # Side walls of the ring are thicker than the top, leaving small rim arcs inside the inner disk; drop components hugging the inner boundary.
     distance = np.sqrt((ys + 0.5 - cy) ** 2 + (xs + 0.5 - cx) ** 2)
     count, labels, _stats, _centroids = cv2.connectedComponentsWithStats(interior.astype(np.uint8), connectivity=8)
     body = np.zeros_like(interior)
@@ -536,7 +549,7 @@ def _circle_digit(glyph: _Glyph, ink: np.ndarray) -> _Glyph | None:
         part = labels == index
         if float(distance[part].min()) < inner - 2.5:
             body |= part
-    # 连着数字的圈残段只有一个像素宽，数字笔画至少两个像素：2×2 开运算后剩下的是数字，再按它把笔画找回来。
+    # Attached ring remnants are 1 px wide whereas digit strokes are >=2 px: 2x2 opening isolates the digit, then dilate to restore stroke edges.
     solid = cv2.morphologyEx(body.astype(np.uint8), cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
     if solid.any():
         body &= cv2.dilate(solid, np.ones((3, 3), np.uint8)).astype(bool)
@@ -558,10 +571,10 @@ def _rejoin(
     max_width: float | None = None,
     whole: float | None = None,
 ) -> list[_Glyph]:
-    """被抹线切成上下两截的字拼回去：左右大半重叠、中间隔着的正好是抹掉的弦线那几行。
+    """Rejoin upper/lower halves of digits split by string-line erasure when they overlap horizontally across a string band.
 
-    隔着的不是弦线（比如底弦数字和它下面的符干碎块），不拼。比一个字还宽的块（圈）不拼。
-    whole：字比弦距大的谱，数字的下沿挨着下一根弦，弦那边就是符干抹剩的碎点：自己有这么高、又正压在弦上的字不再拼。
+    Does not merge across non-string gaps (e.g. bottom-string digit and stem fragments below) or blobs wider than `max_width` (rings).
+    `whole`: in oversized-digit scores, a full-height digit centered on a string stops merging so it does not absorb stem dots across the adjacent string.
     """
     line_rows = band[:, 0].astype(bool)
     on = np.flatnonzero(line_rows)
@@ -578,15 +591,14 @@ def _rejoin(
                 if whole is not None and any(piece.height >= whole and _on_string(piece, centres, spacing) is not None for piece in (upper, lower)):
                     continue
                 gap = lower.y0 - upper.y1
-                # 外框可以有些重叠：9 的圈和尾巴、圈起来的数字被切开后，两块的外框上下交错。
+                # Allow partial vertical overlap: split '9' loops/tails or split circled digits can have interleaved bounding boxes.
                 if gap < -0.8 * min(upper.height, lower.height) or gap > 2 * reach + 2:
                     continue
-                # 中间隔着的行（重叠或紧挨着时看切口附近）得是弦线那几行；
-                # 或者只隔一两行：细字体的笔画在抗锯齿处断开（5 的短竖）。
+                # The gap (or seam when overlapping) must lie on a string band, or be a tiny 1–2 px anti-aliasing break in a thin font (e.g. short vertical of '5').
                 rows = line_rows[min(lower.y0, upper.y1) - 1 : max(lower.y0, upper.y1) + 1]
                 if not rows.any() and not 0 < gap <= max(2, reach):
                     continue
-                # 和弦里上下两根弦的字（叠着的 X、两个 10）中间也只隔两三行，但两块各自正压在一根弦上。
+                # Vertically stacked chord digits on adjacent strings (e.g. stacked 'X' or '10') are also only 2–3 rows apart, but each sits centered on its own string.
                 if not rows.any():
                     up, down = _on_string(upper, centres, spacing), _on_string(lower, centres, spacing)
                     if up is not None and down is not None and up != down:
@@ -604,8 +616,7 @@ def _rejoin(
 
 
 def _on_string(piece: _Glyph, centres: list[float], spacing: float) -> int | None:
-    """够一个字高（约 0.6 个线距）、中心压在弦线上（约 0.3 个线距以内）的块，压的是哪根弦。
-    别的（字被切下的一截、拍号的碎块）是 None。"""
+    """Return the string index if a piece is at least ~0.6 spacings tall and centered within 0.3 spacings of a string line, else None."""
     if piece.height < 0.6 * spacing:
         return None
     centre = (piece.y0 + piece.y1) / 2.0
@@ -619,7 +630,7 @@ def _union(upper: _Glyph, lower: _Glyph, ink: np.ndarray) -> _Glyph:
     mask = np.zeros((y1 - y0, x1 - x0), bool)
     mask[upper.y0 - y0 : upper.y1 - y0, upper.x0 - x0 : upper.x1 - x0] |= upper.mask
     mask[lower.y0 - y0 : lower.y1 - y0, lower.x0 - x0 : lower.x1 - x0] |= lower.mask
-    # 抹掉的那几行里，上下都连着笔画的列补回来（竖笔、斜笔）。
+    # Restore vertical/diagonal stroke pixels inside the erased string gap where both above and below carry ink.
     gap_top, gap_bottom = upper.y1 - y0, lower.y0 - y0
     if gap_bottom > gap_top:
         above = mask[gap_top - 1] if gap_top > 0 else np.zeros(mask.shape[1], bool)
@@ -632,7 +643,7 @@ def _union(upper: _Glyph, lower: _Glyph, ink: np.ndarray) -> _Glyph:
 
 
 def _widen(row: np.ndarray) -> np.ndarray:
-    """一行布尔值左右各扩一格。"""
+    """Dilate a 1D boolean row by 1 pixel on each side."""
     grown = row.copy()
     grown[1:] |= row[:-1]
     grown[:-1] |= row[1:]
@@ -640,11 +651,12 @@ def _widen(row: np.ndarray) -> np.ndarray:
 
 
 def classify(canvas: np.ndarray, bank: Bank, narrow: bool | None = None) -> tuple[str | None, float, float]:
-    """(字, 最像的相关值, 和第二像的数字的差距)。
+    """Return `(label, best_correlation, margin_over_runner_up_digit)`.
 
-    数字之间比差距。字母、括号要比最像的数字明显更像才算：1 和 T、) 本来就长得近。
-    narrow 给出字形宽高：窄的数字只能是 1，宽的不会是 1，None 不限（见 _narrow）。
-    很多字体里 1 和 7 的相关值只差一点点，靠宽窄一下就分开了。
+    Margins are computed among digits; letters and parentheses must clearly beat the top digit
+    because '1' closely resembles 'T' and ')'. `narrow` restricts candidates by aspect ratio:
+    narrow glyphs can only be '1' and wide ones cannot (None = unrestricted; see `_narrow`),
+    cleanly separating '1' from '7' when correlations are close.
     """
     scores: dict[str, float] = {}
     for (label, _template), score in zip(bank, corr_all(canvas, bank)):
@@ -666,9 +678,9 @@ def classify(canvas: np.ndarray, bank: Bank, narrow: bool | None = None) -> tupl
     return _chamfer_decide(canvas, bank, [label for label, _score in digits[:3]], dict(digits))
 
 
-# 相关值差距到这么大就直接用；不到就改用倒角距离在前几名里裁决。
+# Use correlation directly when margin reaches this threshold; otherwise break ties with chamfer distance.
 _CLEAR_MARGIN = 0.08
-# 两类的平均字形相关值到这么高，算同一个数字。
+# Two cluster centroids with correlation >= this value are treated as the same digit.
 _TWIN = 0.92
 
 
@@ -678,10 +690,10 @@ def _chamfer_decide(
     candidates: list[str],
     scores: dict[str, float],
 ) -> tuple[str | None, float, float]:
-    """前几名相关值很接近时，比笔画的倒角距离：两边的笔画各自离对方最近的笔画有多远，取平均。
+    """Break close correlation ties using symmetric chamfer distance between strokes.
 
-    相关值对"多出一段笔画"不敏感（平顶的 3 和 8 只差 0.04）；倒角距离对它很敏感。
-    返回的差距换算成和相关值差距可比的量，交给上面的门槛判断。
+    Correlation is insensitive to an extra stroke segment (e.g. flat-top '3' vs. '8' differ by ~0.04),
+    whereas chamfer distance highlights it. Returns a margin scaled to match the correlation threshold.
     """
     ink = canvas >= 0.4
     if not ink.any():
@@ -701,7 +713,7 @@ def _chamfer_decide(
     if len(ranked) < 2:
         return None, 0.0, 0.0
     (label, value), (_second, other) = ranked[0], ranked[1]
-    # 按相对差距算：领先 20% 换算成 0.04，正好是门槛。和相关值的第一名不一致时要领先更多。
+    # Relative gap: a 20% lead maps to 0.04 (MIN_MARGIN). Require a larger lead if overriding the top-correlation candidate.
     relative = (other - value) / max(other, 1e-6)
     if label != candidates[0]:
         relative -= 0.15
@@ -712,12 +724,13 @@ def adapted_tab_bank(
     measures: list[tuple[np.ndarray, TabStaff, tuple[int, int] | None]],
     bank: Bank | None = None,
 ) -> Bank:
-    """整首曲子一起看：把所有候选字形按形状聚类，给每一类定一个数字，类的平均字形做成这首曲子的专属模板。
+    """Build a song-specific template bank by clustering all candidate glyphs across the piece and labeling cluster centroids.
 
-    同一首曲子的品位数字字体、字号都一样，同一个数字的字形几乎一模一样。
-    通用模板对某个字体分不清（MuseScore 的 9 和 0 只差 0.01），但按"排他"原则就能分开：
-    把握大的类先占住自己的数字；把握小的类取第一个没被别的类（形状不同的类）占住的数字。
-    字号也是整首一起量：记在各小节的 TabStaff.size 上，后面 read_frets 照它量字块。
+    Within one piece, fret digits share the same font and size so instances of the same digit look
+    nearly identical. Generic templates can be ambiguous on a specific font (e.g. MuseScore '9' vs. '0'
+    differ by 0.01), but exclusivity resolves them: confident clusters claim their digit first, while
+    ambiguous clusters take the best unclaimed digit. Also measures song-wide glyph size and records
+    it on each measure's `TabStaff.size` for `read_frets`.
     """
     bank = bank or tab_bank()
     canvases: list[np.ndarray] = []
@@ -729,14 +742,14 @@ def adapted_tab_bank(
         for glyph in _glyphs(region, lines, spacing, size):
             if bars is not None and any(glyph.x0 - 0.35 * spacing <= bar <= glyph.x1 + 0.35 * spacing for bar in bars):
                 continue
-            # 窄的是 1、括号，不参与：它们本来就好认。
+            # Skip narrow glyphs ('1', parentheses): they are already easy to distinguish.
             if glyph.width < 0.5 * glyph.height:
                 continue
             patch = np.where(glyph.mask, region[glyph.y0 : glyph.y1, glyph.x0 : glyph.x1], 0)
             canvases.append(fit_gray(patch))
     clusters = _cluster(canvases)
     labelled: list[tuple[np.ndarray, str, float, float]] = []
-    weights: list[tuple[int, dict[str, float]]] = []  # 每类的字形数、各数字的相关值
+    weights: list[tuple[int, dict[str, float]]] = []  # Per-cluster glyph count and digit correlations.
     for members in clusters:
         if len(members) < 3:
             continue
@@ -745,9 +758,9 @@ def adapted_tab_bank(
         label, top, margin = _ranked(scores)
         labelled.append((centroid, label, top, margin))
         weights.append((len(members), scores))
-    # 几乎一样的几类连成一组：同一个数字被贪心聚类分成了几类（谱面小、放大以后，同一个数字落在原图像素格上的位置不同，
-    # 糊开的样子也不同；字宽差一个像素，整个字错开一列）。一组按各类的相关值按字形数加权合起来定数字，别的类跟着它。
-    # 单独定的话把握小的一类可能被认成别的数字（8 认成 6），和它像的类再跟着它，会一路传错。
+    # Group near-identical clusters via union-find: greedy clustering can split one digit into sub-clusters
+    # (sub-pixel rasterization shifts on small upscaled scores, or a 1 px width difference shifting the glyph by 1 column).
+    # Vote the digit label per group weighted by cluster size so one weak sub-cluster (e.g. '8' misread as '6') cannot poison its twins.
     group = list(range(len(labelled)))
     def root(index: int) -> int:
         while group[index] != index:
@@ -760,8 +773,8 @@ def adapted_tab_bank(
     members: dict[int, list[int]] = {}
     for index in range(len(labelled)):
         members.setdefault(root(index), []).append(index)
-    # 先定把握大的，再定把握小的。
-    claimed: list[tuple[str, np.ndarray, bool]] = []  # (数字, 字形, 定得有没有把握)
+    # Assign most confident groups first, then less confident ones.
+    claimed: list[tuple[str, np.ndarray, bool]] = []  # (digit, centroid, confident)
     own: list[tuple[str, np.ndarray]] = []
     for indices in sorted(members.values(), key=lambda indices: -max(labelled[index][3] for index in indices)):
         best = max(indices, key=lambda index: labelled[index][3])
@@ -773,7 +786,7 @@ def adapted_tab_bank(
         _label, top, margin = _ranked(scores)
         centroid = labelled[best][0]
         if margin < 0.02:
-            # 前两名分不出（粗体的 8 和 6 只差 0.002）：数圈，8 两个，0、4、6、9 一个，在差不多像的几个里挑圈数对的。
+            # Near-tie at the top (e.g. bold '8' vs '6' within 0.002): use hole count (8 -> 2; 0,4,6,9 -> 1) among close candidates.
             allowed = _HOLES.get(_holes(centroid >= 0.5 * float(centroid.max())), "")
             scores = {digit: score for digit, score in scores.items() if digit in allowed and top - score < _CLEAR_MARGIN} or scores
             _label, top, margin = _ranked(scores)
@@ -782,7 +795,7 @@ def adapted_tab_bank(
             continue
         sure = chosen == _label and margin >= _CLEAR_MARGIN
         for index in indices:
-            # 跟着组里定的数字走，只要本身认得出是个数字。
+            # Follow the group's label as long as this sub-cluster still reads as a digit.
             if index == best or labelled[index][2] >= MIN_SCORE:
                 claimed.append((chosen, labelled[index][0], sure))
                 own.append((chosen, labelled[index][0]))
@@ -790,7 +803,7 @@ def adapted_tab_bank(
 
 
 def _shifted_corr(left: np.ndarray, right: np.ndarray) -> float:
-    """左右错开一列以内最像的相关值：字宽差一个像素，缩到 12 列宽的画布上整个字就错开一列，直接比只剩 0.6 左右。"""
+    """Best correlation within a +/-1 column horizontal shift (a 1 px glyph width difference shifts the 12-col canvas by 1 column, dropping unshifted correlation to ~0.6)."""
     best = _glyph_corr(left, right)
     for shift in (-1, 1):
         moved = np.zeros_like(right)
@@ -803,7 +816,7 @@ def _shifted_corr(left: np.ndarray, right: np.ndarray) -> float:
 
 
 def _ranked(scores: dict[str, float]) -> tuple[str, float, float]:
-    """(最像的数字, 它的相关值, 比第二像的高多少)。"""
+    """Return `(best_digit, best_score, margin_over_second)`."""
     ranked = sorted(scores.items(), key=lambda item: -item[1])
     return ranked[0][0], ranked[0][1], ranked[0][1] - ranked[1][1] if len(ranked) > 1 else 1.0
 
@@ -811,16 +824,16 @@ def _ranked(scores: dict[str, float]) -> tuple[str, float, float]:
 def _claim(
     centroid: np.ndarray, top: float, margin: float, claimed: list[tuple[str, np.ndarray, bool]], scores: dict[str, float]
 ) -> str | None:
-    """给一类字形定数字：最像的数字被形状不同的类占了、自己又没有明显把握时，退到下一个。定不了是 None。"""
+    """Assign a digit to a glyph cluster, falling back to the next candidate if the top digit is already claimed by a distinct shape and margin is small; returns None if unresolved."""
     for label, score in sorted(scores.items(), key=lambda item: -item[1])[:3]:
-        # 退到下一个数字只在它和最像的那个差不多、这一类字形本身又清楚时才行（MuseScore 的 9 和 0 只差 0.01）。不硬给：
-        # 压在视频画面上糊了一点的 "8" 自成一小类，8、6 都被别的类占了，会一路退成 0。
+        # Fall back only when the runner-up is close and the cluster itself is clean (e.g. MuseScore '9' vs '0' differ by 0.01).
+        # Avoid cascading fallback on blurry video-overlaid blobs (e.g. a blurry '8' falling past claimed '8' and '6' down to '0').
         if score < MIN_SCORE or top - score >= _CLEAR_MARGIN:
             break
         if score < top and top < 0.8:
-            # 本身就认不太清的一类（背景糊过的几个字形）不往下退。
+            # Do not fall back for inherently unclear clusters (e.g. background-blurred glyphs).
             break
-        # 只有定得有把握的类才占得住：两类都没把握时（同一个数字一类压着弦线、一类干净），谁先定不说明另一类是别的数字。
+        # Only confident clusters block a digit: when two uncertain clusters share the same top digit (e.g. one crossed by a string, one clean), order should not force the second onto another digit.
         taken = any(
             other_label == label and sure and _glyph_corr(centroid, other) < 0.85 for other_label, other, sure in claimed
         )
@@ -840,10 +853,11 @@ def _digit_scores(canvas: np.ndarray, bank: Bank) -> dict[str, float]:
 
 
 def _cluster(canvases: list[np.ndarray], threshold: float = 0.9) -> list[list[int]]:
-    """按形状贪心聚类：和已有某一类的平均字形相关值够高就并进去。
+    """Greedy shape clustering followed by k-means-style refinement.
 
-    贪心时平均字形边并边漂，先后次序一变，两种样子的同一个数字（压在弦线上的、夹在两弦间的）会并成一类、
-    平均字形糊掉：别的小节换了一帧，同一张图里的字就认不出了。所以贪心聚完再按各类最后的平均字形重新分几轮。
+    During greedy assignment, centroids drift so input ordering can merge two variants of a digit
+    (string-crossed vs. clean) into a blurred centroid, causing frame-order sensitivity. Reassigning
+    against final centroids for a few rounds stabilizes the clusters.
     """
     centroids: list[np.ndarray] = []
     members: list[list[int]] = []
@@ -865,7 +879,7 @@ def _cluster(canvases: list[np.ndarray], threshold: float = 0.9) -> list[list[in
     stack = np.stack(canvases).reshape(len(canvases), -1).astype(np.float64)
     for _round in range(5):
         means = np.stack([stack[group].mean(axis=0) for group in members])
-        # 和 _glyph_corr 一样的去均值归一化相关，一次算完。
+        # Zero-mean normalized correlation matching `_glyph_corr`, vectorized across all clusters.
         nearest = np.argmax(_unit_rows(stack) @ _unit_rows(means).T, axis=1)
         regrouped = [group for group in (np.flatnonzero(nearest == position).tolist() for position in range(len(members))) if group]
         if regrouped == members:

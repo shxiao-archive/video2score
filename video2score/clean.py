@@ -1,4 +1,4 @@
-"""把一个槽位的多次观测合成一张干净的小节图：对齐、逐像素投票、去残点、重画谱线。"""
+"""Composite multiple observations of a slot into a single clean measure image: align, pixel-vote, denoise, and redraw staff lines."""
 
 from __future__ import annotations
 
@@ -11,14 +11,14 @@ from video2score.measures import PAD_ABOVE, Measure
 from video2score.tidy import clusters, geometry, tidy
 from video2score.track import Slot
 
-# darkness 低于这个值当纸，高于 _FULL 当纯黑，中间线性过渡，保留一点抗锯齿。
+# Darkness below _PAPER is treated as white paper; above _FULL as solid black; linearly interpolated in between to preserve light anti-aliasing.
 _PAPER = 70.0
 _FULL = 170.0
 
 
 @dataclass
 class CleanMeasure:
-    """一张干净的小节图。image 是白底黑字的灰度图。坐标都以 image 左上角为原点。"""
+    """A cleaned measure image: grayscale black-on-white, with all coordinates relative to the image's top-left corner."""
 
     image: np.ndarray
     spacing: float
@@ -28,34 +28,34 @@ class CleanMeasure:
     kind: str
     left_bar: int
     right_bar: int
-    # 参考观测那一帧的灰度图（白底黑字，没投票、没压成黑白）。识别读这一张：细笔画在干净图里会被压淡或投掉。
+    # Grayscale image of the reference raw frame (black-on-white, unvoted, unbinarized). Recognition reads this because thin strokes can fade or drop out in the cleaned image.
     raw: np.ndarray | None = None
-    # 另外几帧（和参考帧对齐过、看得到整个小节、时间上错开）。识别时每帧各读一遍再投票，单帧的缺笔、背景干扰能互相补上。
+    # Additional temporally spaced raw frames aligned to the reference showing the full measure; per-frame recognition voting compensates for single-frame missing strokes or background clutter.
     extra_raws: list[np.ndarray] = field(default_factory=list)
 
 
-# 除参考帧外，最多再留几帧给识别投票。
+# Maximum number of extra raw frames kept beyond the primary raw frame for recognition voting.
 EXTRA_RAWS = 4
 
 
 def render_slot(slot: Slot) -> CleanMeasure:
     observations = _same_width(slot)
-    # 读到了本格号的观测是锚：槽位里混进了长得差不多的别的小节时，按锚选，不按多数选。
+    # Observations that read this slot's measure number serve as anchors: prefer anchors over majority when a look-alike measure leaks into the slot.
     anchors = [item for item in observations if slot.number is not None and item.number == slot.number]
     reference = max(anchors or observations, key=lambda item: item.valid[1] - item.valid[0])
     stack, seen, used, tinted = _aligned_stack(reference, observations)
-    # 变了色的墨（正在播放的音符、光标）这一帧不算看到，交给别的帧投票；每帧都变色的地方最后再补。
+    # Tinted ink (active playback notes, cursor) does not count as observed in this frame and is deferred to other frames; persistently tinted pixels are filled at the end.
     valid = seen & (tinted == 0)
-    # 槽位里偶尔混进别的小节的观测（翻页、淡入淡出时收错）：只留和锚（没有锚时和大多数）长得一样的。
+    # Filter out stray observations from another measure (page flips, cross-fades): keep only frames coherent with the anchor (or majority if no anchor).
     keep = coherent(stack, valid, [index for index, item in enumerate(used) if any(item is anchor for anchor in anchors)])
     stack, valid, seen, tinted = stack[keep], valid[keep], seen[keep], tinted[keep]
     used = [used[index] for index in keep]
     everything = _vote(stack, valid)
-    # 只让背景最干净的几帧投票：整片发白、光标、深色背景的帧会把符头、谱线挖空或染黑。
+    # Vote using only the cleanest frames: washed-out frames, cursors, or dark backgrounds can hollow out noteheads/staff lines or darken paper.
     ranked = _cleanliness(stack, valid, everything, reference.spacing)
     keep = ranked[: max(3, min(5, len(ranked) // 2))] if len(ranked) >= 3 else list(range(len(stack)))
     darkness = np.minimum(_vote(stack[keep], valid[keep]), _floor(stack[keep], valid[keep]))
-    # 最干净的几帧里这个像素都是彩色的（音符正在播放），用全部帧的投票。
+    # If a pixel is tinted in all of the cleanest frames (actively playing note), fall back to voting across all frames.
     darkness = np.where(valid[keep].any(axis=0), darkness, everything)
     darkness = _restore_thin(darkness, stack[keep], valid[keep])
     darkness = _fill_tinted(darkness, valid, seen, tinted)
@@ -78,15 +78,15 @@ def render_slot(slot: Slot) -> CleanMeasure:
         kind=reference.kind,
         left_bar=margin,
         right_bar=right_bar,
-        # 识别用单独一帧：多帧投票会把一两像素宽的细笔画投掉（各帧错开一个像素就对不上）。
+        # Use single frames for recognition: multi-frame voting can erase 1-2 px strokes when frames jitter by a pixel.
         **_raws(reference, used, stack, valid, everything, tinted, darkness > _PAPER),
     )
 
 
 def render_prefix(slots: list[Slot]) -> np.ndarray | None:
-    """乐谱最开头、第一小节左边那一段（竖排的乐器名、TAB 左边的调弦字母）：最前面几格里第一个截到的，各次观测投票。
+    """Render the opening prefix left of measure 1 (vertical instrument name, TAB tuning letters) by voting across observations of the first slot that captured it.
 
-    返回白底黑字的灰度图，行和那一格的小节图对齐（谱表顶线在 PAD_ABOVE 个线距处）。没有墨就返回 None。
+    Returns a black-on-white grayscale image row-aligned with that measure (top staff line at PAD_ABOVE staff spaces), or None if no ink is present.
     """
     for slot in slots[:3]:
         patches = [item.prefix for item in slot.observations if item.prefix is not None]
@@ -97,7 +97,7 @@ def render_prefix(slots: list[Slot]) -> np.ndarray | None:
         darkness = np.median(np.stack(patches).astype(np.float32), axis=0)
         ink = np.clip((darkness - _PAPER) / (_FULL - _PAPER), 0.0, 1.0)
         ink = _drop_gray_blobs(_drop_specks(ink, spacing), spacing)
-        # 只留挨着谱表（上 1.5、下 0.7 个线距以内）、不碰左边缘（截进来的插画）的块：邻格的号、插画碎块不要。
+        # Keep only components near the staff (within 1.5 staff spaces above and 0.7 below) that do not touch the left edge (discarding neighbor numbers and intruding artwork).
         top = PAD_ABOVE * spacing - 1.5 * spacing
         bottom = PAD_ABOVE * spacing + (slot.latest.lines[-1] if slot.latest.lines else 0) + 0.7 * spacing
         count, labels, stats, _centroids = cv2.connectedComponentsWithStats((ink >= 0.35).astype(np.uint8), connectivity=8)
@@ -108,7 +108,7 @@ def render_prefix(slots: list[Slot]) -> np.ndarray | None:
         ink[drop[labels]] = 0.0
         if float((ink >= 0.5).sum()) < spacing * spacing:
             return None
-        # 左边的空白裁掉，右边贴着第一小节，保持原来的间距。
+        # Crop leading left whitespace while preserving the right edge flush against measure 1.
         columns = np.flatnonzero((ink >= 0.35).any(axis=0))
         ink = ink[:, max(0, int(columns[0] - 0.5 * spacing)) :]
         return (255.0 - ink * 255.0).round().astype(np.uint8)
@@ -116,7 +116,7 @@ def render_prefix(slots: list[Slot]) -> np.ndarray | None:
 
 
 def render_above(slots: list[Slot]) -> np.ndarray | None:
-    """第一格小节图上面另截的那一条（Measure.above，印得高的速度记号）：各次观测投票，白底黑字的灰度图；没有墨返回 None。"""
+    """Render the extra strip captured above slot 0 (`Measure.above`, for high tempo markings) by median voting; returns grayscale black-on-white or None if blank."""
     if not slots:
         return None
     patches = [item.above for item in slots[0].observations if item.above is not None]
@@ -133,9 +133,9 @@ def render_above(slots: list[Slot]) -> np.ndarray | None:
 
 
 def _same_width(slot: Slot) -> list[Measure]:
-    """同一个小节不管什么时候再出现，宽度都一样（小节线只差一两像素）。宽度明显不同的观测是按截断的号
-    并进来的别的小节（157 读成 57）：按宽度分组，留读到本格号最多、观测最多的那一组。"""
-    # 被谱面框截断的观测：这一格有过完整的观测就不用。
+    """Filter observations to a consistent measure width: a measure always has the same width (barlines vary by only 1-2 px), whereas mismatched widths come from
+    another measure merged via a clipped measure number (e.g., 157 read as 57). Group by width and pick the group with the most matching measure numbers and observations."""
+    # Prefer unclipped observations over frame-cut ones whenever available.
     observations = [item for item in slot.observations if not item.cut] or slot.observations
     groups: list[list[Measure]] = []
     for item in observations:
@@ -154,14 +154,14 @@ def _same_width(slot: Slot) -> list[Measure]:
     return max(groups, key=weight)
 
 
-# 两次观测的笔画重合度（Dice）低于这个就不是同一个小节。
+# Stroke overlap (Dice) between two observations below this indicates different measures.
 _SAME_INK = 0.8
 
 
 def coherent(stack: np.ndarray, valid: np.ndarray, anchors: list[int] | None = None) -> list[int]:
-    """和"最像其他所有观测的那一次"（中心）笔画重合度够高的观测。给了锚时，中心只从锚里挑。
+    """Return indices of observations whose stroke overlap with the medoid observation is high enough. When `anchors` are provided, pick the medoid only from `anchors`.
 
-    只比细的深色笔画（音符、数字、谱线）：背景画每帧都不一样，比整张图、比大片深色都分不出是不是同一个小节。
+    Compares only thin dark strokes (notes, digits, staff lines): background art varies every frame, so whole-image or broad-darkness comparison cannot reliably distinguish measures.
     """
     count = len(stack)
     if count <= 2 and not anchors:
@@ -182,15 +182,15 @@ def coherent(stack: np.ndarray, valid: np.ndarray, anchors: list[int] | None = N
 
 
 def _strokes(darkness: np.ndarray) -> np.ndarray:
-    """细的深色笔画：黑顶帽去掉大片的深色背景（比 9 像素宽的色块），只留音符、数字、谱线。"""
+    """Extract thin dark strokes via morphological top-hat, subtracting dark background regions wider than 9 px so only notes, digits, and staff lines remain."""
     image = np.clip(darkness, 0, 255).astype(np.uint8)
     background = cv2.morphologyEx(image, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
     return cv2.subtract(image, background) >= 90
 
 
 def _cleanliness(stack: np.ndarray, valid: np.ndarray, voted: np.ndarray, spacing: float) -> list[int]:
-    """各帧按干净程度排序：投票结果里是纸的地方这一帧有多黑，加上是墨的地方这一帧缺了多少。
-    第一线往上两个线距以外大半都不是纸的（半透明的谱带上面留得高，透着后面的画面），那一截不算：画面脏不脏和音符没有关系。"""
+    """Rank frames by cleanliness: residual darkness on voted paper pixels plus missing darkness on voted ink pixels.
+    Exclude rows more than 2 staff spaces above the top line if they are mostly non-paper (e.g., translucent score bands showing video behind the top margin)."""
     top = int((PAD_ABOVE - 2.0) * spacing)
     above = stack[:, :top][valid[:, :top]]
     if above.size and np.median(above) >= _PAPER:
@@ -218,13 +218,13 @@ def _raws(
     tinted: np.ndarray,
     ink: np.ndarray,
 ) -> dict[str, object]:
-    """给识别用的单帧图：看得到整个小节的观测里，背景最干净的几帧。
+    """Select the cleanest single frames showing the full measure for recognition.
 
-    干净的标准：投票结果里是纸的地方，这一帧有多黑（背景画、光标）；是墨的地方，这一帧缺了多少（被挡住）。
-    两样加起来越小越干净。最干净的一帧当主帧（raw），其余的留给识别投票（extra_raws）。都已经按参考帧对齐。
+    Cleanliness sums noise on voted paper pixels (background art, cursor) and missing ink on voted ink pixels (occlusion); lower is cleaner.
+    The cleanest frame becomes `raw` and the next few become `extra_raws` for recognition voting, all aligned to the reference.
 
-    "看得到整个小节"只看识别用得着的那一段：五线谱第一线往上 3 个线距到底。更上面是小节号、速度记号，
-    谱面框的上沿在帧与帧之间会跳几十像素（有的视频一半的帧从第 0 行看起、一半从第 41 行），按整张图比会把一半的帧排除掉。
+    "Full measure" only checks rows needed for recognition (from 3 staff spaces above line 1 to the bottom), since the score crop's top edge can jump
+    by dozens of pixels across frames above the measure-number/tempo area, which would otherwise discard half the valid frames.
     """
     top = max(reference.valid[0], int(PAD_ABOVE * reference.spacing - 3.0 * reference.spacing))
     needed = np.zeros(stack.shape[1], bool)
@@ -234,8 +234,8 @@ def _raws(
     if not ranked:
         return {"raw": (255 - lift_faint(reference.darkness, reference.spacing)).astype(np.uint8), "extra_raws": []}
     picks = ranked[: 1 + EXTRA_RAWS]
-    # 彩色像素在 stack 里记成了纸。有的视频压缩后黑字边缘带一圈色边（2×2 一块），细笔画被抠断（6 断成像 5）。
-    # 投票结果是墨的地方还回它本来的深浅；光标、高亮划过纸的地方仍是纸。
+    # Tinted pixels are recorded as paper in `stack`. Video compression can add chroma fringes around black text that break thin strokes (e.g., '6' breaking into '5').
+    # Restore original darkness on pixels confirmed as ink by voting, while keeping cursor/highlight areas on paper clean.
     layers = [np.clip(np.where(ink, np.maximum(stack[index], tinted[index]), stack[index]), 0, 255) for index in picks]
     images = [(255 - lift_faint(layer, reference.spacing)).astype(np.uint8) for layer in layers]
     return {"raw": images[0], "extra_raws": images[1:]}
@@ -245,8 +245,7 @@ def _aligned_stack(
     reference: Measure,
     observations: list[Measure],
 ) -> tuple[np.ndarray, np.ndarray, list[Measure], np.ndarray]:
-    """各次观测按参考图对齐（上下左右各挪几像素），叠成一摞。valid 标出每张里真正看到的行，used 是用上的观测，
-    最后一项是同样对齐的彩色像素深浅（Measure.tinted）。"""
+    """Align all observations to `reference` (within a few pixels) and stack them. Returns (stack, valid_mask, used_observations, aligned_tinted_darkness)."""
     height, width = reference.darkness.shape
     layers: list[np.ndarray] = []
     masks: list[np.ndarray] = []
@@ -258,7 +257,7 @@ def _aligned_stack(
         layer = np.zeros((height, width), np.float32)
         mask = np.zeros((height, width), bool)
         src = patch.astype(np.float32)
-        # 目标 [y, x] 取自源 [y - dy, x - dx]，超出源图的部分不算看到。
+        # Destination [y, x] samples source [y - dy, x - dx]; out-of-bounds areas stay unseen.
         ys0, ys1 = max(0, dy), min(height, patch.shape[0] + dy)
         xs0, xs1 = max(0, dx), min(width, patch.shape[1] + dx)
         if ys1 <= ys0 or xs1 <= xs0:
@@ -279,7 +278,7 @@ def _aligned_stack(
 
 
 def _best_shift(reference: Measure, item: Measure) -> tuple[int, int]:
-    """小节线和谱线已经大致对齐，只在 ±3 像素里找墨迹最重合的位置。"""
+    """Barlines and staff lines are already roughly aligned; search within +-3 px for the shift with best ink overlap."""
     base = _plain(reference)
     other = _plain(item)
     rows = (max(reference.valid[0], item.valid[0]) + 3, min(reference.valid[1], item.valid[1]) - 3)
@@ -302,13 +301,13 @@ def _best_shift(reference: Measure, item: Measure) -> tuple[int, int]:
 
 
 def _plain(measure: Measure) -> np.ndarray:
-    """不管颜色的深浅：变色的音符也算墨。对齐用它，变色的帧才对得准。"""
+    """Color-agnostic darkness that keeps tinted notes as ink so frames with highlighted notes align accurately."""
     darkness = measure.darkness.astype(np.float32)
     return darkness if measure.tinted is None else np.maximum(darkness, measure.tinted.astype(np.float32))
 
 
 def _sorted_median(values: np.ndarray, mask: np.ndarray) -> np.ndarray:
-    """按 mask 过滤后沿 axis=0 取中位数：不经 NaN、不碰 warnings（线程安全，且比 nanmedian 快）。"""
+    """Compute masked median along axis=0 without NaNs or runtime warnings (thread-safe and faster than np.nanmedian)."""
     ordered = np.sort(np.where(mask, values, np.inf), axis=0)
     count = mask.sum(axis=0)
     safe = np.maximum(count, 1)
@@ -318,7 +317,7 @@ def _sorted_median(values: np.ndarray, mask: np.ndarray) -> np.ndarray:
 
 
 def _fill_tinted(voted: np.ndarray, valid: np.ndarray, seen: np.ndarray, tinted: np.ndarray) -> np.ndarray:
-    """每一帧里都是彩色的像素（整个槽位都在播放时才看到的音符）没有帧可投，用彩色像素本来深浅的中位数。"""
+    """Fill pixels that were tinted in every single frame (e.g., notes only visible while highlighted) using the median of their raw tinted darkness."""
     lost = seen.any(axis=0) & ~valid.any(axis=0)
     if not lost.any():
         return voted
@@ -328,9 +327,9 @@ def _fill_tinted(voted: np.ndarray, valid: np.ndarray, seen: np.ndarray, tinted:
 
 
 def _vote(stack: np.ndarray, valid: np.ndarray) -> np.ndarray:
-    """逐像素投票。三次以上取中位数；两次取较浅的；一次就用它。
+    """Per-pixel voting: median for 3+ observations, lighter pixel for 2, direct value for 1.
 
-    谱带后面的插画在不同帧里不一样，投票会把它去掉；音符每次都在，留下来。
+    Background illustrations behind a scrolling band change across frames and get voted out, while persistent notation survives.
     """
     ordered = np.sort(np.where(valid, stack, np.inf), axis=0)
     count = valid.sum(axis=0)
@@ -338,15 +337,15 @@ def _vote(stack: np.ndarray, valid: np.ndarray) -> np.ndarray:
     lo = np.take_along_axis(ordered, ((safe - 1) // 2)[None], axis=0)[0]
     hi = np.take_along_axis(ordered, (safe // 2)[None], axis=0)[0]
     median = (lo + hi) * np.float32(0.5)
-    # 一次都没看到的像素（被画面边缘截掉）count 为 0，结果记为纸色。
+    # Pixels never observed in any frame (clipped by frame edge) have count == 0 and default to paper.
     return np.where(count >= 3, median, np.where(count > 0, ordered[0], np.float32(0.0))).astype(np.float32)
 
 
 def _floor(stack: np.ndarray, valid: np.ndarray) -> np.ndarray:
-    """墨要在几乎每一帧里都有（左右上下一像素内）：取各帧（先膨胀一像素）的第二浅值，容一帧例外。
+    """Require ink to persist in nearly every frame (within 1 px): take the second-lightest value of 1-px dilated frames, allowing one outlier frame.
 
-    背景画随谱带移动，在最干净的几帧里也可能碰巧有三帧落在同一处，中位数去不掉；
-    音符每一帧都在。没看到的帧不算，只剩一两帧看到时取最浅的。
+    Scrolling background art can occasionally coincide in 3 of the cleanest frames and survive the median, whereas true notation appears in every frame.
+    Unseen frames are ignored; with 1-3 observations, take the lightest value.
     """
     grown = np.stack([cv2.dilate(layer, np.ones((3, 3), np.uint8)) for layer in stack])
     masked = np.where(valid, grown, np.inf)
@@ -358,9 +357,9 @@ def _floor(stack: np.ndarray, valid: np.ndarray) -> np.ndarray:
 
 
 def _restore_thin(voted: np.ndarray, stack: np.ndarray, valid: np.ndarray) -> np.ndarray:
-    """补回中位数投掉的细笔画：一两像素宽的符干、空心符头的边，各帧错开一像素就对不上，中位数会把它投掉。
+    """Restore thin strokes dropped by median voting: 1-2 px stems or hollow notehead rims shift by 1 px across frames and can vanish in the median.
 
-    最干净那帧（stack[0]）的笔画，在一半以上的帧里左右一像素之内也有，就是真的笔画，补回来。
+    Any stroke in the cleanest frame (stack[0]) supported within +-1 px horizontally in at least half of the other frames is real and restored.
     """
     count = len(stack)
     if count < 3:
@@ -372,22 +371,22 @@ def _restore_thin(voted: np.ndarray, stack: np.ndarray, valid: np.ndarray) -> np
     return np.where(real, np.maximum(voted, stack[0]), voted)
 
 
-# 符干比周围只黑这么多，这一小节就算“细笔画印得淡”：量到的淡谱近九成的帧低于它，黑字谱多数不到百分之一，最多百分之七
-# （滚动拖影、压缩发虚的帧）；那几小节笔画会略粗，读数不变。
+# Stems darker than surroundings by less than this mark a measure as having faint thin strokes: ~90% of faint-score frames fall below this,
+# vs. <1% (at most 7% under motion blur/compression) for dark scores, where slight thickening does not affect readings.
 _FAINT_STEM = 140.0
-# 淡谱里比周围黑这么多就算笔画；黑度翻倍以后过得了清洗和识别的门槛（110、128），深浅过渡还在。
+# Minimum local contrast to count as a thin stroke in faint scores; doubling darkness pushes it past cleaning/recognition thresholds (110, 128) while keeping smooth transitions.
 _FAINT_LOW = 60
 
 
 def lift_faint(darkness: np.ndarray, spacing: float) -> np.ndarray:
-    """细笔画印得淡的谱（符干灰、数字的细处断开）：细笔画的黑度翻倍。符干够黑的小节原样返回。
+    """Double darkness of thin strokes on faint scores (gray stems, broken thin digit strokes); leave measures with dark stems unchanged.
 
-    不连着黑墨的（浅色水印、光标残影）不动；谱线（长横线）和粗墨（符头、符杠，两道符杠之间的缝也在里面）不动，
-    提了会变厚、糊到一起，多数出符杠。
+    Ignores disconnected light marks (watermarks, cursor ghosts), staff lines (long horizontal runs), and heavy ink (noteheads, beams, and gaps between beams)
+    so boosting does not thicken or merge beams.
     """
     dark = np.clip(darkness, 0, 255).astype(np.uint8)
     solid = (dark >= 110).astype(np.uint8)
-    # 比周围黑多少：先减掉比笔画宽的灰底（背景画、纸的阴影）。
+    # Local contrast above background: subtract gray background wider than strokes (illustrations, paper shading).
     contrast = cv2.subtract(dark, cv2.morphologyEx(dark, cv2.MORPH_OPEN, _disk(0.7 * spacing)))
     if not _faint_stems(contrast, solid, spacing):
         return darkness
@@ -402,8 +401,8 @@ def lift_faint(darkness: np.ndarray, spacing: float) -> np.ndarray:
 
 
 def _faint_stems(contrast: np.ndarray, solid: np.ndarray, spacing: float) -> bool:
-    """符干（高 1.6 个线距以上、碰着符头或符杠那样的实心块的细竖笔）是不是大半很淡。背景里的竖线不碰实心块，不算。
-    每道取 20 分位：压着谱线的几行更黑。只有一道时看不准，不算淡。"""
+    """Check whether most stems (thin vertical strokes >= 1.6 staff spaces tall touching solid noteheads/beams) are faint. Ignores background vertical lines not touching solid blobs.
+    Uses the 20th percentile per stem (staff-line crossings are darker); requires at least 2 stems to judge."""
     tall = max(9, int(round(1.6 * spacing)))
     strokes = cv2.morphologyEx((contrast >= 50).astype(np.uint8), cv2.MORPH_OPEN, np.ones((tall, 1), np.uint8))
     strokes &= ~cv2.morphologyEx(strokes, cv2.MORPH_OPEN, np.ones((1, max(4, int(0.4 * spacing))), np.uint8))
@@ -423,10 +422,10 @@ def _disk(size: float) -> np.ndarray:
 
 
 def _drop_gray_blobs(ink: np.ndarray, spacing: float) -> np.ndarray:
-    """谱表里没投掉的灰色背景块：离纯黑笔画两像素以外、又有三像素以上厚、面积不小的灰色一片。
+    """Remove residual gray background blobs inside the staff: sizable gray patches >= 3 px thick located > 2 px away from solid black strokes.
 
-    音符、数字的芯都是纯黑，灰的只是它们的边；细的灰线（一两像素的符干、空心符头的边）没有这么厚，留着。
-    背景块常和谱线连成一片，按连通块删不掉，这里只看灰色部分本身。
+    Notes and digits have solid black cores with only thin gray anti-aliased edges; thin gray strokes (1-2 px stems, hollow notehead rims) are thinner and preserved.
+    Because background blobs often touch staff lines, connected-component filtering on full ink misses them; operate directly on the non-core gray mask.
     """
     core = cv2.dilate((ink >= 0.85).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
     gray = ((ink >= 0.2) & ~core).astype(np.uint8)
@@ -443,9 +442,9 @@ def _drop_gray_blobs(ink: np.ndarray, spacing: float) -> np.ndarray:
 
 
 def _drop_specks(ink: np.ndarray, spacing: float) -> np.ndarray:
-    """去掉孤立的小点：压缩噪点、没投掉的插画碎屑。比附点小很多的才去。"""
+    """Remove isolated specks (compression noise, unvoted illustration crumbs) much smaller than an augmentation dot."""
     solid = (ink >= 0.5).astype(np.uint8)
-    # 空心符头、细弧的抗锯齿边常断成隔一两像素的一串点，连成一簇再看大小。
+    # Anti-aliased edges of hollow noteheads and thin arcs often break into dotted strings 1-2 px apart; cluster before checking area.
     count, labels, stats = clusters(solid, gap=2)
     limit = max(4, int(round((spacing * 0.18) ** 2)))
     small = np.zeros(count, bool)
@@ -454,7 +453,7 @@ def _drop_specks(ink: np.ndarray, spacing: float) -> np.ndarray:
             small[label] = True
     cleaned = ink.copy()
     cleaned[small[labels]] = 0.0
-    # 投票后残留的淡灰雾（不到半黑、也不贴着任何笔画）一起抹掉。
+    # Also wipe faint gray haze (< 0.5 ink) left after voting that does not border any kept stroke.
     kept = ((solid > 0) & ~small[labels]).astype(np.uint8)
     near = cv2.dilate(kept, np.ones((5, 5), np.uint8)) > 0
     cleaned[(cleaned < 0.5) & ~near] = 0.0

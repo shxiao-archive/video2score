@@ -1,12 +1,12 @@
-"""把识别结果和标准答案（打谱软件导出的 PDF，或 MusicXML）按小节号逐小节比对。
+"""Compare recognition output against ground truth (notation-software PDF or MusicXML) measure by measure.
 
-python -m video2score compare --job <id> --reference <pdf>，结果写到作业目录的 compare.txt。
+`python -m video2score compare --job <id> --reference <pdf>` writes details to `<job>/compare.txt`.
 
-比三样：
-- 品位：每小节按时间顺序排开的 "弦:品"，算最长公共子序列；
-- 节奏：每小节的时值序列（休止记 r）是否完全一样；
-- 音：时值和品位都对上的音。
-延音的括号不算差别；我们补的休止（时值不足时补在小节末尾）照样参与比对。
+Measures three criteria:
+- Frets: longest common subsequence of time-ordered `"string:fret"` tokens per measure;
+- Rhythm: exact match of per-measure duration sequences (rests prefixed with `r`);
+- Notes: notes matching in both duration and fret.
+Parenthesized tied notes are not counted as differences; trailing padding rests we insert on underfull measures are included in the comparison.
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ def compare(ours: list[ScoreMeasure], reference: list[RefMeasure]) -> Comparison
     mine: dict[int, ScoreMeasure] = {}
     for measure in _numbered(ours):
         mine.setdefault(measure.number, measure)
-        # 合并休止格代表的那些小节：每个都是一整小节休止（答案是 MusicXML 时它们逐小节写着）。
+        # Expand multirest measures into individual whole-measure rests (MusicXML answers represent them bar by bar).
         for k in range(1, measure.rests_after + 1):
             mine.setdefault(measure.number + k, ScoreMeasure(measure.number + k, [ScoreNote(measure.meter, rest=True)], measure.meter, measure.strings))
     wanted = {measure.number for measure in reference if measure.count == 1}
@@ -106,8 +106,8 @@ def compare(ours: list[ScoreMeasure], reference: list[RefMeasure]) -> Comparison
 
 
 def _numbered(measures: list[ScoreMeasure]) -> list[ScoreMeasure]:
-    """没读出号的小节按前一小节的号接上（前一小节是合并休止时跳过它代表的那些）；
-    开头几格读不出号时，按后面第一个读到的号往回推。"""
+    """Fill missing measure numbers sequentially from the preceding measure (advancing past multirests);
+    if leading measures lack numbers, count backward from the first detected number."""
     first = next((index for index, measure in enumerate(measures) if measure.number is not None), None)
     if first is not None:
         for index in range(first - 1, -1, -1):
@@ -153,14 +153,14 @@ def run_compare(job_dir: Path, pdf: Path) -> Comparison:
 
 @dataclass
 class Structure:
-    """按内容对齐后的结构比对：丢了哪些小节、多出哪些、多出的里面有几个是重复。"""
+    """Content-aligned structural diff: missing measures, extra measures, and how many extras are adjacent duplicates."""
 
     expected: int = 0
     ours: int = 0
     missing: list[int] = field(default_factory=list)
     extra: list[str] = field(default_factory=list)
     duplicates: int = 0
-    # 结尾多出来、和最后一个对上的小节一模一样的几格（视频把最后的延音小节多放了几遍），和原谱等效。
+    # Trailing extra bars identical to the last matched bar (video looped the final sustained measure), equivalent to the reference.
     tail_repeats: int = 0
 
     def summary(self) -> str:
@@ -174,10 +174,11 @@ class Structure:
 
 
 def align_structure(ours: list[ScoreMeasure], reference: list[RefMeasure]) -> Structure:
-    """把原谱的小节序列和我们拼出的小节序列按内容对齐（允许缺、多）。
+    """Align reference and recognized measure sequences by content (allowing insertions and deletions).
 
-    小节号可能读错，所以主要看内容：每小节按时间顺序的"弦:品"序列算相似度，号一样再加一点。
-    合并休止按它代表的小节数展开成几个空小节。动态规划找得分最高的对齐。
+    Because printed measure numbers may be misread, similarity relies primarily on time-ordered `"string:fret"`
+    sequences per measure with a small bonus for matching measure numbers. Multirests are expanded into empty bars.
+    Finds the highest-scoring global alignment via dynamic programming.
     """
     ref_units: list[tuple[int, list[str]]] = []
     for measure in reference:
@@ -221,7 +222,7 @@ def align_structure(ours: list[ScoreMeasure], reference: list[RefMeasure]) -> St
     for i in range(1, n + 1):
         for j in range(1, m + 1):
             options = (
-                # 完全不像的一对（0 分）配起来不如记成一缺一多（-0.7）。
+                # Prefer one deletion + one insertion (-0.7) over pairing two completely dissimilar bars (score 0).
                 (score[i - 1][j - 1] + similarity(ref_units[i - 1], our_units[j - 1]) - 0.8, "diag"),
                 (score[i - 1][j] - gap, "up"),
                 (score[i][j - 1] - gap, "left"),
@@ -243,7 +244,7 @@ def align_structure(ours: list[ScoreMeasure], reference: list[RefMeasure]) -> St
             extra_units.append(j - 1)
             j -= 1
     result.missing.sort()
-    # 结尾连着多出来的格子，和最后一个对上的小节内容一样：视频多放了几遍最后的延音，不算多。
+    # Contiguous extra bars at the end identical to the last matched measure: video repeated the final sustained bar, not a true extra.
     trailing = sorted(extra_units)
     matched_last = max(paired, default=None)
     while (
@@ -265,7 +266,7 @@ def align_structure(ours: list[ScoreMeasure], reference: list[RefMeasure]) -> St
     return result
 
 
-# 逐类比对的技巧名 → 报告里的中文名。延音线、滑音只数起点。
+# Technique keys mapped to report labels; ties and slides count only their start events.
 _MARK_NAMES = {
     "tie-start": "延音线",
     "slide-start": "滑音（两音之间）",
@@ -293,16 +294,16 @@ _MARK_NAMES = {
 
 @dataclass
 class XmlComparison:
-    """导出的 MusicXML 和答案 MusicXML 逐项比：核心（时值、弦品）、每类技巧、谱面记号。"""
+    """Item-by-item comparison between exported MusicXML and reference MusicXML: core notes/rhythm, techniques, and score markings."""
 
     core: Comparison = field(default_factory=Comparison)
-    # 技巧名 → [答案里有、我们也有；答案里有、我们没有；我们有、答案里没有]
+    # Technique key -> [true positives, false negatives, false positives]
     marks: dict[str, list[int]] = field(default_factory=dict)
     tuning: tuple[tuple[int, ...] | None, tuple[int, ...] | None] = (None, None)
-    keys: list[int] = field(default_factory=lambda: [0, 0])  # [对, 总]
+    keys: list[int] = field(default_factory=lambda: [0, 0])  # [matched, total]
     meters: list[int] = field(default_factory=lambda: [0, 0])
     tempo: tuple[float | None, float | None] = (None, None)
-    repeats: list[int] = field(default_factory=lambda: [0, 0, 0])  # 反复线（含遍数）：[都有, 答案有我们没有, 我们有答案没有]
+    repeats: list[int] = field(default_factory=lambda: [0, 0, 0])  # Repeat barlines (with count): [hit, miss, extra]
 
     def summary(self) -> str:
         lines = [self.core.summary()]
@@ -311,7 +312,7 @@ class XmlComparison:
         if ours == answer:
             tempo_ok = "对"
         elif ours is not None and answer is not None and abs(ours - answer) <= 2:
-            # 画面里没印速度时按视频时间估，差一两拍算对上。
+            # When tempo is not printed in the video and estimated from duration, within +-2 BPM counts as approximate match.
             tempo_ok = f"约对（我们 {ours:g}，答案 {answer:g}）"
         else:
             tempo_ok = f"不对（我们 {ours}，答案 {answer}）"
@@ -331,12 +332,12 @@ class XmlComparison:
 def compare_xml(ours_path: Path, answer_path: Path) -> XmlComparison:
     from video2score.refxml import expands_like, read_musicxml, read_tuning, repeat_marks
 
-    # 我们的号是视频上印的号，不展开；答案照视频的画法决定展开不展开。
+    # Our measure numbers come from the video without repeat expansion; expand the answer only if the video draws unfolded repeats.
     expand = expands_like(ours_path, answer_path)
     ours = read_musicxml(ours_path, expand=False)
     answer = read_musicxml(answer_path, expand=expand)
     result = XmlComparison(core=_compare_ref(ours, answer), tuning=(read_tuning(ours_path), read_tuning(answer_path)))
-    # 视频画的是展开谱时画面上没有反复线，答案里的不算。
+    # When the video renders unfolded repeats, no repeat barlines appear on screen, so ignore repeat marks in the answer.
     found, wanted = repeat_marks(ours_path), set() if expand else repeat_marks(answer_path)
     result.repeats = [len(found & wanted), len(wanted - found), len(found - wanted)]
     mine = {measure.number: measure for measure in ours}
@@ -354,7 +355,7 @@ def compare_xml(ours_path: Path, answer_path: Path) -> XmlComparison:
         result.keys[1] += 1
         result.keys[0] += (our_key or 0) == (answer_key or 0)
         result.meters[1] += 1
-        result.meters[0] += repr(our_meter) == repr(answer_meter)  # 按印的分子分母比：6/8 和 3/4 一样长，但不是一个拍号
+        result.meters[0] += repr(our_meter) == repr(answer_meter)  # Compare exact numerator/denominator: 6/8 and 3/4 have equal duration but differ as time signatures
         wanted, found = _mark_positions(measure), _mark_positions(other)
         for name in _MARK_NAMES:
             a, b = wanted.get(name, []), found.get(name, [])
@@ -371,7 +372,7 @@ def compare_xml(ours_path: Path, answer_path: Path) -> XmlComparison:
 
 
 def _mark_positions(measure: RefMeasure) -> dict[str, list[Fraction]]:
-    """每类技巧出现在小节里的哪些起拍位置（同一位置可以有好几个）。"""
+    """Return onset positions of each technique category within a measure (multiple marks may share an onset)."""
     positions: dict[str, list[Fraction]] = {}
     onset = Fraction(0)
     for event in measure.events:
@@ -385,7 +386,7 @@ def _mark_positions(measure: RefMeasure) -> dict[str, list[Fraction]]:
 
 
 def _compare_ref(ours: list[RefMeasure], reference: list[RefMeasure]) -> Comparison:
-    """compare() 的两边都是 RefMeasure 的版本（我们导出的 MusicXML 读回来）。"""
+    """Variant of `compare()` where both sides are `RefMeasure` lists (reading back our exported MusicXML)."""
     result = Comparison()
     mine = {measure.number: measure for measure in ours}
     wanted = {measure.number for measure in reference}
@@ -425,7 +426,7 @@ def _compare_ref(ours: list[RefMeasure], reference: list[RefMeasure]) -> Compari
 
 
 def _rest_measure(measure: RefMeasure) -> list[str] | None:
-    """整小节都是休止：不管拆成几个休止符（5/4 写成全休止加四分休止），都记成一个总时值的休止。"""
+    """Collapse whole-measure rests into a single rest token of total duration regardless of subdivision (e.g., whole + quarter in 5/4)."""
     if measure.events and all(event.rest for event in measure.events):
         return [_event_token(sum((event.duration for event in measure.events), Fraction(0)), True, [])]
     return None

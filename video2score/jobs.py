@@ -1,4 +1,4 @@
-"""作业目录与 manifest.json。"""
+"""Job directories and manifest.json persistence."""
 
 from __future__ import annotations
 
@@ -18,12 +18,12 @@ VENDOR_OEMER = ROOT / "vendor" / "oemer"
 MANIFEST_VERSION = 2
 SOURCE_TYPES = {"local", "bilibili", "url"}
 NOTATIONS = {"staff", "tab", "staff+tab"}
-STATUSES = {"captured", "failed", "omr_done"}  # 跑完的状态；没跑完的 running 只用 strict=False 存
+STATUSES = {"captured", "failed", "omr_done"}  # Terminal statuses; in-progress "running" is only saved with strict=False
 EXPORT_FORMATS = ("gp", "gpx", "gp5", "pdf")
 
 
 class Cancelled(BaseException):
-    """用户点了取消。不是 Exception：路上那些"出错就重试、就记一句"的 except 不该把它吞掉。"""
+    """Raised when the user cancels a task. Subclasses BaseException so retry/log-and-continue `except Exception` handlers do not swallow it."""
 
 
 def check_formats(formats: tuple[str, ...] | list[str]) -> None:
@@ -34,7 +34,7 @@ def check_formats(formats: tuple[str, ...] | list[str]) -> None:
 
 def new_job_dir() -> Path:
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
-    # 几个进程同时建作业时，同一秒里可能撞上同一个号：mkdir 本身是原子的，撞了就换个号再试。
+    # Multiple processes creating jobs in the same second could collide: mkdir is atomic, so retry with a fresh ID on collision.
     for _ in range(20):
         job_id = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
         path = JOBS_DIR / job_id
@@ -74,7 +74,7 @@ def save_manifest(job_dir: Path, data: dict[str, Any], *, strict: bool = True) -
 
 
 def replace_text(path: Path, text: str) -> None:
-    """先写临时文件再换名：写到一半崩溃时，旧文件还在。Windows 上正好有人在读时换名会报拒绝访问，等一下再试。"""
+    """Write to a temp file and atomically replace so crashes preserve the previous file; retries briefly on Windows PermissionError if a reader holds a lock."""
     temp = path.with_name(path.name + ".tmp")
     temp.write_text(text, encoding="utf-8")
     for attempt in range(20):

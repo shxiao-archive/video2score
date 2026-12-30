@@ -1,1 +1,1 @@
-"""本机网页界面：粘贴链接或拖入视频转谱、看进度、历史作业、有问题小节、B 站扫码登录。"""
+"""Local web UI: paste URLs or drop videos to transcribe, track progress, browse job history, review flagged measures, and log in to Bilibili via QR code."""

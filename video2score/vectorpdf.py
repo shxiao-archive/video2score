@@ -1,7 +1,7 @@
-"""打谱软件（Guitar Pro、MuseScore）导出的矢量 PDF：不渲染成图，直接读文字和线条（reference.py），换成 MusicXML。
+"""Vector PDFs exported by notation software (Guitar Pro, MuseScore): read text and vector paths directly (via reference.py) instead of rasterizing, and convert to MusicXML.
 
-符头、休止、拍号、演奏法是 SMuFL 音乐字体的文字，品位是普通文字，谱线、小节线、符干、符杠、滑音线、弧线是矢量线条，
-读出来就是准的，用不着图片识别里的投票和修正。
+Noteheads, rests, time signatures, and articulations are SMuFL music-font characters; frets are regular text; staff lines, barlines, stems, beams, slides, and slurs are vector strokes.
+Because they are read directly with exact geometry, no image-recognition voting or heuristic correction is needed.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from video2score.tabscore import Marks, ScoreMeasure, ScoreNote, _kind, _link_vi
 
 
 def is_vector_score(path: Path) -> bool:
-    """首页有 SMuFL 的谱号（TAB 谱号不算；轮廓画的也认）、线条里找得到五线谱：按矢量谱读。只有 TAB 的谱不收。"""
+    """Treat as a vector score if page 1 has a SMuFL clef (excluding TAB clefs; outlined glyphs also count) and a standard staff is found in the vector drawings. TAB-only scores are rejected."""
     import pymupdf
 
     from video2score.reference import _TAB_CLEFS, _page, _systems
@@ -30,7 +30,7 @@ def is_vector_score(path: Path) -> bool:
 
 
 def score_measures(measures: list[RefMeasure]) -> list[ScoreMeasure]:
-    """读出的小节 → 写 MusicXML 用的小节。拍号只在印了的小节有，其余沿用前面的。"""
+    """Convert parsed reference measures to ScoreMeasures for MusicXML export. Time signatures appear only on measures where they are printed; subsequent measures inherit the previous one."""
     out: list[ScoreMeasure] = []
     meter = Fraction(1)
     previous: ScoreNote | None = None
@@ -77,7 +77,7 @@ def write_score(
     rights: str = "",
     tempo_override: int | None = None,
 ) -> tuple[list[ScoreMeasure], int | None]:
-    """写 MusicXML，返回写进去的小节和速度（没印就是 None）。"""
+    """Write MusicXML and return the written ScoreMeasures along with the tempo (or None if not printed)."""
     measures = read_reference(pdf, expand=False)
     if not measures:
         raise RuntimeError("PDF 里没有读到小节。")
@@ -86,14 +86,14 @@ def write_score(
     scored = score_measures(measures)
     current = None
     for measure, score in zip(measures, scored):
-        # shortcut: MusicXML 和 GP 只写开头一个速度，要写中途变速时给 ScoreMeasure 加速度。
+        # shortcut: MusicXML and GP only write a single initial tempo; add tempo to ScoreMeasure when mid-piece tempo changes are needed.
         if current and measure.tempo and measure.tempo != current:
             score.issues.append(f"这里印着速度 {measure.tempo:g}，只写了开头的速度，请自己改")
         current = measure.tempo or current
         if measure.ending:
             score.issues.append("上方印着房子记号（1.、2. 各走各的结尾），没写进谱里，请核对")
     if marks.tuning is None:
-        # 没印调弦（MuseScore 默认不印；GP 只在非标准调弦时印）：拿五线谱的音高核对品位推出来，推不出就是标准调弦。
+        # Tuning not printed (MuseScore omits it by default; GP only prints non-standard tunings): infer by matching staff notehead pitches against frets, falling back to standard tuning.
         marks.tuning = tuning_from_heads(scored, marks)
     write_musicxml(path, scored, title=title, marks=marks, artist=artist, rights=rights)
     return scored, marks.tempo
@@ -122,7 +122,7 @@ def _graces(event: RefEvent) -> list[ScoreNote]:
 
 
 def _link_legato(measures: list[ScoreMeasure]) -> None:
-    """击弦、勾弦记在前一个音上：下一个发声的音记收尾，两个音之间画连线。"""
+    """Hammer-on and pull-off are marked on the first note: attach the stop mark to the next sounded note and add a slur between them."""
     notes = [note for measure in measures for note in measure.notes if not note.rest and note.frets]
     for note, following in zip(notes, notes[1:]):
         for kind in ("hammer", "pull"):
@@ -132,7 +132,7 @@ def _link_legato(measures: list[ScoreMeasure]) -> None:
 
 
 def _fret(fret, x: float, dead: bool = False) -> FretNote:
-    """dead：五线谱上是 x 符头。TAB 上写 X（品位是 None）的也是闷音，品位由 write_musicxml 按符头高度补。"""
+    """dead: x-shaped notehead on the staff. An 'X' on TAB (fret is None) is also a dead note; write_musicxml fills in the fret from the notehead vertical position."""
     return FretNote(fret.string, fret.fret or 0, x, 0, 0, 1.0, paren=fret.paren, dead=dead or fret.fret is None)
 
 
@@ -142,7 +142,7 @@ def _base(event: RefEvent | ScoreNote) -> Fraction:
 
 
 def _mark_tuplets(notes: list[ScoreNote]) -> None:
-    """连音括号的头尾：同一种连音连着的音，凑满一组（时值合计 = 正常音数 × 最短的音）就收尾。"""
+    """Mark tuplet bracket start/stop: close a group of consecutive notes with the same tuplet ratio once their combined duration equals normal_notes * shortest_base_duration."""
     group: list[ScoreNote] = []
     for note in notes:
         if note.grace:

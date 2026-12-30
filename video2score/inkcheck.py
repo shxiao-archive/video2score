@@ -1,8 +1,8 @@
-"""检查干净图有没有把音符弄丢、有没有和原帧不是同一个小节。只用作业目录里存下的图，给 bench-pdf 用。
+"""Check whether cleaned images dropped notes or mixed in a different measure. Uses only saved job-directory images, for bench-pdf.
 
-- 丢墨：原帧（最干净的那一帧）里有、另外几帧大多也有的笔画，干净图里几乎没有。
-  视频里印的小节号（排版时重印）、两侧小节线附近不算。
-- 串格：干净图和原帧的笔画重合度太低，合成时混进了别的小节。
+- Lost ink: strokes present in the cleanest raw frame (and in most other raw frames) that are nearly absent in the cleaned image.
+  Printed measure numbers (re-engraved during layout) and regions right next to barlines are excluded.
+- Mixed measure: stroke overlap between the cleaned image and the raw frame is too low, indicating another measure leaked in during compositing.
 """
 
 from __future__ import annotations
@@ -18,16 +18,16 @@ from video2score.clean import _strokes as strokes
 from video2score.images import read_gray
 from video2score.tidy import geometry
 
-# 笔画在干净图里覆盖不到这么多，算丢了。
+# A stroke with less than this coverage in the cleaned image is counted as lost.
 _COVERED = 0.3
-# 干净图和原帧笔画的重合度（Dice）低于这个，算串格。
+# Stroke overlap (Dice) between cleaned and raw below this threshold is counted as a mixed measure.
 _SAME = 0.6
 
 
 @dataclass
 class InkReport:
-    lost: dict[int, int] = field(default_factory=dict)  # 格号 → 丢了几处笔画
-    mixed: list[int] = field(default_factory=list)  # 串格的格号
+    lost: dict[int, int] = field(default_factory=dict)  # slot index -> number of lost strokes
+    mixed: list[int] = field(default_factory=list)  # slot indices with mixed measures
 
     def summary(self) -> str:
         lost = ",".join(str(index) for index in self.lost) or "无"
@@ -53,15 +53,15 @@ def check_job(job_dir: Path) -> InkReport:
 
 
 def check_measure(clean: np.ndarray, frames: list[np.ndarray], record: dict) -> tuple[int, float]:
-    """返回（丢了几处笔画，干净图和原帧的笔画重合度）。frames[0] 是原帧，其余是另外几帧。"""
+    """Return (number of lost strokes, stroke overlap between cleaned image and raw frame). frames[0] is the primary raw frame; the rest are additional raw frames."""
     spacing = float(record["spacing"])
     bars = record["bars"]
     geo = geometry(record["staff_top"], tuple(record["lines"]), record["layout"], record["kind"], spacing, bars[0], bars[-1])
     mask = _region(clean.shape, geo)
-    # 只查够黑的笔画：谱表后面的灰色插画轮廓也是细线，但没有音符那么黑。
+    # Only check sufficiently dark strokes: gray illustration outlines behind the staff are also thin lines, but lighter than notes.
     raw = strokes(255.0 - frames[0].astype(np.float32)) & (frames[0] < 105) & mask
     if len(frames) >= 3:
-        # 另外几帧大多也有的才算：只在一帧里有的是背景画。
+        # Only count strokes present in most other frames; strokes appearing in a single frame are background art.
         support = sum(cv2.dilate(strokes(255.0 - frame.astype(np.float32)).astype(np.uint8), np.ones((3, 3), np.uint8)) for frame in frames[1:])
         raw &= support * 2 >= len(frames) - 1
     raw = _without_lines(raw, spacing)
@@ -78,13 +78,13 @@ def check_measure(clean: np.ndarray, frames: list[np.ndarray], record: dict) -> 
     grown_raw = cv2.dilate(raw.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
     grown_mine = cv2.dilate(mine.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
     total = int(raw.sum() + mine.sum())
-    # 两边加起来不到一个符头的笔画（空小节只剩几个残点）：都是空的，不算串格。
+    # Fewer strokes than one notehead combined (empty measure with only stray specks): both are empty, not mixed.
     dice = float((raw & grown_mine).sum() + (mine & grown_raw).sum()) / total if total >= 0.5 * spacing**2 else 1.0
     return lost, dice
 
 
 def _region(shape: tuple[int, ...], geo) -> np.ndarray:
-    """要查的地方：谱表上下 3 个线距以内，去掉两侧小节线附近和视频里的小节号区域。"""
+    """Region to check: within 3 staff spaces above and below the staff, excluding barline margins and the video's measure-number area."""
     spacing = geo.spacing
     mask = np.zeros(shape, bool)
     mask[max(0, int(geo.top - 3 * spacing)) : int(geo.bottom + 3 * spacing), int(geo.left + spacing) : max(0, int(geo.right - spacing))] = True
@@ -101,10 +101,10 @@ def _without_lines(mask: np.ndarray, spacing: float) -> np.ndarray:
 
 
 def tab_digit_ink(clean: np.ndarray, geo, start: int | None = None, repeats: tuple[bool, bool] = (False, False)) -> int:
-    """TAB 线之间像数字的墨迹有几块（去掉谱线；行首谱号、调号、拍号从 start 往后才算）。没有 TAB 就是 0。
+    """Count digit-like ink blobs between TAB lines (excluding staff lines; counting only after `start` to skip line-start clefs, key signatures, and time signatures). Returns 0 if there is no TAB.
 
-    给“整小节休止但 TAB 上有墨迹”的提醒用：48 首统计里，这样的小节 3 个有 2 个真漏了音。
-    repeats：左、右小节线是不是反复记号。它的圆点也印在 TAB 上，有数字那么大：那一头多让开一个线距。
+    Used for the "whole-measure rest with ink on TAB" alert: across 48 benchmark songs, 2 out of 3 such measures truly missed notes.
+    repeats: whether the left/right barline is a repeat sign; its dots also sit on the TAB and are digit-sized, so add one extra staff space of margin on that side.
     """
     tabs = [ys for ys, is_tab in geo.groups if is_tab]
     if not tabs:
@@ -118,10 +118,10 @@ def tab_digit_ink(clean: np.ndarray, geo, start: int | None = None, repeats: tup
     mask = np.zeros(clean.shape, bool)
     mask[y0:y1, x0:x1] = True
     ink = _without_lines((clean < 128) & mask, spacing).astype(np.uint8)
-    # 谱线穿过数字会把它切成上下两截，竖着合一下。
+    # Staff lines passing through a digit split it vertically into two halves; bridge vertically.
     ink = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((max(3, int(round(0.25 * spacing))), 1), np.uint8))
     count, _labels, stats, _centers = cv2.connectedComponentsWithStats(ink, connectivity=8)
-    # 有的软件在 TAB 上也画一个全休止：实心的扁方块，不是数字。
+    # Some notation software also draws a whole rest on TAB as a solid flat rectangle, not a digit.
     return sum(
         1
         for _x, _y, w, h, area in stats[1:count]

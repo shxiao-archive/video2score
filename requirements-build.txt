@@ -1,5 +1,5 @@
 pyinstaller==6.22.3
-# 上面这个带进来的
+# Transitive dependencies of the package above
 altgraph==0.17.5
 packaging==26.3
 pyinstaller-hooks-contrib==2026.8

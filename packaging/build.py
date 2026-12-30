@@ -1,13 +1,15 @@
-"""打包 video2score 免安装包：python packaging/build.py → dist/video2score-<版本>-<windows|macos>-<x64|arm64>.zip
+"""Build portable video2score packages: python packaging/build.py -> dist/video2score-<version>-<windows|macos>-<x64|arm64>.zip
 
-在要打包的那个平台上跑（PyInstaller 不能跨平台打包）；CI 见 .github/workflows/release.yml。需要：
-- 装好 requirements.txt 和 requirements-build.txt 的 Python；
-- npm（装 alphaTab、Puppeteer 用；包里带的 Node 另外下载）。
+Run on the target platform (PyInstaller does not cross-compile); see .github/workflows/release.yml for CI. Requirements:
+- Python with requirements.txt and requirements-build.txt installed;
+- npm (to install alphaTab and Puppeteer; the bundled Node binary is downloaded separately).
 
-步骤：下载固定版本的 Node、chrome-headless-shell 并核对 sha256 → npm ci 装 alphaTab 和 Puppeteer → PyInstaller 打包 →
-放进说明、许可证、第三方声明 → 跑一次自检（--selftest）→ 打成 zip。中间文件都在 build/，结果在 dist/。
+Steps: download pinned Node and chrome-headless-shell binaries and verify SHA-256 -> npm ci for alphaTab and Puppeteer ->
+PyInstaller build -> bundle README, license, and third-party notices -> run self-test (--selftest) -> package into zip.
+Intermediate files live in build/, and final archives are written to dist/.
 
-python packaging/build.py --browser 只下载 chrome-headless-shell 到 video2score/alphatab/chrome/（开发时导出排版 PDF 用，和打包的同一版本）。
+python packaging/build.py --browser downloads only chrome-headless-shell into video2score/alphatab/chrome/
+(for exporting engraved PDFs during local development, using the same version as packaged builds).
 """
 
 from __future__ import annotations
@@ -31,8 +33,8 @@ sys.path.insert(0, str(ROOT))
 from video2score import __version__  # noqa: E402
 
 NODE_VERSION = "v24.21.0"  # Node LTS
-# 打印 PDF 用的 chrome-headless-shell（Google 的 Chrome for Testing）。Google 不发布 sha256，下面是核对过
-# 下载服务器给的 md5 以后自己算的；换版本时三个都要重算。
+# chrome-headless-shell (Google Chrome for Testing) used for printing PDFs. Google does not publish SHA-256 hashes,
+# so these were computed locally after verifying the download server's MD5; recompute all three when bumping the version.
 BROWSER_VERSION = "155.0.8059.39"
 BROWSER_SHA256 = {
     "win64": "20798f7c51a22def0b3d02e526a8f52e7ee2c7eddcde9d81a4c23f618e8b5436",
@@ -49,12 +51,12 @@ def main() -> int:
     system, arch = _platform()
     if "--browser" in sys.argv[1:]:
         target = _browser(system, arch, ROOT / "video2score" / "alphatab" / "chrome")
-        print(f"已下载：{target}", flush=True)
+        print(f"Downloaded: {target}", flush=True)
         return 0
-    print(f"打包 {APP} {__version__}（{system}-{arch}）", flush=True)
+    print(f"Building {APP} {__version__} ({system}-{arch})", flush=True)
     for name in ("glyphs.npz", "font_widths.json"):
         if not (ROOT / "video2score" / "resources" / name).is_file():
-            raise SystemExit(f"缺少 video2score/resources/{name}：先在 Windows 上运行 python -m video2score glyphs")
+            raise SystemExit(f"Missing video2score/resources/{name}: run `python -m video2score glyphs` on Windows first")
     _node(system, arch)
     _browser(system, arch, BUILD / "chrome")
     _alphatab()
@@ -62,14 +64,14 @@ def main() -> int:
     release = _assemble(system)
     _selftest(release, system)
     archive = _zip(release, f"{APP}-{__version__}-{system}-{arch}", system)
-    print(f"完成：{archive}", flush=True)
+    print(f"Done: {archive}", flush=True)
     return 0
 
 
 def _platform() -> tuple[str, str]:
     system = {"win32": "windows", "darwin": "macos"}.get(sys.platform)
     if system is None:
-        raise SystemExit("只支持在 Windows 或 macOS 上打包。")
+        raise SystemExit("Packaging is only supported on Windows or macOS.")
     machine = platform.machine().lower()
     arch = "arm64" if machine in ("arm64", "aarch64") else "x64"
     return system, arch
@@ -79,7 +81,7 @@ def _platform() -> tuple[str, str]:
 
 
 def _node(system: str, arch: str) -> Path:
-    """下载 Node 官方发布的压缩包（按官方 SHASUMS256.txt 核对），取出 node 可执行文件放到 build/node/。"""
+    """Download the official Node archive (verified against SHASUMS256.txt) and extract the node binary to build/node/."""
     target = BUILD / "node" / ("node.exe" if system == "windows" else "node")
     stamp = target.with_suffix(".version")
     if target.is_file() and stamp.is_file() and stamp.read_text().strip() == f"{NODE_VERSION}-{arch}":
@@ -87,14 +89,14 @@ def _node(system: str, arch: str) -> Path:
     platform_name = "win" if system == "windows" else "darwin"
     name = f"node-{NODE_VERSION}-{platform_name}-{arch}" + (".zip" if system == "windows" else ".tar.gz")
     base = f"https://nodejs.org/dist/{NODE_VERSION}/"
-    print(f"下载 {name}", flush=True)
+    print(f"Downloading {name}", flush=True)
     sums = _download(base + "SHASUMS256.txt").decode("ascii")
     expected = next((line.split()[0] for line in sums.splitlines() if line.endswith("  " + name)), None)
     if expected is None:
-        raise SystemExit(f"SHASUMS256.txt 里没有 {name}")
+        raise SystemExit(f"{name} not found in SHASUMS256.txt")
     data = _download(base + name)
     if hashlib.sha256(data).hexdigest() != expected:
-        raise SystemExit(f"{name} 的 sha256 不对")
+        raise SystemExit(f"SHA-256 mismatch for {name}")
     folder = name.rsplit(".zip", 1)[0].rsplit(".tar.gz", 1)[0]
     target.parent.mkdir(parents=True, exist_ok=True)
     if system == "windows":
@@ -111,20 +113,20 @@ def _node(system: str, arch: str) -> Path:
 
 
 def _browser(system: str, arch: str, folder: Path) -> Path:
-    """下载固定版本的 chrome-headless-shell，核对 sha256，解压到 folder（去掉压缩包里最外层的文件夹）。"""
+    """Download the pinned chrome-headless-shell archive, verify SHA-256, and extract into folder (stripping the top-level directory)."""
     platform_name = "win64" if system == "windows" else f"mac-{arch}"
     executable = folder / ("chrome-headless-shell.exe" if system == "windows" else "chrome-headless-shell")
     stamp = folder / "VERSION.txt"
-    # 带上留下的语言包：以前解压的（语言包全留着）对不上，重新解压。
+    # Include the retained locale list so older extractions (with all locales) are re-extracted.
     version = f"{BROWSER_VERSION}-{platform_name}-" + ",".join(sorted(BROWSER_LOCALES))
     if executable.is_file() and stamp.is_file() and stamp.read_text().strip() == version:
         return executable
     name = f"chrome-headless-shell-{platform_name}"
     url = f"https://storage.googleapis.com/chrome-for-testing-public/{BROWSER_VERSION}/{platform_name}/{name}.zip"
-    print(f"下载 {name} {BROWSER_VERSION}", flush=True)
+    print(f"Downloading {name} {BROWSER_VERSION}", flush=True)
     data = _download(url)
     if hashlib.sha256(data).hexdigest() != BROWSER_SHA256[platform_name]:
-        raise SystemExit(f"{name}.zip 的 sha256 不对")
+        raise SystemExit(f"SHA-256 mismatch for {name}.zip")
     if folder.exists():
         shutil.rmtree(folder)
     folder.mkdir(parents=True)
@@ -133,13 +135,14 @@ def _browser(system: str, arch: str, folder: Path) -> Path:
             relative = member.filename.split("/", 1)[1] if "/" in member.filename else ""
             if not relative or member.is_dir():
                 continue
-            # 界面语言包只留这几个：打印 PDF 不用界面，但中日文标题按系统语言挑回退字体，少了 zh/ja 字形会变。
+            # Keep only these UI locale packs: PDF printing does not use UI chrome, but CJK titles pick fallback fonts
+            # based on system locale, and dropping zh/ja alters glyph selection.
             if relative.startswith("locales/") and Path(relative).name not in BROWSER_LOCALES:
                 continue
             path = folder / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(archive.read(member))
-            # zipfile 不还原权限：mac 上的可执行文件、动态库按压缩包里记的权限设回去。
+            # zipfile does not restore Unix permissions: preserve executable and shared-library modes on macOS.
             mode = member.external_attr >> 16
             if mode & 0o777:
                 path.chmod(mode & 0o777)
@@ -152,14 +155,14 @@ def _download(url: str) -> bytes:
         return response.read()
 
 
-# ---------------------------------------------------------------- alphaTab、PyInstaller
+# ---------------------------------------------------------------- alphaTab & PyInstaller
 
 
 def _alphatab() -> None:
     npm = shutil.which("npm")
     if npm is None:
-        raise SystemExit("没找到 npm：装 alphaTab、Puppeteer 要用（装 Node.js 就有）。")
-    print("npm ci（alphaTab、Puppeteer）", flush=True)
+        raise SystemExit("npm not found: required to install alphaTab and Puppeteer (included with Node.js).")
+    print("npm ci (alphaTab, Puppeteer)", flush=True)
     subprocess.run([npm, "ci", "--no-audit", "--no-fund"], cwd=ROOT / "video2score" / "alphatab", check=True)
 
 
@@ -175,11 +178,11 @@ def _pyinstaller() -> None:
     )
 
 
-# ---------------------------------------------------------------- 组装
+# ---------------------------------------------------------------- Assembly
 
 
 def _assemble(system: str) -> Path:
-    """build/release/video2score/：程序（exe + _internal，或 .app）、README.md、LICENSE.txt、THIRD_PARTY_NOTICES.txt。"""
+    """Assemble build/release/video2score/: app (exe + _internal, or .app), README.md, LICENSE.txt, THIRD_PARTY_NOTICES.txt."""
     release = BUILD / "release" / APP
     if release.exists():
         shutil.rmtree(release)
@@ -187,11 +190,11 @@ def _assemble(system: str) -> Path:
     if system == "windows":
         shutil.copytree(BUILD / "dist" / APP, release, dirs_exist_ok=True)
     else:
-        # .app 里有符号链接，原样拷贝。
+        # Preserve symlinks inside the .app bundle.
         app = release / f"{APP}.app"
         shutil.copytree(BUILD / "dist" / f"{APP}.app", app, symlinks=True)
-        # 浏览器原样放进 Resources（不经过 PyInstaller，Google 的签名不动），再给整个 .app 重新做本地签名，
-        # 不然 .app 的资源封印对不上，mac 会说"已损坏"。
+        # Copy the browser verbatim into Resources (bypassing PyInstaller so Google's signatures stay intact),
+        # then ad-hoc re-sign the whole .app so macOS does not report a broken resource seal ("app is damaged").
         shutil.copytree(BUILD / "chrome", app / "Contents" / "Resources" / "chrome", symlinks=True)
         subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=True)
         subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
@@ -200,16 +203,15 @@ def _assemble(system: str) -> Path:
     if license_file.is_file():
         shutil.copy2(license_file, release / "LICENSE.txt")
     else:
-        print("提醒：仓库根目录没有 LICENSE.txt，包里不放本项目的许可证。", flush=True)
+        print("Warning: LICENSE.txt not found in repository root; omitting project license from package.", flush=True)
     (release / "THIRD_PARTY_NOTICES.txt").write_text(_notices(), encoding="utf-8")
     return release
 
 
 def _notices() -> str:
-    """第三方声明：包里带的 Python 库（按装好的发行包元数据，连同依赖）、Node.js、alphaTab 和它的 Bravura 字体，附上各自的许可证全文。"""
+    """Build THIRD_PARTY_NOTICES.txt covering bundled Python packages (with dependencies), Node.js, chrome-headless-shell, alphaTab, Puppeteer, and the Bravura font."""
     parts = [
-        f"{APP} {__version__} 带了下面这些第三方软件。各自的版权和许可证如下。\n"
-        f"{APP} {__version__} includes the third-party software listed below, under their own licenses.\n"
+        f"{APP} {__version__} includes the third-party software listed below, under their respective licenses.\n"
     ]
     seen: set[str] = set()
     queue = [line.split("==")[0].split(">=")[0].strip() for line in (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines() if line.strip() and not line.startswith("#")]
@@ -230,7 +232,7 @@ def _notices() -> str:
         meta = dist.metadata
         license_name = meta.get("License-Expression") or meta.get("License") or ""
         if len(license_name) > 80 or not license_name:
-            license_name = next((value.split("::")[-1].strip() for value in meta.get_all("Classifier") or [] if value.startswith("License ::")), "见下方许可证全文")
+            license_name = next((value.split("::")[-1].strip() for value in meta.get_all("Classifier") or [] if value.startswith("License ::")), "See full license text below")
         texts = [
             file for file in dist.files or []
             if any(word in file.name.upper() for word in ("LICENSE", "LICENCE", "COPYING", "NOTICE", "AUTHORS")) and file.suffix.lower() in ("", ".txt", ".md", ".rst")
@@ -238,30 +240,30 @@ def _notices() -> str:
         body = "\n\n".join(_read(dist.locate_file(file)) for file in texts)
         parts.append(_section(f"{meta['Name']} {dist.version}", license_name, meta.get("Home-page") or "", body))
     node_license = BUILD / "node" / "LICENSE"
-    parts.append(_section(f"Node.js {NODE_VERSION}", "MIT（及其附带组件的许可证）", "https://nodejs.org/", _read(node_license)))
+    parts.append(_section(f"Node.js {NODE_VERSION}", "MIT (and licenses of bundled components)", "https://nodejs.org/", _read(node_license)))
     parts.append(
         _section(
-            f"chrome-headless-shell {BROWSER_VERSION}（Chromium，Chrome for Testing）",
-            "BSD-3-Clause（及其附带组件的许可证，见下方全文）",
+            f"chrome-headless-shell {BROWSER_VERSION} (Chromium, Chrome for Testing)",
+            "BSD-3-Clause (and licenses of bundled components, see full text below)",
             "https://developer.chrome.com/blog/chrome-for-testing",
             _read(BUILD / "chrome" / "LICENSE.headless_shell"),
         )
     )
-    # npm 装的包：alphaTab（MPL-2.0）、Puppeteer（Apache-2.0）和它们的依赖，按各自的 package.json 和许可证文件。
+    # npm packages: alphaTab (MPL-2.0), Puppeteer (Apache-2.0), and their dependencies, collected from package.json and license files.
     modules = ROOT / "video2score" / "alphatab" / "node_modules"
     for manifest in sorted(modules.glob("*/package.json")) + sorted(modules.glob("@*/*/package.json")):
         info = json.loads(manifest.read_text(encoding="utf-8"))
         texts = [path for path in sorted(manifest.parent.iterdir()) if path.is_file() and path.name.upper().startswith(("LICENSE", "LICENCE", "NOTICE", "COPYING"))]
         homepage = info.get("homepage") or ""
         body = "\n\n".join(_read(path) for path in texts)
-        parts.append(_section(f"{info['name']} {info.get('version', '')}", str(info.get("license") or "见下方许可证全文"), homepage, body))
-    parts.append(_section("Bravura 音乐字体（随 alphaTab 附带）", "SIL Open Font License 1.1", "https://github.com/steinbergmedia/bravura", ""))
+        parts.append(_section(f"{info['name']} {info.get('version', '')}", str(info.get("license") or "See full license text below"), homepage, body))
+    parts.append(_section("Bravura music font (bundled with alphaTab)", "SIL Open Font License 1.1", "https://github.com/steinbergmedia/bravura", ""))
     return "\n".join(parts)
 
 
 def _section(title: str, license_name: str, url: str, body: str) -> str:
     rule = "=" * 78
-    return f"\n{rule}\n{title}\n许可证 / License: {license_name}\n{url}\n{rule}\n\n{body.strip()}\n"
+    return f"\n{rule}\n{title}\nLicense: {license_name}\n{url}\n{rule}\n\n{body.strip()}\n"
 
 
 def _read(path: Path) -> str:
@@ -271,14 +273,14 @@ def _read(path: Path) -> str:
         return ""
 
 
-# ---------------------------------------------------------------- 自检、打包
+# ---------------------------------------------------------------- Self-test & Archiving
 
 
 def _selftest(release: Path, system: str) -> None:
     executable = release / (f"{APP}.exe" if system == "windows" else f"{APP}.app/Contents/MacOS/{APP}")
-    print("自检", flush=True)
+    print("Self-test", flush=True)
     subprocess.run([str(executable), "--selftest"], check=True, timeout=600)
-    # 自检在包旁边建的 data/（日志）不放进发布包。
+    # Do not include the data/ directory (logs) created next to the app during self-test.
     shutil.rmtree(release / "data", ignore_errors=True)
 
 
@@ -287,7 +289,7 @@ def _zip(release: Path, name: str, system: str) -> Path:
     archive = DIST / f"{name}.zip"
     archive.unlink(missing_ok=True)
     if system == "macos":
-        # ditto 保留 .app 里的符号链接和可执行权限（Python 的 zipfile 会丢）。
+        # ditto preserves symlinks and executable permissions inside .app (Python's zipfile drops them).
         subprocess.run(["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(release), str(archive)], check=True)
     else:
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as handle:

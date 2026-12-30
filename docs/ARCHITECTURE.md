@@ -1,148 +1,150 @@
-# 视频动态乐谱转谱流水线（架构速查）
+**English** | [简体中文](ARCHITECTURE.zh-CN.md)
 
-> 完整设计说明与细节见 [SPECIFICATION.md](SPECIFICATION.md)。
+# Scrolling-Score Video Transcription Pipeline (Architecture Quick Reference)
 
----
-
-## 1. 核心流水线
-
-```text
-视频源
-  │  survey.survey         --> 抽帧判谱面类型（谱带 / 整页视图），试读定要不要放大；纸铺满画面宽、多行谱竖着滚动的也算整页
-  ▼
-逐帧（默认每 0.33 秒取一帧）
-  │  frames.score_box      --> 框出谱面区域（整页白纸或横贯谱带）
-  │  staff.find_systems    --> 找 4/5/6 条等距谱线、配对五线谱与 TAB、找小节线
-  │  measures              --> 切出两侧有小节线的完整小节，取小节号区域
-  ▼
-track.Tracker              --> 跨帧算整体位移，把小节对到已有槽位
-  │  ocr / numbers         --> 局部对比度二值化、投影切字、灰度模板读号
-  │  order.arrange         --> 拆误并、按最长递增子序列排序、补漏号、清离群号
-  │  clean.render_slot     --> 帧间对齐、去彩色光标、淡谱细笔画提黑度（lift_faint）、多帧中位数投票、重画谱线
-  ▼
-layout / header            --> 统一线距、拉齐行宽，输出 score.pdf
-  │  tab / rhythm / marks  --> 读品位、符干/符杠/连音时值和演奏法
-  │  tabscore              --> 拍号守恒修正，组装双行谱 → score.musicxml
-  ▼
-gpfile / engrave           --> 导出 .gp / .gpx / .gp5，经 alphaTab 导出排版 PDF
-```
-
-找小节（`MeasureFinder.scan`）用 2 个线程先算后面几帧，按原顺序收：黑底白字的方向猜错了就当场重算，结果和逐帧算的逐字节一样。清洗（`run._clean_slots`）用最多 4 个线程并行清洗并按原顺序收集（`clean` 改用排序取中位数，不再依赖非线程安全的 `warnings.catch_warnings`），结果与串行逐字节一致。导入 `measures` 时设两个进程级开关：线程切换间隔 0.5 毫秒（默认 5 毫秒，主线程老在等），OpenCV 只用 1 个线程（图小，多线程大半空转，还和上面的线程抢核）；只影响快慢，不影响结果。
-
-`tab`、`rhythm`、`tabscore` 三个模块按职责分到子模块（见 SPECIFICATION 2.2），原模块照旧导出全部名字，`from video2score.tab import ...` 等写法不用改。
-
-PDF 输入（见 SPECIFICATION 2.4）：
-
-```text
-PDF（打谱软件导出的矢量谱，要有五线谱）--> vectorpdf / reference（轮廓画的符号先经 outline 认回字形）：直接读文字与线条 --> score.musicxml --> 导出
-```
+> For full design details and specifications, see [SPECIFICATION.md](SPECIFICATION.md).
 
 ---
 
-## 2. 核心记号判定速查
+## 1. Core Pipeline
 
-| 记号 | 判定规则（线距 $S_p$ 口径） | 输出到 MusicXML |
+```text
+Video source
+  │  survey.survey         --> Sample frames to detect score layout (scrolling band / page view) and test-read to decide upscaling; full-width multi-system vertically scrolling sheets also count as page view
+  ▼
+Per frame (default: 1 frame every 0.33 s)
+  │  frames.score_box      --> Locate the score region (full-page sheet or horizontal scrolling band)
+  │  staff.find_systems    --> Find 4/5/6 evenly spaced staff lines, pair standard staff with TAB, locate barlines
+  │  measures              --> Crop complete measures bounded by barlines on both sides; extract measure-number regions
+  ▼
+track.Tracker              --> Compute global inter-frame shift and match measures to existing slots
+  │  ocr / numbers         --> Local-contrast binarization, projection segmentation, grayscale template matching for measure numbers
+  │  order.arrange         --> Split false merges, sort by longest increasing subsequence, fill missing numbers, prune outliers
+  │  clean.render_slot     --> Sub-frame alignment, color cursor removal, faint-stroke darkening (lift_faint), multi-frame median voting, staff-line redrawing
+  ▼
+layout / header            --> Normalize staff space, align system widths, output score.pdf
+  │  tab / rhythm / marks  --> Read frets, stem/beam/tuplet durations, and performance techniques
+  │  tabscore              --> Apply time-signature conservation fixes, assemble dual-staff score → score.musicxml
+  ▼
+gpfile / engrave           --> Export .gp / .gpx / .gp5 and engrave PDF via alphaTab
+```
+
+Measure scanning (`MeasureFinder.scan`) uses 2 worker threads to pre-process upcoming frames and collects results in original order: if a white-on-black polarity guess turns out wrong, that frame is recomputed immediately, producing byte-identical output to sequential processing. Cleaning (`run._clean_slots`) runs up to 4 worker threads in parallel and collects results in original order (`clean` uses sorting for the median instead of the non-thread-safe `warnings.catch_warnings`), remaining byte-identical to serial execution. Importing `measures` configures two process-wide settings: a 0.5 ms thread switch interval (down from the 5 ms default to avoid main-thread stalls) and single-threaded OpenCV (images are small, so OpenCV multithreading mostly spins and contends with the worker threads); these only affect speed, never output.
+
+The `tab`, `rhythm`, and `tabscore` modules are split into submodules by responsibility (see SPECIFICATION 2.2), while the top-level modules continue re-exporting all names so imports like `from video2score.tab import ...` remain unchanged.
+
+PDF input (see SPECIFICATION 2.4):
+
+```text
+PDF (vector score exported from notation software; must include standard staff) --> vectorpdf / reference (outline-drawn symbols are matched back to glyphs via outline): read text & lines directly --> score.musicxml --> export
+```
+
+---
+
+## 2. Core Notation Decision Cheat Sheet
+
+| Symbol | Decision Rule (in Staff-Space $S_p$ Units) | MusicXML Output |
 |---|---|---|
-| **拍号** | 小节开头上下叠放的两个粗体数字；分母只取 2/4/8/16，底端接近最下线 | `<time>` |
-| **调号** | 紧跟谱号：升号为双竖笔（间距 $<0.6 S_p$），降号为单竖笔加圆肚；首个升降号距谱号可到 $2.5 S_p$；开头调号优先从行首前缀图读（谱头可能在正向反复线前）；曲中改调要和 TAB 对得上，旧调号明显更对就撤销（`tabscore_tuning._check_key_changes`） | `<key>` |
-| **反复线** | 粗细双竖线配线间对称圆点，五线谱和 TAB 都要有（`tab_marks.repeat_signs`）；反向反复线上方的“Nx”读作次数（`marks.read_repeat_times`），未标按两遍算 | `<barline><repeat>` |
-| **小节反复** | 五线谱和 TAB 同位置各有一道斜 35°～65°、高 $\ge 1.5 S_p$ 的粗斜杠（`tidy.simile_mark`）；居中为 %，贴小节线为 //（两格各露一半） | 照抄前一（两）格的音 |
-| **调弦** | 取行首前缀图各弦最右侧字母，按标准调弦 $\pm 2$ 半音匹配；标准调弦由乐器（`run --instrument bass\|guitar` 或界面选项，记在 manifest）和弦数决定。字母读不出时，`read_job` 用五线谱符头和 TAB 品位逐弦投票兜底（`tuning_from_heads`，升号全写成临时记号时按音名纠正偏低的半音，规则见 SPEC 6.1） | `<staff-tuning>` |
-| **速度** | 第一小节上方 "♩ = 数字"（谱表上方 $6.5 S_p$ 内，等号后 `c.`/`ca.` 跳过），先找等号再读右侧数字；读不出再读横跨小节图上沿的速度条 `measures/tempo.png`；中途印的新速度只提醒，不写进谱（`tabscore._tempo_changes`） | `<sound tempo>` |
-| **品位** | 在弦线附近找字，抹去符干和小节线，拼回被弦线切断的笔画；比弦距高两成以上的粗体大字先量整首字号再读（`tab_glyph._large_digits`）；上下贴着的和弦数字在两弦正中切开（`tab_glyph._part_stacked`）；0/5/6/9 难分时看圈（`tab_segment._by_shape`）；长串数字按字距最匀拆（拆法太多才按空隙）；`1` 连着下面弧线的高块只留上面一个字高重认；字距大的两位数看中间有没有弦线；TAB 里画的休止符、弧线、符干残段不当品位（`tab_segment._in_symbol`） | `<string>` / `<fret>` |
-| **括号延音** | TAB 上带括号的数字；括号左右按弯向定，夹在一对括号里的低分数字放宽收下 | 延音线，不新起音 |
-| **闷音 (Mute)** | TAB 为 X；五线谱为交叉 X 符头，无实心/空心核；按 TAB 找符干时，上头 0 道、下头恰好 1 道且不连到旁边符干，下头左边有 X、上头右边没有，就定为四分、符头在下头（那一道是 X 的斜臂）；别的情况两头都数取多的；补上的音和邻音之间也看连没连符杠（`rhythm.link_added`） | `<notehead>x</notehead>` |
-| **滑音 (Slide)** | 倾斜线段，按五线谱上斜笔中点和前后符头的高度差、横向距离分滑入/滑出；带 "sl." 或弧线为连奏 | `<slide>` / `<slur>` |
-| **击弦/勾弦** | 跨音符弧线（中粗两端尖），品位升高为击弦，降低为勾弦 | `<hammer-on>` / `<pull-off>` |
-| **装饰音** | TAB 上小一号数字（高宽比 $\ge 1.3$，粗体按宽度放到 1.15），或五线谱小一号符头（`rhythm_heads._small_head`，`stem_event` 返回时值 0），或五线谱 `X` 符头带单独符尾且符干 $\le 2.3 S_p$（`rhythm._GRACE_STEM`）；弧线上方 `H`/`P` 不当连音数字 | `<grace slash="yes"/>` |
-| **跳音** | 符头另一侧 $0.5 \sim 2 S_p$ 处的孤立实心圆点 | `<staccato/>` |
-| **重音** | 符头另一侧 $1.2 \sim 4.5 S_p$ 处的 `^`（尖朝外）或 `>`（尖朝右） | `<strong-accent/>` / `<accent/>` |
-| **拍弦/勾弦** | TAB 上方正对音符的 "S"（拍）或 "P"（勾）；P 看竖笔右侧上有圈、下截空（不算底部衬线）。印在五线谱上方的也认，但要整首一起定：两种字母各 4 个以上、字高一样、和音的左右错位一致（`tabscore._staff_letters`） | `<?GP <root><bass-attack...>>` |
-| **推弦** | TAB 上方垂直实心箭头，上方小数字为推音幅度 | `<bend-alter>` |
-| **符杠/符尾** | 符干端相连的横粗墨段（厚约 $0.45 S_p$）；贯通整列的长竖线是光标，剔除；符干端贴着读图窗口边时外扩 $1.5 S_p$ 重读一次（下沿不超过 TAB 上沿以上 $0.3 S_p$）；最多数三道，压在窗口边上的第三道量到底再数 | 符杠分组；单出小钩写 `forward hook` |
-| **连音** | 谱表外瘦高的一位数字（宽 $\le 0.9$ 倍高）；上方无括号的，旁边有另一位的墨或离最近符干超过 $1.2 S_p$ 的是行首小节号 | `<tuplet>` |
+| **Time Signature** | Two stacked bold digits at the start of a measure; denominator restricted to 2/4/8/16, bottom edge near the lowest staff line | `<time>` |
+| **Key Signature** | Immediately following the clef: sharp = twin vertical strokes (spacing $<0.6 S_p$), flat = single vertical stroke with round belly; first accidental may be up to $2.5 S_p$ from the clef; initial key signature is preferentially read from the system prefix image (clef/key may precede an opening repeat barline); mid-piece key changes must agree with TAB—reverted if the prior key fits significantly better (`tabscore_tuning._check_key_changes`) | `<key>` |
+| **Repeat Sign** | Thick-and-thin double vertical barline with symmetric dots in the spaces, required on both standard staff and TAB (`tab_marks.repeat_signs`); "Nx" above a closing repeat barline is read as the repeat count (`marks.read_repeat_times`), defaulting to 2 if omitted | `<barline><repeat>` |
+| **Simile Mark** | A thick slash angled at 35°–65° and height $\ge 1.5 S_p$ at matching positions on both standard staff and TAB (`tidy.simile_mark`); centered = `%`, straddling a barline = `//` (half visible in each adjacent measure) | Copy notes from previous 1 (or 2) measure(s) |
+| **Tuning** | Read the rightmost letter on each string from the system prefix image and match within $\pm 2$ semitones of standard tuning; standard tuning is determined by instrument (`run --instrument bass\|guitar` or Web UI option, stored in manifest) and string count. When letters cannot be read, `read_job` falls back to per-string voting from standard-staff noteheads and TAB frets (`tuning_from_heads`; when sharps are all written as accidentals, corrects the downward semitone bias by note name—see SPEC 6.1) | `<staff-tuning>` |
+| **Tempo** | `"♩ = number"` above measure 1 (within $6.5 S_p$ above the staff; skips `c.`/`ca.` after `=`), locating `=` first then reading the digits to its right; if unreadable, falls back to the tempo strip spanning the top edge of measure images (`measures/tempo.png`); newly printed mid-piece tempos emit an issue alert only and are not written into the score (`tabscore._tempo_changes`) | `<sound tempo>` |
+| **Fret** | Locate digits near string lines, erase stems and barlines, and reconnect strokes split by string lines; bold digits >20% taller than string spacing are read after measuring the song-wide glyph size (`tab_glyph._large_digits`); vertically touching chord digits are split midway between the two strings (`tab_glyph._part_stacked`); ambiguous 0/5/6/9 digits are resolved by loop shape (`tab_segment._by_shape`); long digit runs are split for most uniform character spacing (falling back to gap-based splitting when combinations explode); tall blobs where `1` merges with an underlying arc are cropped to one digit height and re-read; wide-spaced two-digit numbers check for an intervening string line; rests, arcs, and stem fragments drawn inside TAB are excluded (`tab_segment._in_symbol`) | `<string>` / `<fret>` |
+| **Parenthesized Tie** | Parenthesized digit on TAB; left/right parentheses are identified by curvature, and low-score digits enclosed by a matched pair are accepted with a relaxed threshold | Tie without re-attacking the note |
+| **Dead Note (Mute)** | `X` on TAB; crossed X notehead on the standard staff with no filled/hollow core; when finding stems from TAB, if there are 0 beams/flags at the top and exactly 1 at the bottom unconnected to neighboring stems, with an `X` to the left of the bottom end and none to the right of the top end, classify as a quarter note with the notehead at the bottom (that single stroke is an arm of the X); otherwise count both ends and take the larger; newly added notes are also checked for beam connections with neighbors (`rhythm.link_added`) | `<notehead>x</notehead>` |
+| **Slide** | Slanted line segment; classified as slide-in vs. slide-out by vertical offset and horizontal distance between the slanted stroke's midpoint on the standard staff and the preceding/following noteheads; accompanied by `"sl."` or an arc indicates a legato slide | `<slide>` / `<slur>` |
+| **Hammer-on / Pull-off** | Inter-note arc (thick in the middle, tapered at both ends); ascending fret = hammer-on, descending fret = pull-off | `<hammer-on>` / `<pull-off>` |
+| **Grace Note** | Smaller digit on TAB (height-to-width ratio $\ge 1.3$, relaxed to 1.15 for bold fonts based on width), or smaller notehead on standard staff (`rhythm_heads._small_head`, `stem_event` returns duration 0), or an `X` notehead on standard staff with an isolated flag and stem $\le 2.3 S_p$ (`rhythm._GRACE_STEM`); `H`/`P` above an arc is not mistaken for a tuplet numeral | `<grace slash="yes"/>` |
+| **Staccato** | Isolated solid round dot $0.5 \sim 2 S_p$ on the opposite side of the notehead | `<staccato/>` |
+| **Accent** | `^` (pointing outward) or `>` (pointing right) at $1.2 \sim 4.5 S_p$ on the opposite side of the notehead | `<strong-accent/>` / `<accent/>` |
+| **Slap / Pop** | `"S"` (slap) or `"P"` (pop) directly above a note on TAB; `P` requires an upper loop on the right of the vertical stem and an open lower segment (ignoring bottom serif). Letters printed above the standard staff are also recognized, decided song-wide: at least 4 occurrences of each letter, uniform height, and consistent horizontal offset from notes (`tabscore._staff_letters`) | `<?GP <root><bass-attack...>>` |
+| **Bend** | Vertical solid arrow above TAB; small numeral above gives bend amount | `<bend-alter>` |
+| **Beams / Flags** | Thick horizontal ink strokes joined to stem ends (thickness $\approx 0.45 S_p$); full-column vertical lines are cursors and excluded; when a stem tip sits flush against the crop window edge, expand outward by $1.5 S_p$ and re-read (lower bound capped at $0.3 S_p$ above TAB top); at most 3 beams/flags counted, measuring a 3rd beam pressed against the window edge all the way through | Beam grouping; lone short hook written as `forward hook` |
+| **Tuplet** | Tall, narrow single digit outside the staff (width $\le 0.9 \times$ height); without an upper bracket, if there is adjacent digit ink or the nearest stem is $> 1.2 S_p$ away, treat it as a line-start measure number instead | `<tuplet>` |
 
 ---
 
-## 3. 关键异常处理原则
+## 3. Key Edge-Case Handling Principles
 
-- **小节号冲突**：两边都清楚读出号但不同，不配对，直接放弃该位移。有一格的号清楚地一样、又没有不同号时，没读出号的格图对不上不算冲突；翻页接末尾时，读出的号只有不一样的就不接（`track`）。
-- **编号起点**：优先级是钉住的“#29”（`order._heed_pinned`）> 同一行互相核对（`order._agree_in_rows`）> 单格读数。第 1 小节前面的预备小节没有号，MusicXML 仍从 1 连续编号，所以开头会和画面的号差几格。
-- **描边框**：框住正在弹的小节的黑框，小节线定位时不算（`staff._beside_outline`），切小节前从深浅图里擦掉（`measures._erase_outline`）。
-- **整屏的号**：一屏的号连成一串时，和前一屏同样成串的号对不上的位移不要（`track._number_run`）。谱带下沿的半行只当追踪参照（`Measure.clipped`），不出小节；一模一样的相邻行看正在弹的那格（`Measure.playing`）或播放光标分辨。
-- **排序防误并**：表决小节号以前，先去掉和同一帧右边紧挨着那格对不上的读数（`order._heed_right`）；表决以后，同一行里两格以上的号能一格加一对上时，给没号、错号的格定号（`order._agree_in_rows`）；拆槽位只拆给 4 格内的小节；骨架只缺一个号、格子读数和它只差一位数字时不挪去合并（`order._split` / `_reorder`）。
-- **光标切开音符**：对不上上一帧时，往前找最近几帧同位置完好的小节接上；上下均伸出谱线的细竖线视为光标（伸出段被符头、加线盖住几行也算连着），不当小节线。
-- **跳页截断的小节**：翻页前后两帧在谱线区域找重叠，拼成一图再切出该小节（`measures.join_turn`），交给断档补漏。放大过的谱、翻页后左边盖着淡谱头的谱也拼（重叠从谱头右边算起）；翻页后开头被固定谱头盖住的那一格也这样拼，拼好的整格换掉被盖住的画面（`order._replace_covered`）。
-- **钉住谱头的第 1 小节**：谱头右边只露着一个居中的整小节休止时，按休止的位置推出左边界，收作一格（`measures._rest_left`）。
-- **加线误判**：低音区密集加线更稀疏、单段短；存疑的 6 线组降级，改选错开一线的 5 线组。
-- **中线被压淡**：五线谱只检出 4 条、中间空出两个线距时，放低门槛在空当正中找到细线就补成 5 条；不补两头。下面有 TAB 时，最外一条线被符杠一路压着的也补（`staff.find_staves`、`staff._row_filled`）。
-- **谱外假符头**：谱表外的符头要每条加线都穿过符头中心才算（防 `8va`、速度 `♩`）；离别的音不到 1 线距的“全音符”是升降号的洞，去掉（`rhythm_heads._ledgered` / `rhythm._drop_crowded_wholes`）。
-- **附点与弧线的细度**：附点圆点中心只收符头上方 0.95、下方 0.4 个线距内（附点不写在符头下面），贴竖笔的附点只在符头上下 0.95 个线距里找（`rhythm_heads._dots`）；弧线粗细五线谱延音线按外沿弧长算，TAB 击勾弦按宽算、按弧长很细（≤0.16 线距，弧顶粘着 H/P 字母）的也收（`tab_marks._arcs`）。
-- **补音接延音**：TAB 上没读到、按符头补出的音，五线谱上有延音弧线且前音同高时接成延音（`tabscore._notes_from_heads`）。
-- **五弦 TAB 消歧**：上下两组线距差 >15% 时，线距大的是 TAB；仅一组 5 线且无法区分时用 `--notation tab`。
-- **清洗图补漏与仲裁**：原图投票后再读一遍清洗图。漏掉的音只要清洗图读得有把握就补上；投票没把握或两位数只读出一位时，清洗图同位置置信度 $\ge 0.85$ 才替换，其余只补不改。
-- **拍号守恒修正**：小节时值超限时，依次尝试删误读休止符、连杠四分改八分、单一三连音或附点修正。
-- **小字号与三十二分休止符**：只有正常六成多大的四分、八分休止，要正好在谱表正中、形状对得上才认；十六分休止的圆头和斜杆比粗细，抹线切开的接起来数；三个圆头是三十二分休止，可夹在符杠组里（`rhythm._rests` / `_knobs` / `_three_knobs`）。
-- **半透明谱带与淡谱头**：框留到看得见的谱带上沿（最多 10 个线距）；五分之一以上底色偏暗时按底色重算深浅（`measures._veiled_ground`）。谱头淡淡钉在左边时先还原深浅再按固定谱头处理（`measures._dim_header`），第一整格紧接着谱头时钉住的号就是它的号（`FrameMeasures.pinned_whole`）。
-- **补音接记号**：按符头补出来的音，补完再和同弦前一个音接滑音、击弦、勾弦（`tabscore_link._link_filled`）。
-- **两位数里不画弦线**：重画 TAB 弦线时，字距大的两位数中间原图没有线就留空（`tidy._join_wide_digits`）。
-- **五线谱 X 符头**：按四条斜臂、四个缺口认；TAB 印了数字的保留品位、只标闷音（`rhythm_heads._x_shaped` / `tabscore_link._x_frets`）。
-- **谱线发虚的谱**：先去掉虚线再数符尾、附点；两道淡边合成一根符干，符尾不当符头（`rhythm._without_soft_lines` / `_soft_stems` / `_on_flag`）。
-- **数字重印的延音**：两边都画弧线、同弦同品的接成延音，和弦也接；全谱延音大多不印数字时不接（`tabscore_link._link_ties`）。
-- **粗体字的节奏与 TAB 弧线/滑出**：斜杆脚不算圆头、粗双符尾不当符头、还原号不当休止（`rhythm._knobs` / `_drop_flag_heads` / `_rests`）；TAB 弧线覆盖数字上下（`tab_marks._arcs`）、托在弦线下（`_slung_ties`）与符干顶上（`_stem_arcs`）；离数字稍远的滑出斜线由 `tab_marks.loose_exits` 按帧投票加清洗图认。
-- **拍号里的符干与还原号方框**：从谱表正中连到谱表外的一列墨是符干不当拍号（`tabrhythm._stem_through`）；左竖往上、右竖往下都细细伸出的还原号方框不当符头（`rhythm_heads._accidental_box`）。
-- **播放光标、固定谱头与朝下装饰音**：贯穿五线谱和 TAB 的竖线读前按邻列补掉（`tabscore._without_cursor`）；固定谱头盖住开头时缺的时值补在小节前面（`tabscore._sticky_clef`）；朝下的装饰音转半圈按朝上的小符头量（`Event.small`）。
-- **临时换拍**：读到的拍号没变、时值却是另一种拍号，而下一小节又印了原拍号时，这一小节按时值算（`tabscore_meter._settle_meters`）。
-- **误读拍号否决**：读到的新拍号后面多数有音小节仍是旧拍号、紧跟的也不是新拍号时不换拍（`tabscore_meter._meter_outvoted`）。
-- **缺小节提醒**：小节号断档时列在 `tab_issues` 最前，不自动补（合并休止占号和误读号除外）。
-- **截图谱不白丢**：截图谱生成后，读 TAB 或导出失败只记 `error` / `export_error`，作业不算失败；命令行仍返回退出码 1。
+- **Measure-number conflict**: When both sides have clearly read numbers that disagree, refuse to match and discard that shift. When at least one slot matches clearly with no conflicting numbers, an unread slot whose image mismatches does not count as a conflict; when appending across a page turn, reject the stitch if all readable numbers disagree (`track`).
+- **Numbering origin**: Priority order is pinned `"#29"` (`order._heed_pinned`) > same-row cross-checking (`order._agree_in_rows`) > single-slot readings. Pickup measures before measure 1 have no number, while MusicXML still numbers consecutively from 1, so the opening may be offset by a few measures from the on-screen numbering.
+- **Highlight outline box**: Black bounding boxes around the currently playing measure are excluded from barline detection (`staff._beside_outline`) and erased from the grayscale image before cropping (`measures._erase_outline`).
+- **Full-screen numbering**: When a screen's numbers form a consecutive run, reject shifts that conflict with the previous screen's consecutive run (`track._number_run`). A clipped half-row at the bottom edge of a scrolling band serves only as a tracking reference (`Measure.clipped`) and emits no measures; identical consecutive rows are disambiguated by the currently playing measure (`Measure.playing`) or playback cursor.
+- **Anti-false-merge ordering**: Before voting on measure numbers, drop readings inconsistent with the immediately adjacent measure on the right in the same frame (`order._heed_right`); after voting, when 2+ measures in the same row increment by +1 consistently, assign numbers to missing or misread measures in that row (`order._agree_in_rows`); slot splitting only assigns within 4 measures; if the skeleton is missing only a single number and a slot's reading differs by just one digit, do not relocate it for merging (`order._split` / `_reorder`).
+- **Cursor slicing notes**: When a measure fails to match the previous frame, search back a few recent frames at the same position for an intact measure; thin vertical lines protruding above and below the staff lines are treated as cursors (even if the protrusion is briefly occluded by noteheads or ledger lines), not barlines.
+- **Page-turn truncated measures**: Find the horizontal overlap in the staff-line region between pre-turn and post-turn frames, stitch them into one image, and crop out the split measure (`measures.join_turn`) for gap filling. This also handles upscaled scores and post-turn frames with a faint clef/header on the left (overlap computed to the right of the header); a post-turn measure whose start is covered by a pinned header is stitched the same way, replacing the occluded crop with the complete stitched image (`order._replace_covered`).
+- **Measure 1 beside a pinned header**: When only a centered whole-measure rest is visible to the right of a pinned header, infer the left boundary from the rest position and capture it as a measure (`measures._rest_left`).
+- **Ledger-line false positives**: Dense low-register ledger lines are sparser and consist of shorter segments; dubious 6-line groups are downgraded in favor of a shifted 5-line group.
+- **Faint middle or outer staff line**: When only 4 standard-staff lines are detected with a 2-space gap in the middle, lower the threshold and restore the 5th line if a thin line exists centered in the gap (never extrapolating outside). When a TAB sits below, an outermost line continuously covered by beams is also restored (`staff.find_staves`, `staff._row_filled`).
+- **False noteheads outside the staff**: Noteheads outside the staff require every ledger line to pass through the notehead center (preventing false positives from `8va` or tempo `♩`); "whole notes" within $1 S_p$ of another note are accidental holes and are dropped (`rhythm_heads._ledgered` / `rhythm._drop_crowded_wholes`).
+- **Augmentation dots and arc thickness**: Dot centers are accepted only within $0.95 S_p$ above and $0.4 S_p$ below the notehead (dots are not written underneath noteheads), and dots touching vertical strokes are searched only within $\pm 0.95 S_p$ vertically (`rhythm_heads._dots`). Arc thickness is measured along outer arc length for standard-staff ties, and by width for TAB hammer-on/pull-off arcs—very thin arcs ($\le 0.16 S_p$ by arc length, with `H`/`P` touching the apex) are also accepted (`tab_marks._arcs`).
+- **Ties on head-filled notes**: Notes missing on TAB and filled in from standard-staff noteheads are tied if a tie arc exists on the standard staff and the preceding note has the same pitch (`tabscore._notes_from_heads`).
+- **5-string TAB disambiguation**: When two stacked 5-line staves differ in staff spacing by >15%, the wider-spaced one is TAB; when only one 5-line staff is present and ambiguous, pass `--notation tab`.
+- **Cleaned-image fallback and arbitration**: After multi-frame raw voting, re-read the cleaned image. Missed notes are filled whenever the cleaned image reads them confidently; when raw voting is uncertain or only one digit of a two-digit fret was read, the cleaned image replaces the result only if its confidence at that position is $\ge 0.85$—otherwise it only fills gaps without overwriting.
+- **Time-signature conservation fixes**: When a measure's duration exceeds the time signature, try in order: removing misread rests, converting beamed quarter notes to eighth notes, applying a single triplet, or correcting augmentation dots.
+- **Small-size and 32nd rests**: Quarter and eighth rests only ~60%+ of normal size are accepted only if centered vertically in the staff and matching shape; 16th-rest knobs are compared in thickness against the slanted stem, reconnecting segments cut during line removal; three knobs indicate a 32nd rest, which may sit inside a beamed group (`rhythm._rests` / `_knobs` / `_three_knobs`).
+- **Semi-transparent bands and dim headers**: Crop box extends up to the visible top edge of the scrolling band (at most $10 S_p$); when more than one-fifth of the background is dark, recompute contrast relative to the background (`measures._veiled_ground`). A dim header pinned on the left has its contrast restored first before fixed-header handling (`measures._dim_header`), and when the first full measure immediately follows the header, the pinned number belongs to it (`FrameMeasures.pinned_whole`).
+- **Techniques on head-filled notes**: Notes filled in from standard-staff noteheads are subsequently linked to the preceding note on the same string for slides, hammer-ons, and pull-offs (`tabscore_link._link_filled`).
+- **Preserving gaps inside two-digit frets**: When redrawing TAB string lines, leave the gap blank between wide-spaced two-digit numbers if no string line existed there in the raw image (`tidy._join_wide_digits`).
+- **Standard-staff X noteheads**: Detected by four diagonal arms and four gaps; if TAB prints a fret number, preserve the fret and mark it as muted (`rhythm_heads._x_shaped` / `tabscore_link._x_frets`).
+- **Soft/blurry staff lines**: Remove soft lines before counting flags and dots; merge twin faint edges into a single stem, and exclude flags from notehead detection (`rhythm._without_soft_lines` / `_soft_stems` / `_on_flag`).
+- **Reprinted-digit ties**: Notes on the same string and fret with arcs on both sides are linked as ties (including chords); disabled when the majority of ties in the piece omit reprinted digits (`tabscore_link._link_ties`).
+- **Bold-font rhythm & TAB arcs/slide-outs**: Exclude slanted-stem feet from rest knobs, thick double flags from noteheads, and naturals from rests (`rhythm._knobs` / `_drop_flag_heads` / `_rests`); TAB arcs cover above/below digits (`tab_marks._arcs`), underslung below string lines (`_slung_ties`), and over stem tops (`_stem_arcs`); slide-out slashes slightly detached from digits are detected by frame voting plus cleaned-image check (`tab_marks.loose_exits`).
+- **Stems in time signatures & natural boxes**: An ink column extending from the middle of the staff to outside the staff is a stem, not a time signature (`tabrhythm._stem_through`); a natural box with thin extensions rising on the left and descending on the right is not a notehead (`rhythm_heads._accidental_box`).
+- **Playback cursor, sticky clef, and downward grace notes**: Vertical lines spanning both standard staff and TAB are inpainted from neighboring columns before reading (`tabscore._without_cursor`); when a sticky header covers a measure's opening, missing duration is padded at the front of the measure (`tabscore._sticky_clef`); downward-stemmed grace notes are rotated 180° and measured like upward small noteheads (`Event.small`).
+- **Temporary meter change**: When the read time signature did not change, the measure's actual duration matches a different meter, and the following measure explicitly reprints the original time signature, treat this measure as the alternate meter (`tabscore_meter._settle_meters`).
+- **Outvoted false time-signature change**: Reject a newly read time signature if most subsequent non-empty measures remain in the old meter and the immediately following measure does not match the new meter (`tabscore_meter._meter_outvoted`).
+- **Missing-measure alerts**: Gaps in measure numbering are listed at the top of `tab_issues` without auto-filling (except numbers spanned by multi-measure rests or misread numbers).
+- **Preserve screenshot PDF on downstream failure**: Once the stitched screenshot PDF is generated, TAB recognition or export failures only record `error` / `export_error` rather than failing the job; the CLI still exits with code 1.
 
 ---
 
-## 4. 文件与产物结构
+## 4. File & Artifact Layout
 
 ```text
 jobs/<id>/
-├── manifest.json              # 作业元数据与产物索引
-├── measures.json              # 小节库：坐标、谱线参数、序号置信度
+├── manifest.json              # Job metadata and artifact index
+├── measures.json              # Measure catalog: coordinates, staff-line metrics, number confidence
 ├── measures/
-│   ├── 0001.png               # 清洗重绘后的小节图
-│   ├── 0001_raw.png           # 最佳参考原图（另有 raw1... 等辅助投票帧）
-│   ├── prefix.png             # 行首前缀图（谱号、调弦字母）
-│   └── tempo.png              # 第一小节上沿的速度条（旧作业没有）
-├── score.pdf                  # 截图清洗拼接 PDF
-├── score.musicxml             # 识别出的五线谱 + TAB
-├── score.gp / .gpx / .gp5     # Guitar Pro 文件（重导时旧文件改名保留：score.<修改时间>.gp）
-└── tab_issues.json / .txt     # 可疑小节清单（含导出自检、符头和 TAB 交叉核对的提醒）；顶部列整首提醒（估算速度、缺小节）；review --job 按需拼核对图到 review/
+│   ├── 0001.png               # Cleaned & redrawn measure image
+│   ├── 0001_raw.png           # Best reference raw frame (plus raw1... auxiliary voting frames)
+│   ├── prefix.png             # System prefix image (clef, tuning letters)
+│   └── tempo.png              # Tempo strip above measure 1 (absent in legacy jobs)
+├── score.pdf                  # Denoised stitched screenshot PDF
+├── score.musicxml             # Recognized standard staff + TAB
+├── score.gp / .gpx / .gp5     # Guitar Pro files (older exports renamed on re-export: score.<mtime>.gp)
+└── tab_issues.json / .txt     # Suspicious-measure list (including export self-checks and notehead/TAB cross-check alerts); song-wide alerts at top (estimated tempo, missing measures); review --job builds review sheets on demand in review/
 ```
 
 ---
 
-## 5. 常用命令
+## 5. Common Commands
 
 ```powershell
-# 1. 基础转换
-python -m video2score run --source "<视频链接/BV号/本地文件>" [--instrument bass|guitar] [--export pdf,gp,gp5]
+# 1. Basic transcription
+python -m video2score run --source "<video URL / BV ID / local file>" [--instrument bass|guitar] [--export pdf,gp,gp5]
 
-# 2. 启动本地 Web 界面
+# 2. Launch local Web UI
 python -m video2score app [--port 17865] [--no-browser]
-# 打包版启动时查 GitHub 最新发布（app/update.py），顶栏“检查更新”可手动再查；页面上点“更新并重启”：下载本平台包（没下完的 .part 下次按 Range 续传，服务器不认就整包重下）、核对 sha256、由新包程序换掉程序文件（data/ 不动）后重开。从源码运行只提示拉取新代码
-# 详情页：识别摘要（调弦、调号、速度、拍号、小节数、乐器）、改曲名原唱（存进 manifest 的 title/artist，MusicXML 抬头同步改，PDF 后台重排）、“重新识别”（同 tab 命令，导出原有格式）；提醒按严重度筛选并分“要核对”和“已自动修正，可略看”两组，支持已核对勾选、前后小节对比、时间戳跳转与估算速度修正；失败或中断的作业可“重试”，成功后旧作业进回收站
-# 界面转完后删掉作业里下载的视频（download/）；老作业的可在“我的谱”点“清理视频缓存”移进回收站。命令行和 bench 不删
+# Packaged builds check GitHub latest release on startup (app/update.py), with manual re-check via the top-bar update button. Clicking "Update & Restart" downloads the platform archive (resuming unfinished .part files via HTTP Range, falling back to full download if unsupported), verifies sha256, swaps application files via the new bundle's binary (leaving data/ untouched), and relaunches. Source runs only prompt to pull new code.
+# Detail page: recognition summary (tuning, key, tempo, time signature, measure count, instrument), editable title/artist (saved to manifest title/artist, synced to MusicXML header, PDF re-engraved in background), and "Re-recognize" (same as the `tab` command, re-exporting previous formats). Issues are filterable by severity and split into "Needs Review" and "Auto-fixed (Optional)", supporting reviewed checkboxes, prev/next measure comparison, timestamp jump, and estimated-tempo override. Failed or interrupted jobs can be retried, moving the old job to trash on success.
+# After Web UI transcription finishes, downloaded videos (download/) are removed automatically; for older jobs, use "Clean Video Cache" in the score library to move cached videos to trash. CLI and bench do not delete videos.
 
-# 3. 对已有作业重新排版 PDF（无需重新下载视频）
-python -m video2score pdf --job <job_id> [--link "<原视频链接>"]
+# 3. Re-layout PDF for an existing job (no video re-download)
+python -m video2score pdf --job <job_id> [--link "<original video URL>"]
 
-# 4. 对已有作业单独重跑 TAB 识别
+# 4. Re-run TAB recognition only for an existing job
 python -m video2score tab --job <job_id> [--export gp,pdf]
 
-# 5. 多格式导出
-python -m video2score export --job <job_id> --to gp,gpx,gp5,pdf [--out <输出目录>]
+# 5. Multi-format export
+python -m video2score export --job <job_id> --to gp,gpx,gp5,pdf [--out <output_dir>]
 
-# 6. 回归与基准测试（测试和素材仅在开发者本地）
+# 6. Regression & benchmark suites (tests and fixtures are local to developers)
 python -m unittest discover -s tests
 python -m video2score.bench
 python -m video2score bench-pdf [--rerun] [--jobs=N] [--pdf]
-python -m video2score bench-pdf --rerun --jobs=6 --against <基线.json>   # 和基线逐首比，有退步返回非零
-python -m video2score bench-pdf --snapshot <作业目录> --out <基线.json>  # 拿已有作业存一份基线
+python -m video2score bench-pdf --rerun --jobs=6 --against <baseline.json>   # Compare per-song against baseline; non-zero exit on regression
+python -m video2score bench-pdf --snapshot <jobs_dir> --out <baseline.json>  # Save a baseline snapshot from existing jobs
 ```

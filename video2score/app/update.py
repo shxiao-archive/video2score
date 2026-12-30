@@ -1,9 +1,10 @@
-"""自动更新（只对打包好的程序）：启动时（或点"检查更新"时）查 GitHub 上的最新发布，界面上点"更新"后下载本平台的包
-（断了下次接着下）、核对 sha256、
-解压到 data/update/，再用新包里的程序（`--apply-update <程序目录> <旧进程 id>`）等旧进程退出、换掉程序文件、重新打开。
+"""Auto-update (packaged builds only): checks the latest GitHub release on startup (or when
+"Check for Updates" is clicked); clicking "Update" downloads the platform archive (resumable if
+interrupted), verifies sha256, extracts it to data/update/, and spawns the new binary
+(`--apply-update <app_dir> <old_pid>`) to wait for the old process to exit, swap files, and relaunch.
 
-- 只换新包里有的那些文件（exe + _internal、.app、说明和许可证），data/ 和别的东西不动。
-- 换的时候先把旧文件改名成 .old，新文件放好再删；中途出错就改回去，照样重新打开旧版本。
+- Replaces only files present in the new archive (exe + _internal, .app, README/license), leaving data/ and other files untouched.
+- Renames old files to .old before copying new ones and removes .old afterward; rolls back and relaunches the old version on error.
 """
 
 from __future__ import annotations
@@ -38,14 +39,14 @@ def _version(text: str) -> tuple[int, ...]:
 
 
 def asset_name(version: str) -> str:
-    """和 packaging/build.py 打出来的包同名：video2score-<版本>-<windows|macos>-<x64|arm64>.zip。"""
+    """Matches the archive filename produced by packaging/build.py: video2score-<version>-<windows|macos>-<x64|arm64>.zip."""
     system = "windows" if sys.platform == "win32" else "macos"
     arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"
     return f"video2score-{version}-{system}-{arch}.zip"
 
 
 def latest() -> dict[str, Any] | None:
-    """GitHub 上比当前新、且有本平台包的发布：{version, url, size, sha256, page}；没有就 None。"""
+    """Return the latest GitHub release newer than the current version with a matching platform asset ({version, url, size, sha256, page}), or None."""
     request = urllib.request.Request(
         f"https://api.github.com/repos/{REPO}/releases/latest",
         headers={"Accept": "application/vnd.github+json", "User-Agent": f"video2score/{__version__}"},
@@ -66,7 +67,7 @@ def latest() -> dict[str, Any] | None:
 
 
 def tidy(keep: str | None = None) -> None:
-    """清掉 data/update/ 里的东西；keep 是要留下的文件名（glob），如续传用的 "*.part"。"""
+    """Remove files in data/update/; keep specifies a filename glob to preserve, such as "*.part" for resumable downloads."""
     if STAGE.is_dir():
         for item in STAGE.iterdir():
             if not (keep and item.is_file() and item.match(keep)):
@@ -74,8 +75,8 @@ def tidy(keep: str | None = None) -> None:
 
 
 def download(info: dict[str, Any], progress: Callable[[float], None]) -> Path:
-    """下载（断了下次从 .part 接着下）、核对 sha256、解压，返回新包里的程序目录 data/update/video2score/。"""
-    # 文件名带 sha256：换了版本或平台的包，不会续到别的包上。
+    """Download (resuming from .part if interrupted), verify sha256, extract, and return the new app directory data/update/video2score/."""
+    # Include sha256 prefix in filename so switching version or platform never resumes into a different archive.
     part = STAGE / f"{info['sha256'][:16]}.part"
     tidy(keep=part.name)
     STAGE.mkdir(parents=True, exist_ok=True)
@@ -84,12 +85,12 @@ def download(info: dict[str, Any], progress: Callable[[float], None]) -> Path:
         ok = hashlib.file_digest(handle, "sha256").hexdigest() == info["sha256"]
     if not ok:
         part.unlink()
-        if resumed:  # 接上的那截可能是坏的：整包重下一次（这次没有 .part，不会再进这里）
+        if resumed:  # Resumed chunk may be corrupted: redownload once from scratch (no .part remains, so no infinite recursion)
             return download(info, progress)
         raise ValueError("下载的新版本校验不对（可能没下完整），请重试。")
     archive = part.replace(STAGE / "package.zip")
     if sys.platform == "darwin":
-        # ditto 保留 .app 里的符号链接和可执行权限（zipfile 会丢）。
+        # ditto preserves symlinks and executable permissions inside .app (zipfile drops them).
         subprocess.run(["ditto", "-x", "-k", str(archive), str(STAGE)], check=True)
     else:
         with zipfile.ZipFile(archive) as handle:
@@ -102,7 +103,7 @@ def download(info: dict[str, Any], progress: Callable[[float], None]) -> Path:
 
 
 def _fetch(info: dict[str, Any], part: Path, progress: Callable[[float], None]) -> bool:
-    """把包下到 part；已有一截就带 Range 接着下。返回是不是接着上次下的。"""
+    """Download the archive to part, sending a Range header if a partial file exists. Returns whether the download resumed."""
     size = int(info.get("size") or 0)
     start = part.stat().st_size if part.is_file() else 0
     if start and (not size or start > size):
@@ -116,7 +117,7 @@ def _fetch(info: dict[str, Any], part: Path, progress: Callable[[float], None]) 
     try:
         response = urllib.request.urlopen(urllib.request.Request(info["url"], headers=headers), timeout=30)
     except urllib.error.HTTPError as exc:
-        if exc.code != 416 or not start:  # 416：服务器不认这一截，从头下
+        if exc.code != 416 or not start:  # 416: server rejected the byte range; restart from scratch
             raise
         part.unlink()
         return _fetch(info, part, progress)
@@ -137,7 +138,7 @@ _CONTENT_RANGE = re.compile(r"bytes (\d+)-\d+/(\d+|\*)")
 
 
 def _resumes(response: Any, start: int, size: int) -> bool:
-    """服务器真从 start 接着给、总长也对得上（206 + Content-Range）才续；否则它给的是整包，从头写。"""
+    """Only resume when the server actually returns 206 starting at start with matching total size; otherwise overwrite from byte 0."""
     match = _CONTENT_RANGE.fullmatch(str(response.headers.get("Content-Range") or "").strip())
     return response.status == 206 and match is not None and int(match[1]) == start and match[2] == str(size)
 
@@ -149,7 +150,7 @@ def _executable(root: Path) -> Path:
 
 
 def hand_over(root: Path) -> None:
-    """让新包里的程序接手：等这个进程退出后换文件、重新打开。调用方随后退出。"""
+    """Hand off to the new binary so it waits for this process to exit, swaps files, and relaunches. Caller exits immediately after."""
     command = [str(_executable(root)), "--apply-update", str(paths.APP_ROOT), str(os.getpid())]
     if sys.platform == "win32":
         subprocess.Popen(command, creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP, close_fds=True)
@@ -158,7 +159,7 @@ def hand_over(root: Path) -> None:
 
 
 def apply(target: Path, pid: int, source: Path | None = None) -> None:
-    """（在新包里的程序里跑）等旧进程退出，把 source（新包目录）里的东西换进 target，最后打开 target 里的程序。"""
+    """(Run inside the new binary) Wait for the old process to exit, swap files from source into target, and relaunch target."""
     source = source or paths.APP_ROOT
     _wait_exit(pid)
     moved: list[tuple[Path, Path]] = []
@@ -184,7 +185,7 @@ def apply(target: Path, pid: int, source: Path | None = None) -> None:
         raise
     else:
         log.info("已更新到 %s", __version__)
-        # 新文件都已换好：旧文件删不掉（被杀毒软件占着）只留着，下次更新再删。这时回滚会换回已经删了一半的旧版本。
+        # New files are already in place: if an .old file is locked (e.g. by antivirus), leave it for the next update rather than rolling back into a half-deleted old install.
         for old, _dest in moved:
             try:
                 _remove(old)
@@ -203,7 +204,7 @@ def _wait_exit(pid: int, timeout: float = 60) -> None:
         if handle:
             kernel.WaitForSingleObject(handle, int(timeout * 1000))
             kernel.CloseHandle(handle)
-        time.sleep(1)  # 杀毒软件等可能还占着刚退出的文件
+        time.sleep(1)  # Antivirus or OS may briefly hold locks on files of the exited process
         return
     deadline = time.time() + timeout
     while time.time() < deadline:

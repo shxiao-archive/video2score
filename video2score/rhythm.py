@@ -1,14 +1,14 @@
-"""读节奏：从五线谱（五线谱+TAB 的谱）读出每个音的时值。
+"""Rhythm reader: extract note and rest durations from the standard 5-line staff (in staff+TAB scores).
 
-做法：
-1. 找符干：谱行上下一带里比 1.8 个线距长的细竖线（小节线除外）。
-2. 符干两端哪一头有符头（一团墨），哪一头就是符头端；另一头是自由端。
-3. 符头实心还是空心：实心是四分及更短，空心是二分（没有符干的空心头是全音符）。
-4. 自由端数符杠 / 符尾：沿符干旁边一列往里数有几道横向的粗墨，0 道是四分，1 道八分，2 道十六分。
-5. 符头右边的小圆点是附点。
-6. 不挨着任何符干、又像休止符的块，按大小认成各种休止符。
+Pipeline:
+1. Detect stems: thin vertical lines longer than 1.8 Sp around the staff (excluding barlines).
+2. Identify the notehead end vs. free end of each stem.
+3. Classify solid vs. hollow noteheads: solid = quarter or shorter, hollow = half (unflagged stemless hollow = whole).
+4. Count beams/flags at the free end along columns adjacent to the stem: 0 = quarter, 1 = eighth, 2 = 16th.
+5. Detect augmentation dots to the right of each notehead.
+6. Classify remaining isolated shapes as rests by geometry.
 
-时值用 Fraction，以全音符为 1：四分音符是 1/4。
+Durations use `Fraction` relative to a whole note (1): a quarter note is `1/4`.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from functools import lru_cache
 import cv2
 import numpy as np
 
-# 下面这些名字搬到了子模块；这里照样导出，原来的导入路径都还能用。
+# Helpers moved to `rhythm_heads`; re-exported here to preserve existing import paths.
 from video2score.rhythm_heads import (  # noqa: F401
     _RING_ANGLES, _RING_COS, _RING_SIN, _TILT, _TILT_COS, _TILT_SIN, _X_ARMS, _X_BEYOND, _X_GAPS, _accent, _accidental_box,
     _check_whole_heads, _crosses, _dot_past_flag, _dots, _fill_holes, _hollow_heads_on_stems, _ledger_dot, _ledgered, _line_rows, _longest_true_run,
@@ -31,16 +31,16 @@ from video2score.rhythm_heads import (  # noqa: F401
 
 from video2score.tidy import clusters
 
-# 很黑的墨（255 里的深度）：数符杠时只看它。
+# Very dark ink threshold (out of 255), used when counting solid black beams.
 _SOLID = 135
 BASE = {0: Fraction(1, 4), 1: Fraction(1, 8), 2: Fraction(1, 16), 3: Fraction(1, 32)}
-# 小一号的 X 量不出大小，看符干：带符尾的音符干总有三个线距长（X 的符干接在尖上，短半个），不超过这么长的是装饰音。
+# Small X-heads cannot be sized directly, so check stem length: flagged normal notes have >= 3 Sp stems (~2.5 Sp for X-heads); shorter stems indicate grace notes.
 _GRACE_STEM = 2.3
 
 
 @dataclass
 class Staff5:
-    """五线谱的五条线（小节图里的绝对 y）。"""
+    """Five lines of a standard staff (absolute y in the measure image)."""
 
     lines: tuple[float, ...]
     spacing: float
@@ -56,7 +56,7 @@ class Staff5:
 
 @dataclass
 class Event:
-    """一个时值单位：音符（带符头位置）或休止符。"""
+    """One rhythmic event: a note (with notehead position) or a rest."""
 
     x: float
     duration: Fraction
@@ -66,25 +66,25 @@ class Event:
     head_y: float | None = None
     hollow: bool = False
     tuplet: Fraction | None = None
-    # 连音括号的头尾："start"、"stop"。
+    # Tuplet bracket endpoints: "start" or "stop".
     tuplet_mark: str | None = None
-    # 跳音：符头另一侧（和符干相反的方向）的小圆点。
+    # Staccato: small round dot on the notehead side opposite the stem.
     staccato: bool = False
-    # 重音记号（符头另一侧）："strong-accent"（"^"）或 "accent"（">"），没有是 None。
+    # Accent articulation on the side opposite the stem: "strong-accent" ("^"), "accent" (">"), or None.
     accent: str | None = None
-    # 符干朝上（True）、朝下（False），不知道（没有符干、纯 TAB）是 None。
+    # Stem direction: True = up, False = down, None = unknown (stemless or TAB-only).
     stem_up: bool | None = None
-    # 这根符干上认出几个符头（和弦）。
+    # Number of noteheads recognized on this stem (chord size).
     heads: int = 1
-    # 和后面一个音之间有没有符杠连着；不知道是 None（写谱时按拍子分组）。
+    # Whether beamed to the next note; None if unknown (fallback to beat grouping when writing the score).
     beam_next: bool | None = None
-    # 符头小一号、符干朝下的装饰音（朝上的由 stem_event、TAB 的小号数字认）。
+    # Grace note with a small notehead and downward stem (upward grace notes are detected by `stem_event` and small TAB frets).
     small: bool = False
-    # 被当成空心符头找出来的 X 形闷音符头：符干接在 X 的尖上，符头中心比找到的位置再往外半个线距。
+    # X dead-note head initially detected as hollow: the stem attaches to an X tip, so the true center lies 0.5 Sp further outward.
     crossed: bool = False
-    # 符头画成 X（五线谱上的闷音；TAB 上可能照样印着品位数字）。
+    # X-shaped notehead (dead note on the standard staff; TAB may still print a fret digit).
     x_head: bool = False
-    # 符干（x, 上端, 下端），读完换成整图坐标：后来补上的音要靠它看和旁边连没连着符杠（link_added）。
+    # Stem `(x, y0, y1)` converted to full-image coordinates after reading; used by `link_added` to test beaming with newly added notes.
     stem: tuple[int, int, int] | None = field(default=None, repr=False)
     notes: list = field(default_factory=list)
 
@@ -129,13 +129,13 @@ def read_staff_rhythm(
     thick: bool = False,
     reach: tuple[float, float] | None = None,
 ) -> list[Event]:
-    """读五线谱一小节的节奏。limit 是可用的上下范围（不要伸进 TAB）。
+    """Read rhythm events from one measure of a 5-line staff. `limit` restricts vertical bounds (to avoid overlapping TAB).
 
-    thick：谱面原本很小、放大过才识别的（survey 的小谱面模式）。原图一个像素的笔画放大后有两三个像素，相对线距比一般的谱粗。
-    reach：读图窗口（谱表上下 4 个线距，再按 limit 截）切到符干时最多能扩到的上下界。有符干的自由端贴着窗口上沿（下沿），
-    符杠多半被切掉了（高音的斜符杠伸出 4 个线距；整页视图五线谱和 TAB 挨得近，limit 切到朝下的符杠）：
-    那一边外扩 1.5 个线距（不超过 reach）重读一次；什么都没读到时上面也外扩（没符干的全音符，可能在四条加线上）。TAB 挨得很近、limit 在五线谱下面留不到 2 个线距时，谱下加线的符头也放不下：
-    有符干伸到五线谱下面（符头挂在它下端），或者一个音、一个休止都没读到（没符干的全音符），下面同样外扩重读。
+    thick: True for originally tiny staves upscaled for recognition (small-staff survey mode), where 1 px strokes become 2–3 px relative to spacing.
+    reach: maximum vertical bounds when expanding the default crop (+-4 Sp clipped by `limit`) if stems hit the border.
+    When a stem's free end touches the top/bottom edge (clipped slanted beam on high notes, or tight page-view staff/TAB gap),
+    expand that side by 1.5 Sp (clamped to `reach`) and re-read; also expand upward when nothing was found (stemless whole notes on 4 ledger lines),
+    and downward when `limit` leaves < 2 Sp below the staff and stems extend downward or no events were found.
     """
     spacing = staff.spacing
     top = int(max(0, staff.top - 4.0 * spacing))
@@ -162,11 +162,11 @@ def read_staff_rhythm(
 def _read_window(
     image: np.ndarray, staff: Staff5, bars: tuple[int, int], top: int, bottom: int, thick: bool
 ) -> tuple[list[Event], list[tuple[int, int, int]]]:
-    """在 top~bottom 这段读图窗口里读节奏。返回事件（head_y 已换成整图坐标）和找到的符干（窗口坐标）。"""
+    """Read rhythm within the vertical window `[top, bottom)`. Returns events (with `head_y` in full-image coordinates) and stems (in window coordinates)."""
     spacing = staff.spacing
     darkness = (255 - image[top:bottom]).astype(np.int16)
     ink = _without_shadows(darkness, spacing)
-    # 数符杠只看很黑的墨：符杠是实心的纯黑横条，背后灰色的背景画会把它"加粗"成两三道。
+    # Count beams on very dark ink only: beams are solid black, whereas gray background art could thicken one beam into two or three.
     solid = (255 - image[top:bottom]) >= _SOLID
     lines = [line - top for line in staff.lines]
     no_lines = _without_staff_lines(ink, lines, spacing)
@@ -175,7 +175,7 @@ def _read_window(
     stems = _stems(no_lines, spacing, left_bar, right_bar) if crisp is ink else _soft_stems(no_lines, spacing, left_bar, right_bar)
     events: list[Event] = []
     used = np.zeros_like(no_lines)
-    # 符头用没抹线的原图找：压在线上的符头会被抹线从中间切开。谱线很细，开运算自己会去掉。
+    # Detect noteheads on the raw ink image (with staff lines): erasing lines splits noteheads centered on a line, while disk opening strips thin lines automatically.
     heads = _noteheads(ink, spacing, left_bar, right_bar, soft=crisp is not ink)
     heads, stems = _drop_flag_heads(heads, stems, spacing)
     heads = _drop_beam_heads(ink, heads, stems, spacing, lines)
@@ -183,8 +183,8 @@ def _read_window(
     heads = sorted(heads + _hollow_heads_on_stems(ink, stems, heads, lines, spacing, thick))
     heads = [head for head in heads if _ledgered(ink, head, lines, spacing)]
     dot_ink = _without_foreign_dots(crisp, heads, lines, right_bar, spacing)
-    # 没找到符干的实心符头，再找一遍淡的符干：谱线清楚的谱用浅一些的门槛；谱线发虚的谱，符干深一行浅一行，按列断成几截，竖着接上。
-    # 不到 2.5 个线距长的可能是休止符的斜杆。
+    # Fallback faint-stem pass for solid heads missing a stem: lower threshold on crisp staves, or vertical morphological closing on fuzzy staves.
+    # Require >= 2.5 Sp length so diagonal rest strokes are not picked up.
     if crisp is ink:
         faint_stems = _stems(_without_staff_lines(darkness >= 70, lines, spacing), spacing, left_bar, right_bar)
     else:
@@ -196,7 +196,7 @@ def _read_window(
         if event is not None:
             events.append(event)
     if not events:
-        # 一个符头都没有：可能是孤零零一个全音符，环的上下两头太细太淡、按普通门槛断开了。用浅一些的门槛找环，照样按椭圆环验。
+        # No noteheads found: check for a lone whole note whose thin top/bottom arcs broke at the standard threshold, verified with the ring check.
         faint_heads = [head for head in _noteheads(darkness >= 70, spacing, left_bar, right_bar) if head[2] and not any(abs(head[0] - x) <= 0.9 * spacing for x, _y0, _y1 in stems)]
         for head in _check_whole_heads(ink, faint_heads, stems, lines, spacing):
             if _ledgered(ink, head, lines, spacing):
@@ -205,7 +205,7 @@ def _read_window(
     line_rows = _line_rows(ink.shape[0], lines, spacing)
     for event in events:
         if event.stem is not None:
-            # 被当成空心符头找出来的 X，中心再往外半个线距。
+            # X-heads initially detected as hollow have their true center 0.5 Sp further outward.
             outward = (0.0, 0.5 if event.stem_up else -0.5) if event.crossed or event.hollow else (0.0,)
             event.x_head = any(_x_shaped(ink, line_rows, event.x, event.head_y + shift * spacing, spacing) for shift in outward)
     _link_beams(solid, events, spacing)
@@ -216,13 +216,13 @@ def _read_window(
         if event.stem is not None and event.x_head and event.beams and not event.beam_next and id(event) not in linked and 0 < event.stem[1] and event.stem[2] < height:
             event.small = event.stem[2] - event.stem[1] <= _GRACE_STEM * spacing
         if event.stem is not None and event.stem_up is False and event.beams and not event.x_head:
-            # 符干朝下的装饰音：转半圈就和朝上的一样，符头小一号、贴在符干上。
+            # Downward-stemmed grace notes: rotating 180 degrees reduces them to the upward-stem `_small_head` check.
             x, y0, y1 = event.stem
             event.small = _small_head(ink[::-1, ::-1], (width - 1 - x, height - 1 - y1, height - 1 - y0), spacing, widest=1.05)
     events.extend(_rests(no_lines & crisp, lines, spacing, used, left_bar, right_bar, events, graces))
     events.sort(key=lambda event: event.x)
     events = _drop_crowded_wholes(events, spacing)
-    # 重音记号的细笔画很淡：用浅一些的门槛找。
+    # Accent marks have faint thin strokes: detect with a lower darkness threshold.
     faint = (255 - image[top:bottom]) >= 60
     for event in events:
         if not event.rest and event.head_y is not None and event.stem_up is not None:
@@ -240,8 +240,8 @@ def _read_window(
 
 
 def _drop_crowded_wholes(events: list[Event], spacing: float) -> list[Event]:
-    """没符干的全音符和别的音横向挨得不到一个线距（又没并成和弦）：是临时记号、装饰音旁边的空心笔画，不是全音符。
-    离得远的不动：全音符连八分音符、前面是调号的全音符都是真的。"""
+    """Drop stemless whole notes sitting within 1 Sp horizontally of another sounding note (without merging into a chord):
+    these are hollow artifacts from accidentals or grace notes, whereas genuine whole notes next to eighth notes or key signatures sit further apart."""
     sounding = [event for event in events if not event.rest]
     return [
         event
@@ -254,26 +254,26 @@ def _drop_crowded_wholes(events: list[Event], spacing: float) -> list[Event]:
 
 
 def _without_shadows(darkness: np.ndarray, spacing: float) -> np.ndarray:
-    """墨（深浅 110 以上），去掉成大片的中灰：谱带压在视频画面上时，画面里的暗影、色块透过来是中灰的一大片
-    （比如一只手的影子盖住半个小节，影子边缘被当成符杠、符头）。音符、谱线是纯黑的，压在影子上也留得住。
-    大片 = 用一个半线距的圆盘开运算后还在的中灰；只有比一个符头大得多的块才去，符头、符杠都留着。"""
+    """Threshold ink (darkness >= 110) while stripping large mid-gray shadow blobs from video overlays
+    (e.g., a hand shadow darkening half a measure whose edges mimic beams or noteheads). Pure black notes and staff lines survive intact.
+    Large blobs are mid-gray regions surviving morphological opening with a 1.5 Sp disk (far larger than a notehead)."""
     ink = darkness >= 110
     middle = (ink & (darkness < 170)).astype(np.uint8)
     size = max(5, int(round(1.5 * spacing)) | 1)
-    # 圆盘里装得下的方块都放不进去，圆盘更放不进去：多数图没有影子，到这里就完（方块核比圆盘核快得多）。
+    # Fast pre-check with the inscribed square kernel (much faster than an ellipse): most images have no shadows and exit immediately.
     inside = 2 * int(0.7 * (size // 2)) + 1
     if not cv2.erode(middle, np.ones((inside, inside), np.uint8)).any():
         return ink
     broad = cv2.morphologyEx(middle, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size)))
     if not broad.any():
         return ink
-    # 大片中灰的边缘一圈（开运算削掉的那一两像素）也是影子。
+    # Include the 1–2 px fringe eroded by opening as part of the shadow.
     broad = cv2.dilate(broad, np.ones((3, 3), np.uint8)).astype(bool)
     return ink & ~(broad & (darkness < 170))
 
 
 def _without_staff_lines(ink: np.ndarray, lines: list[float], spacing: float) -> np.ndarray:
-    """抹掉谱线（只在线那一两行里抹长横线），加线也抹掉。"""
+    """Erase horizontal staff lines (only within narrow bands around line rows) and ledger lines."""
     mask = ink.astype(np.uint8)
     length = max(9, int(round(1.5 * spacing)))
     long_runs = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (length, 1)))
@@ -282,7 +282,7 @@ def _without_staff_lines(ink: np.ndarray, lines: list[float], spacing: float) ->
     for line in lines:
         row = int(round(line))
         band[max(0, row - reach) : row + reach + 1] = 1
-    # 加线：谱线外、间距一个线距的短横线，也只抹这些行里的横线。
+    # Ledger lines: shorter horizontal runs at 1 Sp intervals outside the staff, erased only on those rows.
     ledger = cv2.morphologyEx(
         mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(5, int(round(1.1 * spacing))), 1))
     )
@@ -292,15 +292,15 @@ def _without_staff_lines(ink: np.ndarray, lines: list[float], spacing: float) ->
             if 0 <= row < mask.shape[0]:
                 band[max(0, row - reach) : row + reach + 1] = 1
     cleaned = cv2.subtract(mask, (long_runs | ledger) & band)
-    # 符干穿过谱线的那一点在抹线时被抹掉了，符干会断成几截。原图里的长竖线补回去。
+    # Restore long vertical stems broken where they crossed erased staff lines.
     tall = max(9, int(round(1.2 * spacing)))
     vertical = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, tall)))
     return (cleaned | vertical).astype(bool)
 
 
 def _without_soft_lines(ink: np.ndarray, darkness: np.ndarray, lines: Sequence[float], spacing: float) -> np.ndarray:
-    """谱线又粗又虚的谱（小谱面放大过）：一条线三四行都是灰的，深浅就在认墨的门槛上下，会被数成符尾、附点。
-    这种线的每一行，不比这一行平常（中位数）深多少的墨都是谱线，去掉；压在线上的符头、符杠、符尾是黑的，留着。"""
+    """Clean thick, fuzzy staff lines (from upscaled small staves) whose 3–4 gray rows hover around the ink threshold and mimic flags or dots.
+    On such rows, drop pixels not significantly darker than the row median while keeping black noteheads, beams, and flags crossing the line."""
     out = ink
     reach = max(1, int(round(0.15 * spacing)))
     for line in lines:
@@ -314,7 +314,7 @@ def _without_soft_lines(ink: np.ndarray, darkness: np.ndarray, lines: Sequence[f
 
 
 def _stems(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int) -> list[tuple[int, int, int]]:
-    """细长竖线：(x, 上端, 下端)。紧贴小节线的不算。"""
+    """Detect thin vertical stems as `(x, y0, y1)`, excluding barlines, playback cursors, and accidental verticals."""
     tall = max(9, int(round(1.8 * spacing)))
     vertical = cv2.morphologyEx(
         ink.astype(np.uint8), cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, tall))
@@ -324,8 +324,8 @@ def _stems(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int) -> li
     for index in range(1, count):
         x, y, width, height, _area = (int(value) for value in stats[index])
         if width > max(4, 0.35 * spacing):
-            # 临时升降号的竖笔贴在符干边上，连成一条粗的（不到半个线距，再宽的是背景里的色块）：从头到尾都有墨的那几列才是符干。
-            # 升降号没有符干长，至少三分之一的行只剩符干；一路粗到底的是谱号的弧、背景。
+            # An accidental vertical touching a stem can widen the component up to 0.5 Sp: keep the full-height columns as the stem
+            # if at least one-third of rows are stem-only (rejects clef curves or thick background bars that stay wide top to bottom).
             shape = labels[y : y + height, x : x + width] == index
             full = np.flatnonzero(shape.sum(axis=0) >= 0.9 * height)
             if not full.size or width > 0.5 * spacing or full[-1] - full[0] + 1 > max(3, 0.25 * spacing) or 3 * int((shape.sum(axis=1) <= full.size).sum()) < height:
@@ -336,7 +336,7 @@ def _stems(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int) -> li
             continue
         stems.append((centre, y, y + height))
     stems.sort()
-    # 播放光标：同一列上几截都很长的竖线（各 2.5 个线距以上），合起来占了截图六成以上的高度（中间被符头、谱线挡住），不是符干。
+    # Playback cursor: multiple long collinear segments (>= 2.5 Sp each) covering >= 60% of the window height (interrupted by noteheads/lines).
     cursor: set[int] = set()
     for index, (x, _y0, _y1) in enumerate(stems):
         column = [other for other, (ox, _a, _b) in enumerate(stems) if abs(ox - x) <= 2 and stems[other][2] - stems[other][1] >= 2.5 * spacing]
@@ -344,19 +344,19 @@ def _stems(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int) -> li
         if len(column) >= 2 and covered >= 0.6 * ink.shape[0]:
             cursor.update(column)
     stems = [stem for index, stem in enumerate(stems) if index not in cursor]
-    # 升号、还原号：两根挨得很近（不到 0.6 个线距）、又不太长的竖线。都不是符干。
+    # Sharps and naturals: pairs of closely spaced (< 0.6 Sp) moderate-height verticals.
     pairs: list[tuple[int, int]] = []
     for i in range(len(stems) - 1):
         (xa, ya0, ya1), (xb, yb0, yb1) = stems[i], stems[i + 1]
-        # 粗体字的还原号两竖隔 0.6~0.7 个线距：两头朝同一边错开得差不多多（左竖高、右竖低）才算。
+        # Bold natural signs can space verticals 0.6–0.72 Sp apart, shifted consistently (left higher, right lower).
         slips = sorted((yb0 - ya0, yb1 - ya1))
         wide = xb - xa <= 0.72 * spacing and 0.35 * spacing <= slips[0] and slips[1] <= 0.9 * spacing
         if (xb - xa < 0.6 * spacing or wide) and max(ya1 - ya0, yb1 - yb0) < 3.2 * spacing:
             overlap = min(ya1, yb1) - max(ya0, yb0)
             if overlap > 0.5 * min(ya1 - ya0, yb1 - yb0):
                 pairs.append((abs(ya0 - yb0) + abs(ya1 - yb1), i))
-    # 紧挨着升号的符干和升号的竖笔也只隔这么远：升号只有两根竖笔，上下两头最齐的一对先算；
-    # 左边那根太淡没认出来时，剩下的一根和符干两头错开得远（还原号两头合起来也只错开一个半线距）。
+    # A stem right next to a sharp can be equally close: greedily pair the most vertically aligned adjacent verticals first,
+    # and reject mismatches > 2.0 Sp total endpoint offset (e.g., one surviving accidental leg next to a much taller stem).
     pairs = [pair for pair in pairs if pair[0] <= 2.0 * spacing]
     accidental: set[int] = set()
     for _apart, i in sorted(pairs):
@@ -366,7 +366,7 @@ def _stems(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int) -> li
 
 
 def _soft_stems(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int) -> list[tuple[int, int, int]]:
-    """谱线发虚的谱，符干也虚：中间比两边淡，会成两道差不多齐、挨着的细线（不到四分之一个线距；升号、还原号的两竖比这开），合成一根。"""
+    """Merge split double-edge stems on fuzzy staves (<= 0.25 Sp apart, closer than accidental verticals) back into a single stem."""
     stems = _stems(ink, spacing, left_bar, right_bar)
     for index in range(len(stems) - 1, 0, -1):
         (xa, ya0, ya1), (xb, yb0, yb1) = stems[index - 1 : index + 1]
@@ -376,8 +376,8 @@ def _soft_stems(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int) 
 
 
 def _beam_from(thick: np.ndarray, x: int, end: int, spacing: float, drift: float = 0.6) -> bool:
-    """从符干这一头起，往左或往右 0.3~1.6 个线距一直连着厚墨：长符杠。旁边音的符头隔着空、符尾没这么长，不算。
-    drift：这一段里斜符杠最多升降几个线距。"""
+    """Return True if continuous thick ink extends 0.3–1.6 Sp left or right from stem end `(x, end)` (long beam, unlike flags or neighboring noteheads).
+    `drift`: maximum vertical rise/fall of a slanted beam across that span in Sp."""
     y0, y1 = max(0, int(end - drift * spacing)), int(end + drift * spacing) + 1
     near, far = int(round(0.3 * spacing)), int(round(1.6 * spacing))
     return any(
@@ -389,14 +389,15 @@ def _beam_from(thick: np.ndarray, x: int, end: int, spacing: float, drift: float
 def _drop_flag_heads(
     heads: list[tuple[float, float, bool]], stems: list[tuple[int, int, int]], spacing: float
 ) -> tuple[list[tuple[float, float, bool]], list[tuple[int, int, int]]]:
-    """粗体字朝下的符干，两道符尾又宽又厚：中间那几坨像符头，外沿像另一根符干。符头已经正正挂在符干上端右边时，
-    同一侧离自由端不到 2.2 个线距的“符头”是符尾（和弦里的符头离自由端总有两个半线距），右边 0.8~1.5 个线距处、上下不超出它的竖线是符尾外沿。"""
+    """Remove false noteheads and false stems caused by thick double flags on bold downward stems:
+    when a true head sits at the top-right of a downward stem, blobs within 2.2 Sp of the free end on the same side are flags
+    (real chord heads stay >= 2.5 Sp from the free end), and vertical strokes 0.8–1.5 Sp to the right within the stem span are flag outer edges."""
     fake_heads: set[tuple[float, float, bool]] = set()
     fake_stems: set[tuple[int, int, int]] = set()
     for x, y0, y1 in stems:
         beside = [head for head in heads if 0.2 * spacing <= head[0] - x <= spacing]
         flags = [head for head in beside if head[1] >= y0 + 1.5 * spacing and 0 <= y1 - head[1] <= 2.2 * spacing]
-        # 左下端挂着符头的是朝上的符干：上端那一坨是符杠，右边的是后一个音的符头。
+        # A head at the bottom-left indicates an upward stem (where a top blob is a beam and blobs to the right belong to the next note).
         upward = any(0.2 * spacing <= x - head[0] <= spacing and abs(head[1] - y1) <= 0.6 * spacing for head in heads)
         if flags and not upward and any(abs(head[1] - y0) <= 0.6 * spacing for head in beside):
             fake_heads.update(flags)
@@ -411,8 +412,8 @@ def _drop_beam_heads(
     spacing: float,
     lines: Sequence[float] = (),
 ) -> list[tuple[float, float, bool]]:
-    """符杠粗的那一段会被当成符头。同一根符干两头各有一个"符头"、相距 2.5 个线距以上时，
-    横着连着厚墨（符杠，左边或右边 1.0~1.6 个线距处同一高度都有竖着够厚的墨）的那个是假的。"""
+    """Filter out thick beam segments and fractional (secondary) beams mistaken for noteheads.
+    When both ends of a stem carry candidate heads >= 2.5 Sp apart, drop the one connected horizontally to thick beam ink."""
     thick = cv2.erode(ink.astype(np.uint8), np.ones((max(2, int(round(0.3 * spacing))), 1), np.uint8)).astype(bool)
 
     def on_beam(cx: float, cy: float) -> bool:
@@ -428,7 +429,7 @@ def _drop_beam_heads(
     for x, y0, y1 in stems:
         mine = [i for i, (hx, hy, _h) in enumerate(heads) if abs(hx - x) <= 0.9 * spacing and y0 - 0.6 * spacing <= hy <= y1 + 0.6 * spacing]
         if len(mine) == 1 and y0 <= 0.3 * spacing and heads[mine[0]][1] > y0 + 2.5 * spacing and on_beam(*heads[mine[0]][:2]):
-            # 符干伸出窗口上沿（很高的音，符头在画面外），下头只有符杠：这个"符头"是符杠那一段。
+            # Stem extends past the top edge (very high notehead cropped out) with only a beam at the bottom: drop the beam blob.
             drop.add(mine[0])
         if len(mine) < 2:
             continue
@@ -438,33 +439,33 @@ def _drop_beam_heads(
             continue
         for i in mine:
             hx, hy, _hollow = heads[i]
-            # 符干朝下时半截的第二道符杠和符头在同一侧，紧挨着外面那道长的：看它靠着的那一头是不是符杠。
+            # On downward stems, a fractional secondary beam sits on the same side as the notehead near the primary beam: check its nearest stem end.
             end = min((y0, y1), key=lambda y: abs(y - hy))
-            # X 形符头的符干短，两头只隔两个线距：只去紧挨着符杠那头的。
+            # X-notehead stems are shorter (~2 Sp between ends), so only drop blobs tightly hugging the beamed end.
             near = abs(end - hy) <= (1.9 if span >= 2.5 * spacing else 1.3) * spacing
             if (span >= 2.5 * spacing and on_beam(hx, hy)) or (near and _beam_from(thick, x, end, spacing)):
                 drop.add(i)
         if len(drop & set(mine)) == len(mine):
             drop -= set(mine)
-    # 十六分音符和八分音符连在一组时，十六分那个音的第二道符杠只有短短一截（"半截符杠"），贴在符干另一侧、
-    # 符干中段，也会被当成符头（低音区密集的十六分音符，一小节能多出三四个）。真符头在符干一头；和弦的几个符头都在符干同一侧。
+    # Fractional 16th-note beams in mixed 8th/16th groups sit mid-stem on the opposite side of the stem and mimic noteheads
+    # (real noteheads sit at a stem end, and chord heads sit on the same side of the stem).
     for x, y0, y1 in stems:
         mine = [i for i, (hx, hy, _h) in enumerate(heads) if i not in drop and abs(hx - x) <= 0.9 * spacing and y0 - 0.6 * spacing <= hy <= y1 + 0.6 * spacing]
-        # 粗谱线贴着符头时，符干顺着符头边多量出一截，末端离符头中心能到 0.7 个线距；半截符杠离两头都有 0.9 个以上。
+        # Thick staff lines touching a head can extend the stem measurement up to ~0.7 Sp past the head center; fractional beams stay >= 0.9 Sp from both ends.
         ends = [i for i in mine if min(abs(heads[i][1] - y0), abs(heads[i][1] - y1)) <= 0.75 * spacing]
         for i in mine:
             if i in ends:
                 continue
             hx, hy, hollow = heads[i]
-            # 正正挂在另一根符干上的是那个音的符头：前一个音两道符尾的外沿也像一根短竖线，紧挨着它。
+            # Preserve heads cleanly attached to an adjacent stem (e.g., when a preceding note's double-flag edge looks like a nearby stem).
             if any(0.3 * spacing <= abs(ox - hx) <= 0.9 * spacing and abs(hy - (oy1 if ox > hx else oy0)) <= 0.6 * spacing for ox, oy0, oy1 in stems if ox != x):
                 continue
             if any((hx - x) * (heads[j][0] - x) < 0 and abs(hy - heads[j][1]) >= 1.0 * spacing for j in ends):
                 drop.add(i)
             elif not ends and not hollow and y1 - y0 <= 5.0 * spacing:
-                # 两头都没有符头（真符头是空心的 X 形闷音符头，这时还没找）：符干中段的实心块只能是半截符杠。
+                # No end heads yet (true head is an undetected X dead note): a mid-stem solid blob can only be a fractional beam.
                 drop.add(i)
-        # 真符头是 X、没当成符头找出来时，符杠头上那一坨、紧挨着它的半截符杠就没有别的符头比着：符杠那头对面看得出是 X，就都不是符头。
+        # When the true head is an undetected X, drop blobs near the beamed end if the opposite end matches an X-head.
         for end, other, side in ((y0, y1, -1), (y1, y0, 1)):
             fake = [i for i in mine if i not in drop and abs(heads[i][1] - end) < abs(heads[i][1] - other)]
             if fake and _beam_from(thick, x, end, spacing):
@@ -484,13 +485,14 @@ def _head_event(
     lines: Sequence[float] = (),
     dot_ink: np.ndarray | None = None,
 ) -> Event | None:
-    """一个符头：找紧贴它的符干，数符杠，看附点。lines 是五线谱五条线的 y。dot_ink 是抹掉别人的小圆点以后的图，只用来找附点。"""
+    """Build an Event from one notehead: match its stem, count beams/flags, and detect dots/staccato.
+    `lines`: y-coordinates of the 5 staff lines. `dot_ink`: ink mask with foreign dots erased, used only for augmentation dots."""
     head_x, head_y, hollow = head
     middle = lines[2] if lines else None
     crossed = False
     stem = None
-    # 两根都挨着时，先要摆法对的：符干朝上画在符头右边，朝下画在左边。两道符尾挨得近、笔画粗（放大过的小谱面）时
-    # 右端会连成一道竖笔，离符头中心可能比真符干还近一点。
+    # When two stems are adjacent, prefer standard side placement (stem-up on right, stem-down on left):
+    # thick double flags on upscaled small staves can form a vertical edge slightly closer to the head center than the true stem.
     def rank(candidate: tuple[int, int, int]) -> tuple[bool, float]:
         x, y0, y1 = candidate
         up = abs(head_y - y1) < abs(head_y - y0)
@@ -502,10 +504,10 @@ def _head_event(
         if y0 - 0.6 * spacing <= head_y <= y1 + 0.6 * spacing:
             if stem is None or rank((x, y0, y1)) < rank(stem):
                 stem = (x, y0, y1)
-    # 实心符头一定有符干。没有符干的实心块是升号的交叉处、连线的粗段，不是音符。
+    # Solid noteheads must have a stem; stemless solid blobs are sharp crossings or thick slur segments.
     if stem is None and not hollow:
         return None
-    # 附点用原图找：抹线后符尾的尖会断成一个小点，原图里它还连着符干，碰到框边就被排除。
+    # Detect dots on `original`/`dot_ink` (with staff lines): erasing lines can sever flag tips into false isolated dots.
     dots = _dots(original if dot_ink is None else dot_ink, head_x, head_y, spacing, lines) or _slashed_dot(ink, head_x, head_y, spacing)
     half_w = int(round(0.8 * spacing))
     used[
@@ -518,31 +520,31 @@ def _head_event(
     else:
         x, y0, y1 = stem
         used[y0:y1, max(0, x - 2) : x + 3] = True
-        # 符头在符干下端附近是符干朝上，自由端在上面。
+        # Notehead near the bottom of the stem -> stem-up (free end at top).
         stem_up = abs(head_y - y1) < abs(head_y - y0)
         if middle is not None and y1 - y0 > 5.0 * spacing and min(abs(head_y - y0), abs(head_y - y1)) > 1.5 * spacing:
-            # 竖线比符干长得多、符头在它中段：符干和播放光标（贯穿上下的竖线）连在一起了。按符头高度定：中线及以上朝下。
+            # Overlong vertical with notehead mid-stem: stem merged with a full-height playback cursor; infer direction from staff position (middle line and above = down).
             stem_up = head_y > middle + 0.1 * spacing
         beam_ink = solid if solid is not None else original
         free_end = y0 if stem_up else y1
         beams = _count_beams(beam_ink, x, free_end, stem_up, spacing, flags_ink=original, head_y=head_y)
         if beams and not dots and stem_up and lines:
-            # 单独一个朝上的符尾往右下弯，附点让到它外面，比平常远半个线距。
+            # A standalone upward flag curves down-right, pushing an augmentation dot ~0.5 Sp further right.
             dots = _dot_past_flag(original if dot_ink is None else dot_ink, x, head_x, head_y, spacing, lines)
         if beams == 1 and not hollow and (outer := _past_beam_gap(original, x, free_end, -1 if stem_up else 1, spacing)) != free_end:
-            # 移过去正好多数到一道才算，不然多半是背景里的横条。
+            # Accept the extended stem end only if recounting reveals a second beam (avoids background bars).
             if _count_beams(beam_ink, x, outer, stem_up, spacing, flags_ink=original, head_y=head_y) == 2:
                 beams = 2
                 stem = (x, outer, y1) if stem_up else (x, y0, outer)
         if beams <= 1 and not hollow:
-            # 符干和符杠之间有一两行白缝（一组中间的音）：符干量到缝为止，外面那道才是符杠。
+            # Handle a 1–2 row white gap between stem tip and beam (interior notes of a beamed group).
             beam = _beam_beyond(beam_ink, x, free_end, stem_up, spacing)
             count = _count_beams(beam_ink, x, beam, stem_up, spacing, flags_ink=original, head_y=head_y) if beam is not None else 0
-            # 已经数到一道的，缝开在这一道的内沿（符干量到外沿，看连没连着旁边时才不会找偏），或者外面还有一道。
+            # Even when count == 1, extending the stem to the beam's outer edge keeps `_link_beams` aligned; or it may uncover an outer beam.
             if beam is not None and count >= beams:
                 stem = (x, beam, y1) if stem_up else (x, y0, beam)
                 beams = count
-        # 空心符头不会带符杠、符尾：带了的是被当成空心的 X 形闷音符头，按符杠数算。
+        # Hollow noteheads never carry beams or flags: such hits are X dead-note heads mistaken for hollow rings.
         if hollow and beams >= 1:
             hollow = False
             crossed = True
@@ -564,14 +566,14 @@ def _head_event(
 
 
 def _link_beams(solid: np.ndarray, events: list[Event], spacing: float) -> None:
-    """相邻两个带符杠的音（符干同向）之间，两根符干的自由端连成的那条线上一路都是很黑的墨，就是一根符杠连着。"""
+    """Detect beaming between adjacent same-direction stemmed notes by checking for continuous thick black ink along the line joining their free stem ends."""
     notes = sorted((event for event in events if not event.rest), key=lambda event: event.x)
     for event in notes:
         event.beam_next = False if event.stem is not None else None
-    # 只认竖着够厚的墨（符杠约半个线距厚）：谱线很细，符杠贴着谱线走时不能把谱线当成符杠。
+    # Require vertically thick ink (~0.3 Sp) so thin staff lines running alongside a beam are not mistaken for a beam.
     thick = max(2, int(round(0.3 * spacing)))
     heavy = cv2.erode(solid.astype(np.uint8), np.ones((thick, 1), np.uint8)).astype(bool)
-    # 一组符杠斜着起头的那一段只有三四行厚，在符干那头数不出符杠：这种音按"三行以上的墨"再看一遍连没连着。
+    # Steeply slanted beam starts can be only 3–4 rows thick at one stem tip (missed by `_count_beams`); use a lighter erosion when one end has 0 beams.
     light = cv2.erode(solid.astype(np.uint8), np.ones((3, 1), np.uint8)).astype(bool)
     for first, second in zip(notes, notes[1:]):
         if first.stem is None or second.stem is None or first.stem_up != second.stem_up:
@@ -581,7 +583,7 @@ def _link_beams(solid: np.ndarray, events: list[Event], spacing: float) -> None:
         if (first.beams < 1 or second.beams < 1) and (first.hollow or second.hollow):
             continue
         solid = heavy if first.beams >= 1 and second.beams >= 1 else light
-        # 第一道符杠贴着符干自由端，往里四分之一个线距是它的中线。
+        # Primary beam centerline sits ~0.25 Sp inward from the stem's free end.
         inward = 0.25 * spacing
         (xa, ya0, ya1), (xb, yb0, yb1) = first.stem, second.stem
         ya = ya0 + inward if first.stem_up else ya1 - inward
@@ -597,7 +599,7 @@ def _link_beams(solid: np.ndarray, events: list[Event], spacing: float) -> None:
             hits += bool(solid[max(0, y - reach) : y + reach + 1, x].any())
         first.beam_next = total > 0 and hits >= 0.8 * total
         if first.beam_next:
-            # 符杠连着的音至少是八分：数不出符杠的那个按一道算。
+            # Any beamed note is at least an eighth note: upgrade an endpoint whose beam count read as 0.
             for event in (first, second):
                 if event.beams < 1:
                     event.beams = 1
@@ -605,7 +607,7 @@ def _link_beams(solid: np.ndarray, events: list[Event], spacing: float) -> None:
 
 
 def link_added(image: np.ndarray, events: list[Event], added: list[Event], spacing: float) -> None:
-    """按 TAB 位置补上的音（X 形闷音符头，stem_event）和左右邻音之间连没连着符杠。原来那些音之间的读法不动。"""
+    """Test beaming between TAB-supplemented notes (X dead-note heads from `stem_event`) and their immediate neighbors, leaving existing beam links untouched."""
     notes = sorted((event for event in [*events, *added] if not event.rest), key=lambda event: event.x)
     solid = (255 - image) >= _SOLID
     for first, second in zip(notes, notes[1:]):
@@ -613,30 +615,30 @@ def link_added(image: np.ndarray, events: list[Event], added: list[Event], spaci
             kept = second.beam_next
             _link_beams(solid, [first, second], spacing)
             second.beam_next = kept
-            # 没看到连着不等于没连（符头截在图外、被挡住时朝向会认反）：留给按拍子分组。
+            # Failing to observe a beam does not prove unlinked (occluded/cropped heads can invert stem direction): leave None for beat-based grouping.
             first.beam_next = first.beam_next or None
 
 
 def _merge_chords(events: list[Event], spacing: float) -> list[Event]:
-    """同一根符干上的几个符头是一个和弦：横坐标差不到半个线距的合成一个事件。"""
+    """Merge noteheads sharing a stem (within 0.5 Sp horizontally) into a single chord Event."""
     merged: list[Event] = []
     for event in sorted(events, key=lambda item: item.x):
         if merged and abs(event.x - merged[-1].x) < 0.5 * spacing:
             mine, other = event.stem, merged[-1].stem
             if mine and other and (mine[1] > other[2] or other[1] > mine[2]) and mine[2] - mine[1] > other[2] - other[1]:
-                # 两根符干一上一下不挨着：短的那根是谱上方和弦名的竖笔。
+                # Disjoint stacked stems: the shorter one is a vertical stroke from a chord symbol above the staff.
                 merged[-1] = event
             elif mine and mine == other and _on_free_end(merged[-1], event, spacing):
                 merged[-1] = event
             elif mine and mine == other and (event.duration, event.stem_up) == (merged[-1].duration, merged[-1].stem_up):
-                # 和弦的高度按符干根上那个符头算（空心的也只量那一个），延音前后两个和弦才比得上。
+                # Record chord height using the head at the stem root (matching how hollow chords are measured) so tied chords compare consistently.
                 foot = max(merged[-1], event, key=lambda head: head.head_y if event.stem_up else -head.head_y)
                 foot.heads = merged[-1].heads + 1
                 merged[-1] = foot
             continue
         if merged and _on_flag(merged[-1], event, spacing):
             if not merged[-1].beams and not merged[-1].hollow:
-                # 符干在符尾根上断开，没数到：那一坨就是符尾。
+                # Stem broke at the flag root so `_count_beams` missed it: that blob is the flag.
                 merged[-1].beams, merged[-1].duration = 1, merged[-1].duration / 2
             continue
         merged.append(event)
@@ -644,15 +646,14 @@ def _merge_chords(events: list[Event], spacing: float) -> list[Event]:
 
 
 def _on_free_end(blob: Event, note: Event, spacing: float) -> bool:
-    """同一根符干两头各认出一个符头，blob 是符尾根上那一坨：note 摆法对（符干朝上符头在左、朝下在右），blob 贴着它的自由端
-    （1.5 个线距内）。和弦里另外的符头离自由端总有两个多线距。"""
+    """Return True if two heads share one stem and `blob` is a flag-root artifact: `note` has standard stem placement and `blob` sits within 1.5 Sp of its free end (real chord heads stay > 2 Sp away)."""
     x, y0, y1 = note.stem
     return (x >= note.x) == note.stem_up and abs(blob.head_y - (y0 if note.stem_up else y1)) <= 1.5 * spacing
 
 
 def _on_flag(note: Event, other: Event, spacing: float) -> bool:
-    """other 是不是 note 的符尾、符杠头上那一坨，被当成了符头。note 的符干朝上、符头在下端左边，other 挂在同一根符干的上头，
-    或者挂在右边一个线距处的符尾那一笔上（上端比符干低、下端不比符头低；两个符头这么近会叠在一起）。"""
+    """Return True if `other` is a false head on `note`'s flag or beam tip: `note` has an upward stem with its head at bottom-left,
+    and `other` sits either at the top of the same stem or on a flag stroke ~1 Sp to the right (too close horizontally for a distinct notehead)."""
     if note.stem is None or other.stem is None or note.head_y is None or other.head_y is None:
         return False
     (x, y0, y1), (other_x, other_y0, other_y1) = note.stem, other.stem
@@ -664,8 +665,8 @@ def _on_flag(note: Event, other: Event, spacing: float) -> bool:
 
 
 def _beam_beyond(ink: np.ndarray, x: int, free_end: int, stem_up: bool, spacing: float) -> int | None:
-    """符干自由端外面隔着 0.25 个线距以内的白缝，左右两侧都是符杠那么厚（0.3~0.7 个线距）的一道：返回它外沿的行。
-    只有一侧有的（一组头尾的音），这一侧要一直连出去一个半线距：是长符杠，不是旁边的字、符尾。"""
+    """Find a beam separated from `free_end` by a <= 0.25 Sp white gap (0.3–0.7 Sp thick on both sides of the stem) and return its outer edge row.
+    For one-sided beams (group endpoints), verify it extends continuously for 1.5 Sp so flags or nearby text are not matched."""
     offset = max(3, int(round(0.35 * spacing)))
     gap, thick = max(2, int(round(0.25 * spacing))), 0.7 * spacing
     edges = []
@@ -679,7 +680,7 @@ def _beam_beyond(ink: np.ndarray, x: int, free_end: int, stem_up: bool, spacing:
             continue
         length = next((index for index, value in enumerate(profile[start:]) if not value), None)
         if length is not None and length < max(3, 0.3 * spacing):
-            continue  # 谱线
+            continue  # Staff line
         if length is None or length > thick:
             return None
         edges.append(rows[start + length - 1])
@@ -701,15 +702,13 @@ def _count_beams(
     flags_ink: np.ndarray | None = None,
     head_y: float | None = None,
 ) -> int:
-    """在符干自由端附近，符干左右两侧各看一列，数有几道符杠或符尾。
+    """Count beams or flags near the free end of a stem by probing columns on both sides.
 
-    用没抹谱线的原图：符杠常压在谱线上，抹线会把它切成两条细线。
-    按每段墨的长度折算：一道符杠约 0.45 个线距厚，两道之间空 0.25 个线距；
-    谱线穿过两道符杠的空当时，两道会连成一段，也按长度拆开。只有一两像素厚的是谱线，不算。
-    head_y：符头中心。斜符杠底下的符干可以很短，只看到符头边上为止，别把符头也数成一道
-    （不到 1.2 个线距的是被背景盖断的半截符干，不收窄）。
+    Uses raw ink (with staff lines) because beams overlapping a staff line get split by line removal.
+    Each beam is ~0.45 Sp thick with a ~0.25 Sp gap; merged runs bridged by a staff line are converted by length, while 1–2 px staff lines are ignored.
+    `head_y`: notehead center, used to cap search depth on short stems under slanted beams (unless stem < 1.2 Sp, which indicates a stem broken by background).
     """
-    # 细符尾有的字体画得长，第二道离自由端 1.9 个线距才从符干上长出来：已经有一道时多看一截。
+    # Thin flags can start up to 1.9 Sp from the free end in some fonts, so extend the search window when one flag is already found.
     span, flag_span = int(round(1.8 * spacing)), int(round(2.2 * spacing))
     if head_y is not None and abs(head_y - free_end) >= 1.2 * spacing:
         clear = int(abs(head_y - free_end) - 0.6 * spacing)
@@ -731,7 +730,7 @@ def _count_beams(
         return sum(max(1, int(round((length + 0.25 * spacing) / unit))) for length in _runs(profile) if length >= max(3, 0.3 * spacing))
 
     best = 0
-    # 一组符杠的头一个、最后一个音，符杠斜着起头，紧挨符干那一列只有薄薄一层：数不到再往外看一列。
+    # At the endpoints of a slanted beam group, the column closest to the stem can be thin: probe one step further out if 0 beams were found.
     for columns in ((x - offset, x + offset), (x - 2 * offset, x + 2 * offset)):
         for column in columns:
             if not 0 <= column < ink.shape[1]:
@@ -739,7 +738,7 @@ def _count_beams(
             profile = ink[rows, max(0, column - 1) : column + 2].all(axis=1)
             count = beams_in(profile)
             if count == 2 and profile[-1 if stem_up else 0]:
-                # 斜着的第三道（三十二分）常压在窗口边上，只露一两行：起头在窗口里的这一道量到底再数。
+                # A slanted 3rd beam (32nd note) can clip the window edge: follow the run to its end before counting.
                 longer = ink[tail, max(0, column - 1) : column + 2].all(axis=1)
                 longer = longer if stem_up else longer[::-1]
                 blank = np.flatnonzero(~longer[len(profile) :])
@@ -749,7 +748,7 @@ def _count_beams(
             break
     if best > 1:
         return best
-    # 两道细符尾挨在一起时粗墨段只数得出一段：按连着符干的细笔段再数一遍，取多的。
+    # Closely spaced thin double flags may register as a single thick run: recount using stem-connected thin flag strokes and take the max.
     fine = flags_ink if flags_ink is not None else ink
     flags = _flag_count(fine, x, rows, offset, spacing, stem_up)
     if flags == 1:
@@ -760,9 +759,8 @@ def _count_beams(
 
 
 def _flag_count(ink: np.ndarray, x: int, rows: slice, offset: int, spacing: float, stem_up: bool) -> int:
-    # 单独一个音的符尾：细细的一道弯，挂在符干右边，三列同时有墨的行很少。只看右边一列，数有几段。
-    # 符尾是从符干上长出来的；不连着符干的（旁边的滑音线、下一个音的升号）不算。
-    # 符尾细，抗锯齿后偏灰：用普通门槛的墨（flags_ink）数。
+    # Standalone flags curve thin to the right of the stem (rarely 3 columns thick), so count vertical runs in one column to the right
+    # restricted to components connected to the stem (excluding nearby slide slashes or accidentals), using standard-threshold `flags_ink` for anti-aliased strokes.
     column = x + offset
     if not 0 <= column < ink.shape[1]:
         return 0
@@ -777,8 +775,8 @@ def _flag_count(ink: np.ndarray, x: int, rows: slice, offset: int, spacing: floa
 
 
 def _slash_from_tip(ink: np.ndarray, column: int, row: int, tip: int, spacing: float) -> bool:
-    """朝上的符干顶上挨着一道往右上走的细斜线（后一个音的滑入）：从 (row, column) 起往右看半个线距，
-    墨的上沿一列列往上抬、最后高过符干顶 tip。符尾只往下弯，不会高过符干顶。"""
+    """Detect an upward-right slide-in slash touching the top of an upward stem:
+    tracing 0.5 Sp rightward from `(row, column)`, the upper ink edge rises above the stem tip `tip` (flags only curve downward)."""
     start = row
     for x in range(column + 1, min(ink.shape[1], column + 1 + int(round(0.5 * spacing)))):
         near = np.flatnonzero(ink[max(0, row - 2) : row + 1, x])
@@ -798,15 +796,15 @@ def _rests(
     events: list[Event],
     graces: Sequence[tuple[int, int, int]] = (),
 ) -> list[Event]:
-    """不挨着符干的块，按形状认休止符。graces 是装饰音的符干：小符头连着带斜杠的符尾，外形像十六分休止，不是休止符。
+    """Classify unattached ink blobs as rests by shape. `graces` lists grace-note stems (small head + slashed flag mimics a 16th rest).
 
-    - 全休止 / 二分休止：线上的实心小矩形（宽约 1 个线距、高约半个）。挂在第四线下是全休止，坐在第三线上是二分休止。
-    - 四分休止：竖着的锯齿，高约 2.5~3 个线距。
-    - 八分、十六分休止：一根斜杆加一、两个圆头，高约 1.5~2.5 个线距；三十二分休止三个圆头，高约 3.6 个线距。
+    - Whole / half rest: solid rectangle (~1 Sp wide × 0.5 Sp tall); hanging below line 4 = whole, sitting on line 3 = half.
+    - Quarter rest: vertical zigzag ~2.5–3 Sp tall.
+    - 8th / 16th / 32nd rest: diagonal slash with 1, 2, or 3 knobs (~1.5–2.5 Sp for 8th/16th, ~3.6 Sp for 32nd).
     """
     free = ink & ~used
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(free.astype(np.uint8), connectivity=8)
-    # 没抹干净的一两像素高的谱线残渣不要：拼休止符的上下两截时会把它也并进来，把休止符撑宽。
+    # Strip 1–2 px leftover staff-line slivers before joining vertically split rest pieces so they do not widen a rest.
     thin = max(2, int(round(0.12 * spacing)))
     flat = [index for index in range(1, count) if stats[index][cv2.CC_STAT_HEIGHT] <= thin and stats[index][cv2.CC_STAT_WIDTH] >= 3 * stats[index][cv2.CC_STAT_HEIGHT]]
     if flat:
@@ -820,7 +818,7 @@ def _rests(
     flagged = [event.stem for event in events if event.stem is not None and event.beams and not event.beam_next and id(event) not in linked]
     for index in range(1, count):
         x, y, width, height, area = (int(value) for value in stats[index])
-        # 谱线没抹干净的一截粘在休止符旁边，把它撑宽：宽度只按不在谱线上的那些行量。
+        # Measure width excluding staff-line rows so residual line stubs touching a rest do not inflate its width.
         mask = labels[y : y + height, x : x + width] == index
         keep = [row for row in range(height) if y + row not in line_rows]
         columns = np.flatnonzero(mask[keep].any(axis=0)) if keep else np.array([], int)
@@ -829,15 +827,14 @@ def _rests(
         centre_x = x + width / 2.0
         if centre_x <= left_bar + 0.8 * spacing or centre_x >= right_bar - 0.3 * spacing:
             continue
-        # 紧挨着音符的块是它的附点、连线碎块；音符左边 1.8 个线距内是写升降号的地方。都不是休止符。
-        # 音符右边 1.6 个线距内常有抹线后和符干断开的符尾，也不是休止符。
+        # Exclude blobs adjacent to notes: dots/slur fragments, accidentals within 1.8 Sp left, and line-severed flags within 1.6 Sp right.
         gaps = [(centre_x - event.x) / spacing for event in events]
         if any(-1.5 < gap < 1.6 for gap in gaps):
             continue
-        # 粗体字的单个符尾又宽又长，抹线切下来的下半截离符头超过 1.6 个线距：左边沿离符干不到一个线距、上下没超出符干的是符尾。
+        # Bold standalone flags can extend > 1.6 Sp past the notehead when severed by line removal: reject blobs within 1 Sp right of a flagged stem inside its y-span.
         if any(0 < x - stem_x <= spacing and y0 <= y and y + height <= y1 for stem_x, y0, y1 in flagged):
             continue
-        # 十六分休止比升降号宽，看得出两个圆头：排得挤时离后一个音只有一个半线距多一点。
+        # 16th rests are wider than accidentals and show 2 knobs, allowing slightly tighter spacing (-1.8 to -1.5 Sp) before the next note.
         crowded = any(-1.8 < gap <= -1.5 for gap in gaps)
         if y + height < top - 0.5 * spacing or y > bottom + 0.5 * spacing:
             continue
@@ -846,16 +843,16 @@ def _rests(
         fill = area / max(1, width * height)
         sixteenth = 2.2 * spacing <= height < 3.1 * spacing and 1.2 * spacing <= width <= 1.75 * spacing and fill < 0.42
         zigzag = False
-        # 有的字体十六分休止窄一点（1.1 个线距）：墨更稀、看得出两个圆头、右边沿一路往左收才算，不然是四分休止。
+        # Narrow-font 16th rests (1.0–1.2 Sp wide): require sparse fill, >= 2 knobs, and a monotonically left-leaning right edge to separate from quarter rests.
         if 2.2 * spacing <= height < 3.1 * spacing and 1.0 * spacing <= width < 1.2 * spacing and fill < 0.4:
             shape = labels[y : y + height, x : x + width] == index
             sixteenth = _knobs(shape, spacing) >= 2 and _leans_left(shape)
         elif sixteenth:
-            # 粗体的四分休止也有这么宽、墨也稀，锯齿像几个圆头：看右边沿，锯齿先往右伸、后面还往右拐，斜杆只往左收。
+            # Bold quarter rests can also be wide and sparse with zigzag peaks mimicking knobs: check if the right edge zigzags outward instead of leaning left.
             shape = labels[y : y + height, x : x + width] == index
             zigzag = _zigzag(shape) and not _leans_left(shape)
             sixteenth = not zigzag
-        # 三十二分休止：比十六分再多一个圆头、再高一个线距。常夹在一组符杠中间，和十六分一样挤。
+        # 32nd rest: one extra knob and ~1 Sp taller than a 16th rest; often sits tightly inside a beamed group.
         body = np.array([row for row in range(height) if y + row not in line_rows and mask[row].any()], int)
         thirty_second = 3.2 * spacing <= height <= 4.2 * spacing and 1.1 * spacing <= width <= 1.9 * spacing and fill < 0.42
         thirty_second = thirty_second and _three_knobs(labels[y + body, x : x + width] == index, body, spacing)
@@ -866,27 +863,26 @@ def _rests(
             continue
         if 0.8 * spacing <= width <= 1.6 * spacing and 0.3 * spacing <= height <= 0.7 * spacing and fill >= 0.7:
             centre_y = y + height / 2.0
-            # 挂在第四线（从上数第二条）下面是全休止，坐在第三线上是二分休止。
+            # Hanging below line 4 (2nd from top) = whole rest; sitting on line 3 = half rest.
             whole = centre_y < lines[1] + 0.5 * spacing
             rests.append(_rest(free, x, y, width, height, spacing, centre_x, Fraction(1, 1) if whole else Fraction(1, 2)))
             continue
-        # 十六分休止也有两个半线距高，但比四分休止宽（1.2 个线距以上）、矮一点、墨稀：按圆头数。
-        # 墨占外框三成多（谱面小、放大后笔画糊开一点能到 0.37），四分休止在 0.45 以上。MuseScore 的字体大一圈（1.65 宽、3 高）。
+        # 16th rests reach ~2.5 Sp tall (up to 1.65 × 3 Sp in MuseScore) with lower fill (< 0.42 vs. >= 0.45 for quarter rests): classify by knob count.
         if sixteenth:
             knobs = _knobs(labels[y : y + height, x : x + width] == index, spacing)
-            # 大一圈的又数不出两个圆头，是装饰音连着背景线条。
+            # Oversized blobs without 2 knobs are grace notes merged with background lines.
             if knobs >= 2 or (height < 2.85 * spacing and width <= 1.5 * spacing):
                 duration = Fraction(1, 16) if knobs >= 2 else Fraction(1, 8)
                 rests.append(_rest(free, x, y, width, height, spacing, centre_x, duration))
                 continue
         if 2.2 * spacing <= height <= 3.4 * spacing and 0.5 * spacing <= width <= (1.45 if zigzag else 1.3) * spacing:
-            # 左右两边各有一道长竖笔的是还原号、升号：贴着 X 形符头（没认成符头）时离后面的音不止一个半线距。
+            # Reject naturals/sharps (long verticals on both left and right sides) that sit > 1.5 Sp from the next note (e.g., before an undetected X-head).
             box, side = labels[y : y + height, x : x + width] == index, max(1, width // 3)
             if all(max(_longest_true_run(column) for column in part.T) >= 0.6 * height for part in (box[:, :side], box[:, -side:])):
                 continue
             rests.append(_rest(free, x, y, width, height, spacing, centre_x, Fraction(1, 4)))
             continue
-        # 有的谱休止符字号只有一般的六成多（音符照旧）：四分 1.75 高，八分 1.2 高，都约 0.65 宽。小了容易和别的记号混，要正好在谱表正中。
+        # Some scores print rests at ~65% normal font size (quarter ~1.75 Sp, eighth ~1.2 Sp, width ~0.65 Sp): require exact staff-center placement to avoid false hits.
         shape = labels[y : y + height, x : x + width] == index
         small = 0.5 * spacing <= width <= 0.9 * spacing and fill < 0.55 and abs(y + height / 2.0 - lines[2]) <= 0.4 * spacing
         if small and 1.5 * spacing <= height < 2.2 * spacing and _zigzag(shape):
@@ -895,7 +891,7 @@ def _rests(
         if small and 1.0 * spacing <= height < 1.3 * spacing and _hooked_slash(shape, spacing):
             rests.append(_rest(free, x, y, width, height, spacing, centre_x, Fraction(1, 8)))
             continue
-        # 粗体的宽一点，墨也浓；一样宽、墨却稀的是滑音斜线粘着别的字。
+        # Bold rests are slightly wider and denser; equally wide sparse blobs are slide slashes merged with text.
         if 1.3 * spacing <= height <= 2.6 * spacing and 0.5 * spacing <= width <= (1.5 if fill >= 0.3 else 1.4) * spacing and fill < 0.55:
             knobs = _knobs(shape, spacing)
             if knobs >= 1:
@@ -913,8 +909,7 @@ def _rest(
     centre_x: float,
     duration: Fraction,
 ) -> Event:
-    """休止符，右边一个半线距内、上半截高度上（四分休止的点印在正中间）有个小圆点就是附点休止。GP 的附点离得远，右缘到 1.3 个线距；
-    紧跟着（隔不到一个线距）还有一个同高、同大的是复附点。"""
+    """Build a rest Event and check for 1 or 2 augmentation dots within 1.5 Sp to the right in the upper half (or mid-height for quarter rests; GP dots reach 1.3 Sp)."""
     x0, x1 = x + width, x + width + int(round(1.5 * spacing))
     y0, y1 = max(0, y - int(round(0.4 * spacing))), y + max(int(round(0.8 * spacing)), height // 2 + int(round(0.35 * spacing)))
 
@@ -945,7 +940,7 @@ def _join_cut_pieces(
     stats: np.ndarray,
     gap: int,
 ) -> tuple[int, np.ndarray, np.ndarray]:
-    """抹谱线把休止符切成上下几截：左右重叠、上下只隔着一条谱线的块并成一个。"""
+    """Rejoin rest components split vertically by staff-line removal: merge horizontally overlapping blobs separated vertically by <= `gap`."""
     parent = list(range(count))
 
     def find(index: int) -> int:
@@ -955,7 +950,7 @@ def _join_cut_pieces(
         return index
 
     boxes = [(int(x), int(y), int(x + w), int(y + h)) for x, y, w, h, _a in stats]
-    # 一两个像素的碎点不参与拼接：它会同时"挨着"好几块，把不相干的块串到一起。
+    # Exclude tiny 1–3 px specks so they do not bridge unrelated components together.
     tiny = {index for index in range(1, count) if int(stats[index][4]) < 4}
     for i in range(1, count):
         for j in range(i + 1, count):
@@ -966,7 +961,7 @@ def _join_cut_pieces(
             overlap = min(ax1, bx1) - max(ax0, bx0)
             if overlap < 0.3 * min(ax1 - ax0, bx1 - bx0):
                 continue
-            # 上下分开、中间只隔着一条谱线的才拼；上下叠在一起的大块（符杠、符干）不拼。
+            # Merge only vertically disjoint pieces separated by one staff-line gap; do not merge vertically overlapping blocks (beams/stems).
             if -1 <= max(ay0, by0) - min(ay1, by1) <= gap:
                 parent[find(j)] = find(i)
     roots = sorted({find(index) for index in range(1, count)})
@@ -990,66 +985,65 @@ def _join_cut_pieces(
 
 
 def _knobs(mask: np.ndarray, spacing: float) -> int:
-    """八分、十六分休止左边的圆头个数：左半边从上往下，粗的墨段有几段。"""
+    """Count left-side knobs on 8th/16th rests by counting thick ink bands vertically down the left half."""
     left = mask[:, : max(1, mask.shape[1] // 2)]
     profile = left.sum(axis=1) >= max(2, 0.25 * spacing)
-    # 圆头都在上面三分之二：最下面三分之一里才起头的那一段，是粗体字斜到左半边的斜杆脚，不是圆头。
+    # Knobs sit in the upper two-thirds; a run starting in the bottom third is the bold diagonal stem foot, not a knob.
     foot = 2 * len(profile) // 3
     if foot and profile[foot - 1]:
         foot += int(np.argmin(np.append(profile[foot:], False)))
     profile[foot:] = False
     count = len([length for length in _runs(profile) if length >= max(2, 0.2 * spacing)])
     if count < 2:
-        # 斜杆很斜时圆头偏到右半边去了：改看整行，比斜杆（最下面三分之一只剩它）多出 0.25 个线距以上的几段是圆头。
-        # 字号小的圆头只有四五行高，压着谱线的那个被抹线切成两截：抹空的行不算，上下两截就接上了。
+        # On steeply slanted rests a knob can shift into the right half: compare full-row widths against the stem width (bottom third), skipping blank erased-line rows so split knobs rejoin.
         rows = mask.sum(axis=1)
         rows = rows[rows > 0]
         wide = rows - np.median(rows[-max(1, len(rows) // 3) :]) >= 0.25 * spacing
         lengths = _runs(wide)
-        # 两个圆头互相作证，各矮不到一行也认；只有一个的要够高（字幕的一笔也会鼓出一小块）。
+        # Two knobs corroborate each other at rounded height; a single knob needs stricter height to reject subtitle strokes.
         pair = sum(length >= max(2, round(0.2 * spacing)) for length in lengths)
         count = max(count, pair if pair >= 2 else sum(length >= max(2, 0.2 * spacing) for length in lengths))
     return count
 
 
 def _three_knobs(shape: np.ndarray, rows: np.ndarray, spacing: float) -> bool:
-    """三十二分休止：右边沿从右上往左下收，左边三个圆头上下隔一个线距。shape 只有不在谱线上的那些行，rows 是它们在外框里的行号。"""
+    """Verify a 32nd rest: right edge slopes top-right to bottom-left, with 3 knobs spaced ~1 Sp apart vertically. `shape` excludes staff-line rows; `rows` holds their indices."""
     ink = shape.sum(axis=1)
-    # 最下面五分之一只剩斜杆：比它多出 0.25 个线距以上的那几段是圆头。
+    # Bottom fifth contains only the stem: rows >= 0.25 Sp wider than the stem belong to knobs.
     wide = rows[ink >= np.median(ink[-max(1, len(ink) // 5) :]) + 0.25 * spacing]
     groups = np.split(wide, np.flatnonzero(np.diff(wide) > 0.35 * spacing) + 1)
     knobs = [float(group.mean()) for group in groups if len(group) >= 0.2 * spacing]
     edges = _right_edges(shape)
-    # 每段先取中间那几行：左右边沿上零星的碎点不看。
+    # Use medians of top and bottom quarters to ignore isolated edge specks.
     upper, lower = float(np.median(edges[: len(edges) // 4])), float(np.median(edges[-(len(edges) // 4) :]))
     return len(knobs) == 3 and all(0.7 * spacing <= gap <= 1.3 * spacing for gap in np.diff(knobs)) and upper - lower >= 0.3 * spacing
 
 
 def _right_edges(mask: np.ndarray) -> np.ndarray:
-    """有墨的各行最右一列墨的位置。"""
+    """Rightmost ink column index for every non-empty row."""
     return np.array([np.flatnonzero(row)[-1] for row in mask if row.any()])
 
 
 def _zigzag(mask: np.ndarray) -> bool:
-    """四分休止的锯齿：从顶上往右下走，右边沿先往右伸。八分、十六分休止的斜杆从右上角往左下走，右边沿一路往左收。"""
+    """Quarter-rest zigzag: right edge initially juts rightward from the top, whereas 8th/16th rest slashes recede leftward."""
     edges = _right_edges(mask)
     return bool(edges[int(0.3 * len(edges))] - edges[int(0.1 * len(edges))] >= 0.2 * mask.shape[1])
 
 
 def _leans_left(mask: np.ndarray) -> bool:
-    """右边沿从右上角起一路往左下收，不再伸出来：十六分休止的斜杆。四分休止的锯齿、升号的横杠下面会再往右伸一次。"""
+    """Right edge recedes monotonically down-left from the top-right corner (16th-rest slash), unlike quarter-rest zigzags or sharp crossbars."""
     edges = _right_edges(mask)
     edges = edges[int(np.argmax(edges[: len(edges) // 4 + 1])) :]
     return bool((edges - np.minimum.accumulate(edges)).max() <= 0.1 * mask.shape[1] and edges[0] - edges[-1] >= 0.3 * mask.shape[1])
 
 
 def _hooked_slash(mask: np.ndarray, spacing: float) -> bool:
-    """八分休止：右上角起一道斜杆往左下走，上半截左边挂一个圆头，下半截只剩斜杆。滑音斜线上半截左边是空的。"""
+    """Eighth rest: top-right to bottom-left diagonal slash with one left knob in the upper half and a thin stem alone in the lower half (unlike plain slide slashes)."""
     half = mask.shape[0] // 2
     if not mask[:half, : max(1, int(round(0.2 * mask.shape[1])))].any():
         return False
     edges = _right_edges(mask)
-    # 斜杆的尖很淡，头一两行常只看得到圆头：从最靠右的那一行起往下看。
+    # The very tip of the slash can be faint so the top 1–2 rows show only the knob: start from the rightmost row in the top half.
     edges = edges[int(np.argmax(edges[:half])) :]
     slanted = edges[0] - edges[-1] >= 0.3 * mask.shape[1] and bool((np.diff(edges) <= 0).all())
     thin = mask[half + 1 :].sum(axis=1).max(initial=0) <= max(3, 0.25 * spacing)
@@ -1064,10 +1058,10 @@ def _apply_tuplets(
     bars: tuple[int, int],
     lines: list[float],
 ) -> None:
-    """连音：符杠（或符头）外侧单独的一个斜体数字 3（5、6），常带一道两头下弯的括号。
+    """Detect tuplets: an isolated italic digit 3 (or 5, 6) outside beams/noteheads, often flanked by a hooked bracket.
 
-    有括号时括号底下的音是一组；没有括号时取横坐标最靠近数字的 n 个音。
-    数字在谱表外、离符头 1.5~5.5 个线距（在符干外头）；两边小节线旁边的小节号不算。
+    When bracketed, events under the bracket form the group; otherwise take the `n` events closest horizontally to the digit.
+    The digit sits outside the staff, 1.5–5.5 Sp from noteheads (past stem ends), excluding measure numbers near barlines.
     """
     notes = [event for event in events if not event.rest and event.head_y is not None]
     if len(notes) < 2:
@@ -1083,19 +1077,18 @@ def _apply_tuplets(
         x, y, width, height, _area = (int(value) for value in stats[index])
         if not 0.6 * spacing <= height <= 1.6 * spacing or not 0.35 * spacing <= width <= 1.2 * spacing:
             continue
-        # 连音数字是瘦高的（宽不到高的八成）；和高一样宽的多是滑音斜线、别的记号。
+        # Tuplet digits are taller than wide; roughly square shapes are slide slashes or other symbols.
         if width > 0.9 * height:
             continue
         cx, cy = x + width / 2.0, y + height / 2.0 + top
-        # 连音数字写在谱表外；谱表里面的粗体数字是拍号。
+        # Tuplet digits sit outside the staff; bold digits inside the staff are time signatures.
         if lines[0] - 0.3 * spacing < y + height / 2.0 < lines[-1] + 0.3 * spacing:
             continue
-        # 小节号印在谱表上方、小节线旁边（左边是本小节的号，可能往右排到 5.5 个线距；右边露出下一小节的号）。
+        # Exclude measure numbers printed above the staff near either barline (up to 5.5 Sp past the left barline, or peeking from the next bar near the right barline).
         above = y + height / 2.0 < lines[0]
         if above and (cx < bars[0] + 5.5 * spacing or cx > bars[1] - 2.5 * spacing):
             continue
-        # 行首小节的号排在谱号、调号后面，离小节线可能十来个线距。连音数字只有一位：左右紧挨着一样高、不比数字宽的块，是小节号的一位（连音括号也一样高，但宽得多）；
-        # 段落名里的字母大一号、宽到 1.8 个线距，墨占外框四成以上（括号只有细细的一横一竖）。
+        # Line-start measure numbers after clef/key sit further right; reject single digits flanked closely by same-height digits or dense section-name letters (brackets are wider and sparser).
         if above and any(
             other != index
             and 0.6 * spacing <= stats[other, 3] <= 1.8 * spacing
@@ -1105,10 +1098,9 @@ def _apply_tuplets(
             for other in range(1, count)
         ):
             continue
-        # 左右 3 个线距内有一个音的符头离它 1.5~5.5 个线距就行；但正底下（1 个线距内）有符头贴着它的不算
-        # （那是别的记号）。旁边一组符干朝下的音，符头可能就在数字斜下方，不能拿最近的那个一票否决。
+        # Require a note within 3 Sp horizontally at 1.5–5.5 Sp vertical distance, while rejecting symbols sitting directly (< 1.5 Sp) over/under a notehead.
         around = [(abs(note.x - cx), abs(cy - (note.head_y or cy))) for note in notes if abs(note.x - cx) < 3 * spacing]
-        # 很低（或很高）的音符干长，数字在符干头外面、离符头远：这时按符干头量，0.5~4 个线距（符干头在谱表里时，GP 把括号抬到谱表外）。
+        # Notes with long stems place the digit past the stem end (0.5–4.0 Sp beyond the free end, since GP lifts brackets outside the staff).
         ends = [_stem_end(note, top) for note in notes if abs(note.x - cx) < 3 * spacing and note.stem is not None]
         beyond = any((cy < end if up else cy > end) and 0.5 * spacing <= abs(cy - end) <= 4.0 * spacing for end, up in ends)
         if not beyond and not any(1.5 * spacing <= distance <= 5.5 * spacing for _dx, distance in around):
@@ -1123,21 +1115,21 @@ def _apply_tuplets(
         label, score = ranked[0]
         span = _bracket(mask, thin, x, x + width, y, height, spacing)
         clear = label in "356" and score >= 0.6 and score - ranked[1][1] >= 0.05
-        # 粗斜体的 3 和模板差得远：正对着三个只互相连着符杠、一样长的音的正中时，分数放低一点。
+        # Bold italic "3" scores lower against templates: relax threshold to 0.5 when centered directly over an isolated equal-duration beamed triple.
         clear = clear or (label == "3" and score >= 0.5 and score - ranked[1][1] >= 0.05 and _beamed_triple(events, cx, spacing))
-        # 弧线上方的 H、P：弧线像括号，字母左边有一道贯通字高的竖笔，3、5、6 都没有。
+        # Reject H/P letters over slur arcs (which mimic brackets): H and P have a full-height vertical stem on the left, unlike 3, 5, or 6.
         if not clear and (span is None or (labels[y : y + height, x : x + max(2, int(0.35 * width))] == index).mean(axis=0).max() >= 0.9):
             continue
         if span is None and above and _number_like(mask, notes, x, y, width, height, spacing):
             continue
-        # 两边有括号时，数字认不清也当 3（斜体的 3 和模板差得远）。
+        # When flanked by a bracket, default to 3 if OCR is ambiguous (italic 3 diverges most from templates).
         number = int(label) if clear else 3
         if span is not None:
             group = [event for event in events if span[0] - 0.4 * spacing <= event.x <= span[1] + 0.4 * spacing]
         else:
             group = _nearest_run(events, cx, number)
             pair = _nearest_run(events, cx, 2)
-            # 三连音不一定是三个音（四分加八分）：凑出来的三个加起来不是三份、正对着数字的两个是，就取这两个。
+            # Triplets can consist of 2 events (e.g., quarter + eighth): if 3 events do not sum to a 3-unit ratio and the centered pair is 2:1, use the pair.
             if number == 3 and sum(event.duration for event in group).numerator != 3 and _two_to_one(pair):
                 group = pair
         group = [event for event in group if event.tuplet is None]
@@ -1147,8 +1139,8 @@ def _apply_tuplets(
 
 
 def _bracketed_tuplets(image: np.ndarray, staff: Staff5, events: list[Event], bars: tuple[int, int], bottom: int) -> None:
-    """带括号的连音再找一遍，补 _apply_tuplets 漏的：括号管着休止符时 GP 把它抬到谱表上方五六个线距（读图窗口只到 4 个）；
-    字号小时斜体数字的细笔画断成几截，按连通块凑不成一个数字。只认两头都有弯钩、钩子朝谱表的括号；已经算进连音的不动。"""
+    """Second pass for bracketed tuplets missed by `_apply_tuplets`: GP lifts brackets containing rests up to 5–6 Sp above the staff (outside the 4 Sp window),
+    and small italic digits can break into multiple connected components. Requires brackets with staff-facing hooks at both ends; skips already-tupleted events."""
     if len(events) < 2 or all(event.rest for event in events):
         return
     from video2score.numbers import _fit_glyph, _glyph_corr
@@ -1161,7 +1153,7 @@ def _bracketed_tuplets(image: np.ndarray, staff: Staff5, events: list[Event], ba
     thin = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(5, int(round(0.8 * spacing))), 1)))
     count, labels, stats = clusters(mask, gap=max(1, int(round(0.07 * spacing))))
     for index in range(1, count):
-        # clusters 的外框连膨胀的那一圈也算在内，量准要重新收紧。
+        # Tighten the bounding box because `clusters` includes morphological dilation padding.
         x, y, width, height = (int(value) for value in stats[index][:4])
         left, up, width, height = cv2.boundingRect((labels[y : y + height, x : x + width] == index).astype(np.uint8))
         x, y = x + left, y + up
@@ -1174,7 +1166,7 @@ def _bracketed_tuplets(image: np.ndarray, staff: Staff5, events: list[Event], ba
         span = _bracket(mask, thin, x, x + width, y, height, spacing)
         if span is None or not bars[0] < span[0] < span[1] < bars[1] or not all(_hooked(mask, end, y, height, above, spacing) for end in span):
             continue
-        # 右端对着最后一个音的符干：符干朝下时符头中心还要往右半个多线距。
+        # Right bracket end aligns with the last note's stem; downward-stemmed noteheads center ~0.6 Sp further right.
         group = [event for event in events if span[0] - 0.4 * spacing <= event.x <= span[1] + 0.7 * spacing]
         if len(group) < 2 or all(event.rest for event in group) or any(event.tuplet for event in group):
             continue
@@ -1183,8 +1175,8 @@ def _bracketed_tuplets(image: np.ndarray, staff: Staff5, events: list[Event], ba
         for label, template in _tuplet_bank():
             scores[label] = max(scores.get(label, -1.0), _glyph_corr(canvas, template))
         (label, score), (second, runner) = sorted(scores.items(), key=lambda item: -item[1])[:2]
-        # 谱表上面的背景画、文字也凑得出两截横线加弯钩：数字要认得清；认不清（顶上被图边切掉一点）时，
-        # 3 排在前两名、括号底下的时值加起来又正好是三份，才当 3。
+        # Background graphics or text above the staff can form bracket-like shapes: require clear digit recognition,
+        # or (when top-clipped) "3" in the top two candidates AND the bracketed durations summing to numerator 3.
         if label in "356" and score >= 0.6 and score - runner >= 0.05:
             _mark_tuplet(group, int(label))
         elif "3" in (label, second) and sum((event.duration for event in group), Fraction(0)).numerator == 3:
@@ -1192,7 +1184,7 @@ def _bracketed_tuplets(image: np.ndarray, staff: Staff5, events: list[Event], ba
 
 
 def _hooked(mask: np.ndarray, x: int, y: int, height: int, above: bool, spacing: float) -> bool:
-    """括号的这一头有没有朝谱表弯的短钩（0.3~1.2 个线距长）。"""
+    """Return True if the bracket end at `x` has a short vertical hook (0.3–1.2 Sp) pointing toward the staff."""
     reach = max(1, int(round(0.15 * spacing)))
     rows = slice(max(0, y - int(round(0.6 * spacing))), y + height + int(round(1.2 * spacing)))
     if not above:
@@ -1217,9 +1209,9 @@ def _mark_tuplet(group: list[Event], number: int) -> None:
 def _number_like(
     mask: np.ndarray, notes: list[Event], x: int, y: int, width: int, height: int, spacing: float
 ) -> bool:
-    """谱表上方、没括号的数字像不像行首的小节号（排在谱号、调号后面，小节线旁的排除管不到）：
-    左右 0.6 个线距内有半个字高以上的墨（多位号的另一位，抹线、去阴影常把它拆成几块，按连通块认不出来）；
-    或者离最近的有符干的音超过 1.2 个线距（没括号的连音数字正对着一组音的中间那根符干；一组只有四分加八分两个音时，对着两个音的正中）。"""
+    """Return True if an unbracketed digit above the staff resembles a line-start measure number (past the clef/key):
+    either adjacent ink >= 0.5 * height within 0.6 Sp left/right (a neighboring digit broken into fragments),
+    or > 1.2 Sp horizontally from the nearest stemmed note (unbracketed tuplet digits center over a middle stem or a 2:1 pair midpoint)."""
     band = mask[max(0, y - int(round(0.3 * spacing))) : y + height + int(round(0.3 * spacing))]
     reach = int(round(0.6 * spacing))
     for x0, x1 in ((max(0, x - reach), max(0, x - 1)), (x + width + 1, x + width + 1 + reach)):
@@ -1233,7 +1225,7 @@ def _number_like(
 
 
 def _beamed_triple(events: list[Event], x: float, spacing: float) -> bool:
-    """x 正对着三个一样长、只互相连着符杠的音的正中。"""
+    """Return True if `x` is centered over an isolated group of 3 equal-duration beamed notes."""
     group = _nearest_run(events, x, 3)
     if not group or any(event.rest or not event.beams or event.stem is None for event in group) or len({event.duration for event in group}) > 1:
         return False
@@ -1243,20 +1235,20 @@ def _beamed_triple(events: list[Event], x: float, spacing: float) -> bool:
 
 
 def _two_to_one(pair: list[Event]) -> bool:
-    """两个音正好一长一短、二比一（都不带附点）：凑成一组三连音的四分加八分。"""
+    """Return True if two undotted events have an exact 2:1 duration ratio (e.g., quarter + eighth forming a triplet)."""
     durations = sorted(event.duration for event in pair)
     return len(pair) == 2 and durations[1] == 2 * durations[0] and durations[0].numerator == 1
 
 
 def _stem_end(note: Event, top: int) -> tuple[float, bool]:
-    """符干不连符头的那一头的 y（整图坐标），以及符干是不是朝上。"""
+    """Return `(free_end_y, stem_up)` in full-image coordinates."""
     _x, y0, y1 = note.stem
     return (y0 if note.stem_up else y1) + top, bool(note.stem_up)
 
 
 def _bracket(mask: np.ndarray, thin: np.ndarray, x0: int, x1: int, y: int, height: int, spacing: float) -> tuple[int, int] | None:
-    """数字左右同一高度上的细横线：连音括号。返回括号的左右端。
-    音一个比一个高时括号画成斜的，每行只剩短短一截，thin（只留长横线的图）里断开：到头以后在 mask（原来的墨）上顺着细线接着走。"""
+    """Trace thin horizontal/slanted tuplet bracket lines flanking a digit and return `(left_x, right_x)`.
+    When a bracket slants across ascending/descending notes, horizontal opening (`thin`) breaks it into segments, so `_along` traces the remainder on `mask`."""
     rows = slice(max(0, y - int(round(0.3 * spacing))), min(thin.shape[0], y + height + int(round(0.3 * spacing))))
     band = thin[rows].any(axis=0)
     reach = int(round(1.0 * spacing))
@@ -1274,13 +1266,13 @@ def _bracket(mask: np.ndarray, thin: np.ndarray, x0: int, x1: int, y: int, heigh
 
 
 def _along(mask: np.ndarray, band: np.ndarray, top: int, x: int, step: int, spacing: float) -> int:
-    """从括号线上的第 x 列起，朝 step 方向顺着细线走，走到断开或碰上竖笔（括号的弯头、符干）为止。
-    每列最多上下移一行；平的那一小截会跟着谱线一起抹掉，断开不到一个线距、高低差不到四分之一个线距的接着走。"""
+    """Trace a thin bracket line starting at column `x` in direction `step` until it ends or hits a vertical stroke (end hook or stem).
+    Steps at most 1 row per column, bridging gaps < 1 Sp wide and < 0.25 Sp tall where a flat bracket segment was erased with a staff line."""
     row = top + int(np.flatnonzero(band[:, x])[0])
     limit = max(2, int(round(0.3 * spacing)))
     corner = mask[max(0, row - limit) : row + limit + 1, max(0, min(x, x - 2 * step)) : max(x, x - 2 * step) + 1]
     if corner.sum(axis=0).max() > limit:
-        # 起点已经到弯头了：别跳到紧挨着的下一个括号上去。
+        # Already at the corner hook: stop so we do not jump into an adjacent bracket.
         return x
     while True:
         for ahead in range(1, int(round(spacing)) + 1):
@@ -1301,7 +1293,7 @@ def _along(mask: np.ndarray, band: np.ndarray, top: int, x: int, step: int, spac
 
 
 def _nearest_run(events: list[Event], x: float, number: int) -> list[Event]:
-    """横坐标以 x 为中心的连续 number 个事件。"""
+    """Return the `number` consecutive events whose mean x-coordinate is closest to `x`."""
     if len(events) < number:
         return []
     best = min(range(len(events) - number + 1), key=lambda start: abs(np.mean([e.x for e in events[start : start + number]]) - x))
@@ -1310,7 +1302,7 @@ def _nearest_run(events: list[Event], x: float, number: int) -> list[Event]:
 
 @lru_cache(maxsize=1)
 def _tuplet_bank() -> tuple[tuple[str, np.ndarray], ...]:
-    """连音数字多用斜体：普通数字模板加上几种斜体字体。用冻结的（resources/glyphs.npz），没有才用本机字体现画。"""
+    """Digit template bank for tuplet numerals (upright + italic fonts). Loads frozen `resources/glyphs.npz` when available, falling back to local system fonts."""
     from video2score.glyphs import frozen_bank
 
     return frozen_bank("tuplet") or _tuplet_bank_from_fonts()
@@ -1338,9 +1330,9 @@ def stem_event(
     limit: tuple[float, float] | None = None,
     below: float = 4.0,
 ) -> Event | None:
-    """TAB 上有音、五线谱上没认出符头时（X 形的闷音符头、被背景盖住的符头），看同一位置有没有符干。
+    """Fallback when TAB has a note whose standard-staff notehead was missed (X dead-note head or background-occluded head): look for a stem at `x`.
 
-    有就按符干两头数到的符杠、符尾定时值（不知道符头在哪头，两头都数，取多的）。符头小一号的是装饰音，时值 0。
+    Infers duration from beams/flags at either end (taking the larger count when orientation is unknown); small noteheads return a 0-duration grace event.
     """
     spacing = staff.spacing
     top = int(max(0, staff.top - 4.0 * spacing))
@@ -1353,31 +1345,31 @@ def stem_event(
     no_lines = _without_staff_lines(ink, lines, spacing)
     crisp = _without_soft_lines(ink, (255 - image[top:bottom]).astype(np.int16), lines, spacing)
     all_stems = _stems(no_lines, spacing, *bars) if crisp is ink else _soft_stems(no_lines, spacing, *bars)
-    # TAB 数字和符干一般错开不到 0.8 个线距；粗体的 X 宽，能到 1 个。
+    # TAB digits and stems normally align within 0.8 Sp; bold X-heads can reach 1.0 Sp.
     stems = [stem for stem in all_stems if abs(stem[0] - x) <= 0.8 * spacing] or [stem for stem in all_stems if abs(stem[0] - x) <= spacing]
-    # 有碰着谱表的，就不看整根在谱表上方的：那是和弦名、段落名的竖笔。
+    # Prefer stems overlapping the staff over stems wholly above it (vertical strokes from chord/section labels).
     stems = [stem for stem in stems if stem[2] > lines[0]] or stems
     if not stems:
         return None
     stem_x, y0, y1 = min(stems, key=lambda stem: abs(stem[0] - x))
     if below < 5.5 and y1 >= bottom - top - 1 - 0.3 * spacing and bottom < min(image.shape[0], int(limit[1]) if limit is not None else image.shape[0]):
-        # 朝下的长符干伸出了窗口，两道符杠会被切掉一道：下面放宽 1.5 个线距再看（和 read_staff_rhythm 一样）。
+        # Long downward stem clipped at the bottom edge could cut off a secondary beam: expand downward by 1.5 Sp (matching `read_staff_rhythm`).
         return stem_event(image, staff, bars, x, limit, below=5.5)
     y0, y1 = _past_beam_gap(ink, stem_x, y0, -1, spacing), _past_beam_gap(ink, stem_x, y1, 1, spacing)
     up, down = _count_beams(crisp, stem_x, y0, True, spacing), _count_beams(crisp, stem_x, y1, False, spacing)
     if y0 == 0 and down and _beam_to_neighbor(no_lines, all_stems, (stem_x, y0, y1), spacing):
-        # 符干伸出窗口上沿、下头有符杠连着旁边：符头在画面外（很高的音）。高度不知道，不拿窗口边当符头去和品位核对。
+        # Stem exits top edge with a beam to a neighbor at the bottom: high notehead is off-crop, so leave `head_y=None` instead of using the window border.
         return Event(x=float(stem_x), duration=BASE.get(min(down, 3), Fraction(1, 4)), beams=down, stem_up=False, stem=(stem_x, top, y1 + top))
     line_rows = _line_rows(ink.shape[0], lines, spacing)
     low_x, high_x = (_x_shaped(ink, line_rows, stem_x + side * 0.6 * spacing, end - side * 0.25 * spacing, spacing) for side, end in ((-1, y1), (1, y0)))
     if low_x != high_x:
-        # 看得清哪头是 X，符头就在那头，符杠只数另一头。
+        # Unambiguous X-head at one end: locate its center and count beams only at the opposite end.
         head_y = _x_head_center(no_lines, stem_x, y1 if low_x else y0, low_x, spacing)
         if head_y is None:
             head_y = float(y1 + 0.5 * spacing if low_x else y0 - 0.5 * spacing)
         beams = _count_beams(crisp, stem_x, y0 if low_x else y1, low_x, spacing, head_y=head_y)
         dots = _dots(ink, stem_x + (-0.55 if low_x else 0.55) * spacing, head_y, spacing, lines)
-        # 自由端连着旁边符干的是符杠，不是单独一道符尾。
+        # Check that the free end is not beamed to a neighbor before classifying a short stem as a flagged grace note.
         tips = [(x, b, a) if low_x else (x, a, b) for x, a, b in [(stem_x, y0, y1), *all_stems]]
         if beams and 0 < y0 and y1 < len(ink) and y1 - y0 <= _GRACE_STEM * spacing and not _beam_to_neighbor(no_lines, tips[1:], tips[0], spacing):
             return Event(x=float(stem_x), duration=Fraction(0), beams=beams, stem_up=low_x, x_head=True, stem=(stem_x, y0 + top, y1 + top))
@@ -1388,17 +1380,15 @@ def stem_event(
     beams = max(up, down)
     if up and _small_head(ink, (stem_x, y0, y1), spacing):
         return Event(x=float(stem_x), duration=Fraction(0), beams=up, stem_up=True, stem=(stem_x, y0 + top, y1 + top))
-    # 符杠在哪一头，符头就在另一头（X 形闷音符头的高度要用来推品位）。X 的符干接在它的尖上，离中心还有半个线距。
+    # Notehead sits opposite the beamed end (X-head center is ~0.5 Sp beyond the stem tip).
     reach = 0.5 * spacing
-    # 上头一道符尾都没有、下头只数到一道，而下头符干左边量得出 X 大小的符头、上头量不出：这一道是 X 的斜臂，
-    # 是四分音符、符头在下头。别的情况不归这条管（上头右边可能是符尾，下头左边可能是小节号）。
-    # 下头那一道连到旁边另一根符干的下头，是斜符杠（符头在上头、可能被截在图外），也不归这条管。
+    # If only the bottom counts as 1 beam while the bottom-left has an X-sized head and the top does not (and no beam connects the bottom to a neighbor),
+    # that single bottom count is the X-head's diagonal arm, making this a stem-up quarter note.
     if up == 0 and down == 1 and not _beam_to_neighbor(no_lines, all_stems, (stem_x, y0, y1), spacing):
         low_head = _x_head_center(no_lines, stem_x, y1, True, spacing)
         if low_head is not None and _x_head_center(no_lines, stem_x, y0, False, spacing) is None:
             return Event(x=float(stem_x), duration=Fraction(1, 4), beams=0, head_y=low_head + top, stem_up=True)
-    # 两头都数到了：粗体的 X 两条斜臂也像符杠。只有一头量得出 X 大小的符头时，符头就在那头，只数另一头。
-    # 下头连着旁边符干的是符杠，符头不会在下头（同上）。
+    # Both ends show beam counts (bold X arms can mimic beams): if only one end measures an X-sized head (and bottom is not beamed to a neighbor), keep only the opposite end's count.
     if up and down:
         low_head = _x_head_center(no_lines, stem_x, y1, True, spacing)
         high_head = _x_head_center(no_lines, stem_x, y0, False, spacing)
@@ -1408,8 +1398,8 @@ def stem_event(
             up, down = (up, 0) if high_head is None else (0, down)
             beams = max(up, down)
     if (up == 0) != (down == 0) and y1 - y0 >= 3.0 * spacing:
-        # 只有一头数到符杠，另一头却什么都没画：数到的那一坨是普通的实心符头（有的软件只在 TAB 上画 X），是四分音符。
-        # 符干不到 3 个线距长的，可能是在画面边上切断了，符杠在外面，不下结论。
+        # Only one end has a beam count while the opposite end is blank: the counted blob is an ordinary solid notehead (software prints X on TAB only), so this is a quarter note.
+        # Skip stems < 3 Sp (may be clipped at the frame edge with a beam outside).
         empty, end, side = (y1, y0, 1) if up else (y0, y1, -1)
         near, wide = int(round(0.7 * spacing)), int(round(1.2 * spacing))
         left = max(0, stem_x - wide)
@@ -1427,7 +1417,7 @@ def stem_event(
     elif down > up:
         head_y, stem_up = float(y0 + top - reach), False
     else:
-        # 没有符杠符尾（四分音符）：X 符头那头，符干两侧的墨比另一头多得多。
+        # No beams/flags (quarter note): the X-head end has much more adjacent ink around the stem than the free end.
         def side_ink(end: int) -> int:
             box = ink[max(0, end - int(spacing)) : end + int(spacing), max(0, stem_x - int(1.2 * spacing)) : stem_x + int(1.2 * spacing) + 1].copy()
             box[:, max(0, int(1.2 * spacing) - 1) : int(1.2 * spacing) + 2] = False
@@ -1438,7 +1428,7 @@ def stem_event(
         elif high > 2 * low and high >= 0.5 * spacing * spacing:
             head_y, stem_up = float(y0 + top - reach), False
         else:
-            # 细笔画的 X 墨不够多：墨多的那头恰好量得出 X 大小的符头、另一头量不出，符头就在那头。
+            # Thin-stroke X-heads have less total ink: if the darker end measures an X-sized head and the other does not, place the head there.
             low_head = _x_head_center(no_lines, stem_x, y1, True, spacing)
             high_head = _x_head_center(no_lines, stem_x, y0, False, spacing)
             head_y, stem_up = None, None
@@ -1447,7 +1437,7 @@ def stem_event(
             elif not beams and high > low and high_head is not None and low_head is None:
                 head_y, stem_up = high_head + top, False
     if stem_up is not None:
-        # 符干常顺着 X 的一条斜臂多走一截，"末端 + 半个线距"会偏低（偏高）小半格：能量到 X 本身就用它上下两端的中点。
+        # Stems often trace partway into an X arm, biasing `end +- 0.5 Sp`; prefer the directly measured X midpoint when available.
         measured = _x_head_center(no_lines, stem_x, y1 if stem_up else y0, stem_up, spacing)
         if measured is not None:
             head_y = measured + top
@@ -1455,9 +1445,9 @@ def stem_event(
 
 
 def _past_beam_gap(ink: np.ndarray, x: int, end: int, step: int, spacing: float) -> int:
-    """符干在两道符杠中间的白缝里淡掉一两行时，找到的末端停在里面那道上：末端里外两边都是符杠（左右各 0.35 个线距
-    那两列至少一列是 0.3～0.7 个线距厚的墨）、中间只隔 0.35 个线距以内，就移到外面那道的外沿。step：1 往下，-1 往上。"""
-    # 符干常落在两列像素之间，各淡一半：左右各看一列。
+    """When a stem fades for 1–2 rows in the white gap between two beams so `end` stops at the inner beam,
+    advance `end` to the outer edge of the outer beam if beam-thick ink (0.3–0.7 Sp) exists on both sides within 0.35 Sp. `step`: +1 downward, -1 upward."""
+    # Stems often straddle two pixel columns at half intensity: check +-1 column.
     near = max(1, int(0.15 * spacing)) + 1
     gap_rows = slice(end, end + near) if step > 0 else slice(max(0, end - near), end)
     if not ink[gap_rows, max(0, x - 1) : x + 2].any():
@@ -1479,7 +1469,7 @@ def _past_beam_gap(ink: np.ndarray, x: int, end: int, step: int, spacing: float)
 
 
 def _beam_to_neighbor(no_lines: np.ndarray, stems: list[tuple[int, int, int]], stem: tuple[int, int, int], spacing: float) -> bool:
-    """符干下头和旁边（8 个线距内）另一根符干的下头之间，几乎每一列都有墨贴着两端连线：一道符杠把它们连着。"""
+    """Return True if the bottom of `stem` connects to the bottom of a nearby stem (within 8 Sp) via ink along >= 85% of intervening columns."""
     x, _, end = stem
     pad = max(1, int(round(0.4 * spacing)))
     for other_x, _, other_end in stems:
@@ -1498,7 +1488,7 @@ def _beam_to_neighbor(no_lines: np.ndarray, stems: list[tuple[int, int, int]], s
 
 
 def _beside_stem(ink: np.ndarray, x: float, y: float, spacing: float) -> bool:
-    """(x, y) 这个符头左右一个线距内有没有符干：从它往上或往下、两个线距长的竖笔。"""
+    """Return True if a vertical stem (>= 2 Sp long) exists within +-1 Sp horizontally of `(x, y)`."""
     patch = ink[max(0, int(y - 3.0 * spacing)) : int(y + 3.0 * spacing), max(0, int(x - spacing)) : int(x + spacing) + 1]
     return any(_longest_true_run(column) >= 2.0 * spacing for column in patch.T)
 
@@ -1509,10 +1499,10 @@ def whole_event(
     x: float,
     limit: tuple[float, float] | None = None,
 ) -> Event | None:
-    """TAB 上有音、同一位置也没有符干时，找没有符干的空心椭圆：全音符（闷音的全音符是没有符干的 X）。
+    """Fallback when TAB has a note with no detected stem: search for a stemless hollow oval whole note (or stemless X for a dead whole note).
 
-    全音符两侧粗、中间有洞，谱线常从洞里穿过，按洞找不到；和 _hollow_heads_on_stems 一样按椭圆环量。
-    实心符头环里是满的，只有 0.6~0.7 分。
+    Staff lines passing through a whole note break closed-hole detection, so we score an elliptical ring like `_hollow_heads_on_stems`
+    (solid noteheads have filled interiors and score only ~0.6–0.7).
     """
     spacing = staff.spacing
     top = int(max(0, staff.top - 4.0 * spacing))
@@ -1524,28 +1514,28 @@ def whole_event(
         return None
     ink = (255 - image[top:bottom]) >= 110
     if any(not hollow and abs(head_x - x) <= 0.5 * spacing for head_x, _y, hollow in _noteheads(ink, spacing, 0, ink.shape[1])):
-        # 这儿有个实心符头：符干太虚没找到，不是全音符。
+        # Solid notehead present (stem was simply too faint): not a whole note.
         return None
-    # 环里只算接近纯黑的墨：谱带压在视频画面上时，全音符的空心里透出来的是中灰的背景，符头本身是黑的。
+    # Sample interior darkness at a near-black threshold: video overlays show mid-gray background through a hollow whole note while the notehead ring is black.
     black = (255 - image[top:bottom]) >= 170
     lines = [line - top for line in staff.lines]
-    # 谱线发虚时上下两道粗谱线夹着一截竖笔也像个环：先把谱线去掉。
+    # Remove fuzzy staff lines so two thick lines plus a vertical stroke do not mimic a ring.
     ink = _without_soft_lines(ink, (255 - image[top:bottom]).astype(np.int16), lines, spacing)
     grown = cv2.dilate(ink.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
     line_rows = _line_rows(ink.shape[0], lines, spacing)
     best: tuple[float, float, float] | None = None
-    # 符头中心落在线上或间里：每半个线距一档，上下各留三条加线。TAB 数字和符头可能错开大半个线距。
+    # Notehead centers sit on lines or spaces (0.5 Sp steps, covering 3 ledger lines above/below); TAB frets can offset horizontally by > 0.5 Sp.
     for step in range(-7, 16):
         cy = staff.top + 0.5 * step * spacing - top
         for dx in np.arange(-0.9, 0.91, 0.1):
             score = _ring_score(ink, grown, line_rows, x + dx * spacing, cy, spacing, black, floor=0.85)
             if score is None or (best is not None and score <= best[0]):
                 continue
-            # 离谱两条半加线以外的，加线要一条不缺（谱上方的字母、小圈也像个环），旁边也没有符干（顶在图边上、切掉一截的符头）。
+            # Beyond 2.5 ledger lines, require complete ledger lines (rejecting text/circles above the staff) and no nearby stem (rejecting cropped stemmed heads).
             if -5 < step < 13 or _ledgered(ink, (x + dx * spacing, cy, True), lines, spacing) and not _beside_stem(ink, x + dx * spacing, cy, spacing):
                 best = (score, x + dx * spacing, cy)
     if best is None or best[0] < 0.85:
-        # 没有符干的 X（TAB 上是 ⊗）：闷音的全音符。这种 X 笔画细，画得淡；深浅两个门槛下都是 X 才算，不然是背景里的纹路。
+        # Stemless X (circled X on TAB): dead whole note. Thin and faint, so require matching X-shape at both low and medium darkness thresholds to reject background texture.
         faint = [(255 - image[top:bottom]) >= level for level in (45, 75)]
         for step in range(-6, 15):
             cy = staff.top + 0.5 * step * spacing - top
@@ -1566,10 +1556,9 @@ def dashed_stem_event(
     x: float,
     limit: tuple[float, float] | None = None,
 ) -> Event | None:
-    """符干、全音符都没找到时，看是不是虚线符干（覆盖层里另一声部的音常这样画）。
+    """Fallback when neither a stem nor a whole note was found: check for a dashed stem (commonly used for secondary voices in overlays).
 
-    只把 x 左右 1.2 个线距内的列、去掉谱线后竖着闭合（补上不到 0.8 个线距的缺口；带着谱线闭合会把线和旁边的墨连成一片），
-    补出来的墨加回原图，再按 stem_event 找一次。
+    Within +-1.2 Sp of `x`, remove staff lines, vertically close gaps up to 0.8 Sp, composite the bridged ink back into the image, and re-run `stem_event`.
     """
     spacing = staff.spacing
     pad = int(round(1.2 * spacing))
@@ -1586,9 +1575,9 @@ def dashed_stem_event(
 
 
 def has_accidental(image: np.ndarray, staff: Staff5, x: float, y: float) -> bool:
-    """符头（中心 x、y）左边紧挨着有没有临时升降号：抹掉谱线后，中心在符头左边 1~2.2 个线距、上下和符头对齐的一块，
-    高 1.4~3.2 个线距、宽 0.4~1.2 个线距。休止符、别的音的符头和符干不和它一样高，或者宽窄不对。
-    竖笔细得发灰没过门槛时，剩下两道粗横笔：左右对齐、一上一下隔着符头中心。"""
+    """Check whether an accidental sits immediately left of notehead `(x, y)`:
+    after removing staff lines, look for a component centered 1.0–2.2 Sp left of `x` aligned with `y`, 1.4–3.2 Sp tall and 0.4–1.2 Sp wide.
+    When faint vertical strokes fall below threshold, also accept a vertically aligned pair of thick crossbars straddling `y`."""
     spacing = staff.spacing
     x0, x1 = max(0, int(x - 3.0 * spacing)), max(0, int(x - 0.45 * spacing))
     y0, y1 = max(0, int(y - 2.5 * spacing)), int(y + 2.5 * spacing)
@@ -1615,7 +1604,7 @@ def has_accidental(image: np.ndarray, staff: Staff5, x: float, y: float) -> bool
 
 
 def fermatas(image: np.ndarray, staff: Staff5, bars: tuple[int, int]) -> list[float]:
-    """五线谱上方的延长记号：一道拱形（宽 1.5~2.8、高 0.8~1.6 个线距、里面是空的）底下正中一个小圆点。返回横坐标。"""
+    """Detect fermatas above the staff: a hollow arch (1.5–2.8 Sp wide, 0.8–1.6 Sp tall) with a small round dot centered beneath it. Returns x-coordinates."""
     spacing = staff.spacing
     y0 = max(0, int(staff.top - 3.0 * spacing))
     y1 = max(y0, int(staff.top - 0.1 * spacing))

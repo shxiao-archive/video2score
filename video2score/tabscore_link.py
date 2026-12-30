@@ -1,6 +1,6 @@
-"""把五线谱的音和 TAB 的品位配成对，再把弧线、滑音、推弦、颤音归到具体的音上，并跨小节连起来。
+"""Pair standard-notation rhythmic events with TAB frets, assign arcs, slides, bends, and vibrato to specific notes, and link markings across barlines.
 
-由 tabscore 再导出。
+Re-exported by tabscore.
 """
 
 from __future__ import annotations
@@ -15,8 +15,8 @@ from video2score.tabscore_model import ScoreMeasure, ScoreNote
 
 
 def _link_bends(measures: list[ScoreMeasure]) -> None:
-    """推弦归到箭头前面最近的那个音；箭头在这一格里所有音之前（弯线从上一小节跨过来）就归上一小节最后一个音。
-    带括号的延音只是推弦那个音延下来的，顺着延音线往前找到真正弹的那个音。"""
+    """Attach each bend arrow to the nearest preceding note (or the last note of the previous measure if the arrow precedes all notes in this bar, i.e., a bend curve crossing the barline).
+    Walk back through tied parenthesized continuations to reach the actually plucked note."""
     from video2score.refxml import bend_amount
 
     sounding = [(index, note) for index, measure in enumerate(measures) for note in measure.notes if not note.rest and not note.grace and note.frets]
@@ -33,8 +33,8 @@ def _link_bends(measures: list[ScoreMeasure]) -> None:
             while position > 0 and sounding[position][1].tie_from_previous:
                 position -= 1
             sounding[position][1].marks.add(f"bend-{bend_amount(str(amount))}")
-            # 推弦那道弯线从音的右边伸出去，常被当成滑出、跨小节的连奏滑音：推弦的音和延下来的括号音上的这些去掉，
-            # 后面那个音的滑音终点也去掉。
+            # The bend curve extending right of the note is often misread as a slide-out or cross-bar legato slide:
+            # strip those marks from the bent note and its tied continuations, plus any slide-stop on the following note.
             end = position
             while end + 1 < len(sounding) and sounding[end + 1][1].tie_from_previous:
                 end += 1
@@ -45,7 +45,7 @@ def _link_bends(measures: list[ScoreMeasure]) -> None:
 
 
 def _link_vibrato(measures: list[ScoreMeasure]) -> None:
-    """GP 导出揉弦是一段波浪线：揉弦的音写 start，下一个发声的音写 stop（可以跨小节）。"""
+    """Pair vibrato marks as GP exports wavy lines: start on the vibrato note, stop on the next sounding note (may cross barlines)."""
     pending: ScoreNote | None = None
     for measure in measures:
         for note in measure.notes:
@@ -64,9 +64,9 @@ _PAIRS = (("slide-start", "slide-stop", "滑音"), ("slur-start", "slur-stop", "
 
 
 def _repair_pairs(measures: list[ScoreMeasure]) -> None:
-    """导出前最后一道：成对的记号缺了另一头，去掉孤立的那一头并记进 issues；不改音高、品位、时值。
-    按拍号修正、抄单小节反复、展开多小节休止、去掉结尾延音小节都可能拆散前面配好的对。
-    延音只连紧挨着的两个音（中间隔了休止就断）：同弦同品、只缺一头的补上，否则两头都去掉。"""
+    """Final pre-export integrity pass: drop orphaned endpoints of paired notations and log them to issues; never alters pitches, frets, or durations.
+    Earlier passes (meter repair, simile copying, multirest expansion, held-tail trimming) can break previously paired marks.
+    Ties connect only immediately adjacent notes (rests break them): fill a missing start if string/fret match, otherwise clear both ends."""
     previous: ScoreNote | None = None
     owner: ScoreMeasure | None = None
     opened: dict[str, tuple[ScoreMeasure, ScoreNote]] = {}
@@ -77,7 +77,7 @@ def _repair_pairs(measures: list[ScoreMeasure]) -> None:
             started = previous is not None and not previous.rest and bool(previous.frets) and previous.tie_to_next
             same = sounding and previous is not None and not previous.rest and {(f.string, f.fret) for f in previous.frets} == {(f.string, f.fret) for f in note.frets}
             if sounding and note.tie_from_previous:
-                # 终点是图上看到的（带括号、没印数字）；起点是推出来的：同弦同品就补起点，否则两头都去掉。
+                # Tie stops are observed directly on the image (parenthesized or omitted digit), while starts are inferred: fill a missing start on matching string/fret, else clear both.
                 if same and not started:
                     previous.tie_to_next = True
                     owner.issues.append("延音起点缺了，按后一个音同弦同品补上")
@@ -99,7 +99,7 @@ def _repair_pairs(measures: list[ScoreMeasure]) -> None:
                             where.issues.append(f"{name}只有起点，去掉了")
                         opened[start] = (measure, note)
             if note.tuplet_mark in ("stop", "start") and (note.tuplet_mark == "stop") == (bracket is None):
-                # 连音括号不跨小节：没起就收、没收又起的，去掉孤立的那一头（时值照旧按连音算）。
+                # Tuplet brackets never cross barlines: drop any unmatched start or stop (while keeping the tuplet duration ratio).
                 (note if bracket is None else bracket).tuplet_mark = None
                 measure.issues.append("连音括号只有一头，去掉了")
             if note.tuplet_mark == "start":
@@ -111,13 +111,13 @@ def _repair_pairs(measures: list[ScoreMeasure]) -> None:
             bracket.tuplet_mark = None
             measure.issues.append("连音括号只有一头，去掉了")
         if (measure.rests_after or measure is measures[-1]) and previous is not None and not previous.rest and previous.tie_to_next:
-            # 后面是多小节休止（写成几个休止小节）或整首结束：延音到这里断开。
+            # Followed by a multi-measure rest or end of score: break the outgoing tie here.
             previous.tie_to_next = False
             owner.issues.append("延音起点后面没有音了，去掉了延音")
         if measure.rests_after:
             previous = None
     for start, _stop, name in _PAIRS:
-        # 揉弦在 _link_vibrato 里已配好终点，还开着只能是全曲最后一个音：照留，GP 只认起点。
+        # Vibrato stops were already paired in _link_vibrato; an unclosed vibrato can only be on the final note of the piece—keep it, as GP only requires start.
         if start in opened and start != "vibrato-start":
             where, note = opened[start]
             note.marks.discard(start)
@@ -125,9 +125,9 @@ def _repair_pairs(measures: list[ScoreMeasure]) -> None:
 
 
 def _score_note(event: Event, frets: list[FretNote]) -> ScoreNote:
-    """节奏事件 → 音符。不是休止、又没有品位的是延音的后半个音，品位等 _link_ties 从前一个音抄过来。"""
+    """Convert a rhythmic Event + frets into a ScoreNote. Non-rest events without frets are treated as tied continuations whose frets are copied later in _link_ties."""
     if event.hollow and frets and all(fret.dead for fret in frets):
-        # 闷音的 X 形符头不会是空心的（二分）：X 的两条斜臂被当成了空心环。按符杠数重新定时值。
+        # An X dead-notehead is never a hollow half note: the two crossing strokes were misread as an open ring; recompute duration from beam count.
         base = BASE.get(min(event.beams, 3), Fraction(1, 4))
         event = replace(event, hollow=False, duration=base * (Fraction(3, 2) if event.dots == 1 else Fraction(7, 4) if event.dots >= 2 else 1))
     note = ScoreNote(
@@ -152,16 +152,16 @@ def _score_note(event: Event, frets: list[FretNote]) -> ScoreNote:
 
 
 def _link_slides(measures: list[ScoreMeasure]) -> None:
-    """TAB 上的滑音斜线变成技巧标记。
+    """Convert TAB slide slashes into playing-technique marks.
 
-    - 两个音之间的斜线上还有弧线：连奏滑音（slide 加 slur）；
-    - 两个音之间只有斜线：离前一个音近是前一个音滑出（"/" doit、"\\" falloff），离后一个音近是后一个音滑入（"/" scoop、"\\" plop）；
-    - 后面没有音：滑出；一组开头的斜线：滑入。
+    - Slash between two notes accompanied by an arc or "sl.": legato slide (slide + optional slur);
+    - Bare slash between two notes: closer to the first note -> slide-out ("/" doit, "\\" falloff); closer to the second -> slide-in ("/" scoop, "\\" plop);
+    - No following note -> slide-out; leading slash before a note -> slide-in.
     """
     notes = [note for measure in measures for note in measure.notes if not note.rest and note.frets]
     for index, note in enumerate(notes):
         for fret in note.frets:
-            # 前一个音滑过来的斜线，靠近后一个数字的那半截会另外认成滑入：同一道斜线，只算一次。
+            # The right half of an incoming slide slash near the destination digit can also be detected as slide_in; count it only once.
             if fret.slide_in and "slide-stop" not in note.marks:
                 note.marks.add("scoop" if fret.slide_in == "/" else "plop")
             if not fret.slide:
@@ -169,10 +169,10 @@ def _link_slides(measures: list[ScoreMeasure]) -> None:
             arc = fret.slur_next or fret.arc == "start"
             legato = arc or fret.legato
             if fret.slide_next or legato:
-                # 连奏滑音可以跨小节线（"sl." 印在斜线上方，后一个音在下一小节开头）。
+                # Legato slides may cross barlines ("sl." printed above the slash with the destination note starting the next bar).
                 following = next((later for later in notes[index + 1 : index + 3] if any(item.string == fret.string for item in later.frets)), None)
                 if following is not None and legato:
-                    # 连奏滑音写两音之间的滑音；数字下面另画了弧线的再写连线。
+                    # Emit paired slide for legato slide; also emit slur if an arc is drawn under/over the digits.
                     note.marks.add("slide-start")
                     following.marks.add("slide-stop")
                     if arc:
@@ -180,10 +180,10 @@ def _link_slides(measures: list[ScoreMeasure]) -> None:
                         following.marks.add("slur-stop")
                     continue
                 if following is not None and fret.slide_x is not None:
-                    # 只有一道斜线：五线谱上看得出归谁就按五线谱（滑出画在前一个符头那儿，滑入画在后一个符头那儿）；
-                    # 看不出时，离前一个音近是它滑出，离后一个音近是后一个音滑入。
+                    # Bare slash between two notes: follow staff ownership if known (slide-out sits by the first notehead, slide-in by the second);
+                    # otherwise judge by horizontal proximity on TAB.
                     target = next(item for item in following.frets if item.string == fret.string)
-                    # 五线谱上找不到斜笔时看 TAB 上斜线离谁近；滑出比滑入常见得多，离后一个数字近一倍才算滑入。
+                    # When no staff slash is found, compare TAB gap; slide-outs are much more common, so require the slash to be twice as close to the next digit for slide-in.
                     if note.slide_owner == "in" or (note.slide_owner is None and 2 * (target.left - fret.slide_x) < fret.slide_x - fret.right):
                         following.marks.add("scoop" if fret.slide == "/" else "plop")
                         continue
@@ -191,9 +191,10 @@ def _link_slides(measures: list[ScoreMeasure]) -> None:
 
 
 def _link_across_bars(measures: list[ScoreMeasure]) -> None:
-    """跨过小节线的弧线，两格各看得到靠着音的一截。带 "sl." 的滑音两头都有：连奏滑音另画了弧线。
-    MuseScore 的延音跨小节后照样印数字（GP 印成带括号的）：小节最后一个音的弧线往右伸出去，
-    下一小节头一个音左边有弧线伸进来（或前一道弧线认得全、一直到小节线），两个音同弦同品，才算延音。"""
+    """Link arcs that cross barlines, where each bar sees only the half adjoining its note.
+    For "sl." slides with outgoing + incoming stubs, mark a legato slur. For MuseScore-style cross-bar ties that still print
+    the destination digit (unlike GP's parenthesized digits), treat matching string/fret notes as tied when an arc reaches the
+    barline or stubs appear on both sides."""
     for measure, following in zip(measures, measures[1:]):
         if not measure.notes or not following.notes:
             continue
@@ -210,22 +211,22 @@ def _link_across_bars(measures: list[ScoreMeasure]) -> None:
 
 
 def _clear_tied(first: ScoreNote, second: ScoreNote) -> None:
-    """定成延音以后，两个音之间的弧线用掉了；这道弧线的半截被看成斜线的，滑音也去掉。"""
+    """Once two notes are linked as a tie, consume the intervening arc and clear any slide flags misread from half of that arc."""
     first.frets = [replace(fret, arc=None, arc_next=False, slur_next=False, slide=None, slide_next=False, slide_x=None, legato=False) for fret in first.frets]
     second.frets = [replace(fret, arc=None if fret.arc == "stop" else fret.arc, slide_in=None) for fret in second.frets]
 
 
 def _link_arcs(measures: list[ScoreMeasure]) -> None:
-    """TAB 数字上搭着的弧线变成击弦、勾弦：从弧线起头的音，沿同一根弦往后走到弧线收尾的音（最多 4 个音）；
-    每两个相邻的音，后一个品位高是击弦（hammer-on），低是勾弦（pull-off）。没找到收尾的，只连到下一个音。"""
+    """Convert arcs spanning TAB digits into hammer-ons and pull-offs: walk from an arc's start note along the same string
+    to its stop note (up to 4 notes); ascending fret -> hammer-on, descending fret -> pull-off. If no stop is found, link only to the next note."""
     notes = [note for measure in measures for note in measure.notes if not note.rest and note.frets]
     for index, note in enumerate(notes):
         start = next((fret for fret in note.frets if fret.arc == "start"), None)
         if start is None:
-            # 分开画的弧线：只连到同一根弦上的下一个音。
+            # Separate per-pair arc: link only to the next note on the same string.
             linked = next((fret for fret in note.frets if fret.arc_next), None)
             if linked is not None and ({"hammer", "pull", "slide-start"} & note.marks):
-                # 已经在一串击勾弦（或滑音）里了：同一道弧线，不另起一段。
+                # Already part of a hammer/pull chain or slide: same arc, do not open a duplicate slur.
                 continue
             following = next((later for later in notes[index + 1 : index + 3] if linked and any(item.string == linked.string for item in later.frets)), None)
             if linked is not None and following is not None:
@@ -252,7 +253,7 @@ def _link_arcs(measures: list[ScoreMeasure]) -> None:
         for first, second in zip(chain, chain[1:]):
             a = next(item for item in first.frets if item.string == start.string)
             b = next(item for item in second.frets if item.string == start.string)
-            # 弧线下面是滑音（斜线连着）的两个音，交给 _link_slides 写成连奏滑音。
+            # Pairs connected by a slide slash under the arc are handled as legato slides in _link_slides.
             if a.fret == b.fret or a.slide_next:
                 continue
             kind = "hammer" if b.fret > a.fret else "pull"
@@ -261,8 +262,8 @@ def _link_arcs(measures: list[ScoreMeasure]) -> None:
 
 
 def _link_filled(measures: list[ScoreMeasure], filled: list[ScoreNote]) -> None:
-    """按五线谱符头补出来的音，配滑音、弧线时还是占位休止，被跳过了：补好以后和紧挨着的前一个音接上（要在同一根弦上）。
-    前一个音的滑音（连着它的连线）终点落到了再后面的音上，挪回补的音；前一个音的弧线没找到收尾的，接成击弦、勾弦。"""
+    """Reconnect notes filled from staff noteheads to their immediate predecessor on the same string (they were still placeholder rests during slide/arc linking).
+    If the previous note's slide/slur stop overshot onto a later note, pull it back to the filled note; if its arc was unclosed, form a hammer-on or pull-off."""
     notes = [note for measure in measures for note in measure.notes if not note.rest and note.frets]
     for index, note in enumerate(notes[1:], start=1):
         if not any(note is item for item in filled):
@@ -284,7 +285,7 @@ def _link_filled(measures: list[ScoreMeasure], filled: list[ScoreNote]) -> None:
 
 
 def _merge_slurs(measures: list[ScoreMeasure]) -> None:
-    """一道弧线跨几个音（装饰音 → 击弦 → 勾弦）：中间的音既收一段又起一段时，合成一段连线。"""
+    """Merge adjacent slurs across a multi-note chain (e.g., grace -> hammer-on -> pull-off): when an interior note carries both slur-stop and slur-start, remove both to form one continuous slur."""
     for measure in measures:
         for note in measure.notes:
             if {"slur-start", "slur-stop"} <= note.marks:
@@ -292,14 +293,14 @@ def _merge_slurs(measures: list[ScoreMeasure]) -> None:
 
 
 def _link_ties(measures: list[ScoreMeasure]) -> None:
-    """延音：后半个音没写品位的抄前一个音的；前一个音记上"延到下一个"。可以跨小节。"""
+    """Link tied notes across beats and barlines: copy frets from the preceding note when omitted on the tied continuation, and set tie_to_next on the origin."""
     previous: ScoreNote | None = None
-    hidden = 0  # 后半个音带括号、或者不印数字的延音
-    printed: list[tuple[ScoreNote, ScoreNote]] = []  # 后半个音照样印着数字的
+    hidden = 0  # Ties where the second note is parenthesized or omits TAB digits
+    printed: list[tuple[ScoreNote, ScoreNote]] = []  # Ties where the second note still prints its TAB digits
     for measure in measures:
         for note in measure.notes:
             if note.grace:
-                # 装饰音后面紧跟带括号的同一个音：括号音是从装饰音延下来的（GP 画成装饰音连到主音的延音线）。
+                # A grace note followed immediately by the same note in parentheses: the parenthesized note ties from the grace note (GP style).
                 previous = note
                 continue
             if previous is not None and previous.grace and note.tie_from_previous:
@@ -319,10 +320,10 @@ def _link_ties(measures: list[ScoreMeasure]) -> None:
                         note.rest = True
                         note.placeholder = True
                         measure.issues.append("有音、TAB 没读到，先用休止占位")
-                        # 占位休止多半是多认出的符头（按拍号修正时会去掉）：不打断前后的延音线。
+                        # Placeholder rests are usually false-positive noteheads (dropped during meter repair): do not break surrounding tie tracking.
                         continue
                 elif not note.frets and note.tie_arc is False:
-                    # 五线谱上两个音之间看得到、却没有延音弧线：是同一个音再弹一次，TAB 上的数字没读出来。
+                    # Region between the two staff noteheads is clear and shows no tie arc: re-attacked same note whose TAB digit was missed.
                     note.tie_from_previous = False
                     note.frets = [
                         replace(fret, paren=False, slide=None, slide_next=False, slide_in=None, slide_x=None, arc=None, arc_next=False, slur_next=False, legato=False)
@@ -331,25 +332,25 @@ def _link_ties(measures: list[ScoreMeasure]) -> None:
                     measure.issues.append("TAB 没读到、五线谱上没有延音弧线：按前一个音补成重复音")
                 else:
                     if not note.frets:
-                        # TAB 上没印数字的延音：前一个音后面的斜线、弧线是前一个音的，不抄过来。
+                        # Tied note with omitted TAB digits: do not copy outgoing slides/arcs belonging to the previous note.
                         note.frets = [
                             replace(fret, paren=True, slide=None, slide_next=False, slide_in=None, slide_x=None, arc=None, arc_next=False, slur_next=False, legato=False)
                             for fret in previous.frets
                         ]
                     elif not {(f.string, f.fret) for f in note.frets if f.paren} <= {(f.string, f.fret) for f in previous.frets}:
-                        # 括号音该和前一个音同弦同品：对不上多半是数字或括号认错了。不接延音，品位照读到的写，留给人核对。
+                        # Parenthesized notes should match the previous string/fret: a mismatch usually means a misread digit or parenthesis; keep the read fret untied for review.
                         note.tie_from_previous = False
                         measure.issues.append("带括号的音和前一个音不在同一弦同一品：没接延音，请核对")
                     previous.tie_to_next = note.tie_from_previous
                     hidden += note.tie_from_previous
             elif previous is not None and not previous.grace and (note.tie_arc or (note.tie_arc is None and len(note.frets) > 1)) and len(previous.frets) == len(note.frets):
-                # 有的软件延音的后半个音在 TAB 上照样印数字：同弦同品、五线谱和 TAB 上两个音之间都画着弧线，就是延音，不是再弹一次。
-                # 和弦几个符头不一定量到同一个，五线谱上没比成（None）时，TAB 上每根弦都有弧线也算。
+                # Some notation software still prints TAB digits on tied continuations: matching string/fret with arcs on both staff and TAB indicates a tie, not a re-attack.
+                # For chords where staff_y may refer to different noteheads (tie_arc is None), arcs on every TAB string also qualify.
                 pairs = list(zip(previous.frets, note.frets))
                 if all((a.string, a.fret, a.dead, b.dead) == (b.string, b.fret, False, False) and (a.arc_next or (a.arc, b.arc) == ("start", "stop")) for a, b in pairs):
                     printed.append((previous, note))
             previous = note
-    # 一份谱里延音只有一种画法：大多不印数字的谱里，两个数字都印着、中间一道弧线的是连奏，后一个音照样弹。
+    # A score uses one consistent tie convention: in scores that mostly hide tied digits, two printed digits joined by an arc are slurred re-attacks rather than ties.
     if len(printed) >= hidden:
         for first, second in printed:
             second.tie_from_previous = first.tie_to_next = True
@@ -357,7 +358,7 @@ def _link_ties(measures: list[ScoreMeasure]) -> None:
 
 
 def _x_frets(event: Event, frets: list[FretNote]) -> list[FretNote]:
-    """五线谱上画 X 形符头、TAB 上照样印品位数字的闷音：品位留着，记成闷音。和弦分不清是哪个音，不管。"""
+    """Dead note drawn with an X notehead on the staff while still printing a fret digit on TAB: keep the fret and mark dead=True (single notes only; chords are ambiguous)."""
     return [replace(fret, dead=True) for fret in frets] if event.x_head and len(frets) == 1 else frets
 
 
@@ -370,14 +371,14 @@ def _pair(
     reserve: list[FretNote] | None = None,
     link=None,
 ) -> tuple[list[ScoreNote], list[str]]:
-    """节奏事件按横坐标配上 TAB 发声组。
+    """Pair rhythmic events with TAB onset groups by horizontal coordinate.
 
-    五线谱上有音、TAB 上没有数字的：GP 常把延音的后半个音在 TAB 上省掉。先当作延音，
-    等 _link_ties 看它和前一个音的符头是不是一样高，不一样高才改回休止占位。
+    When a staff note has no matching TAB digit, GP commonly omits tied continuations on TAB; treat it as a tie
+    provisionally, and let _link_ties revert it to a placeholder rest if its notehead height differs from the previous note.
     """
     issues: list[str] = []
-    # TAB 上小一号的数字是装饰音：不占时值，五线谱上它那个小符头也不算一个节奏事件。
-    # 装饰音总是紧挨在后面一个正常大小的音前面（3 个线距以内）；后面没有音的小号数字是被遮了一截的普通数字。
+    # Smaller TAB digits denote grace notes: zero rhythmic duration, and their small staff notehead is not a rhythmic event.
+    # Grace notes always immediately precede a normal-sized note (within 3 staff spaces); isolated small digits with no following note are clipped normal digits.
     def leads(group: Onset) -> bool:
         return any(0 < other.x - group.x <= 3.0 * spacing and not all(note.small for note in other.notes) for other in groups)
 
@@ -394,7 +395,7 @@ def _pair(
         placed.append((group.x, ScoreNote(Fraction(0), frets=list(group.notes), kind="eighth", grace=True)))
     for event in events:
         if event.rest:
-            # TAB 上同一位置有音（装饰音的小符头、被认成休止的符尾）就不是休止。
+            # If TAB has a note at the same x (e.g., grace notehead or flag misread as a rest), it is not a rest.
             if any(abs(group.x - event.x) <= 0.8 * spacing for group in groups):
                 continue
             placed.append((event.x, _score_note(event, [])))
@@ -417,14 +418,14 @@ def _pair(
             and find_stem is not None
             and event.head_y is not None
         ):
-            # TAB 上是闷音 X，五线谱上却认出一个实心符头：多半是符杠末端那一坨被当成了符头（X 符头本身常认不出来）。
-            # 按 X 的符干重新量一遍，符头位置差出一个半线距以上就信符干。
+            # TAB shows dead-note X, yet the staff detected a solid notehead: often a beam end misread as a notehead (X heads are frequently missed).
+            # Re-measure via the stem at X; if head_y shifts by >1.5 staff spaces, trust the stem-based reading.
             alt = find_stem(match.x)
             if alt is not None and alt.head_y is not None and abs(alt.head_y - event.head_y) > 1.5 * spacing:
                 event = alt
         note = _score_note(event, _x_frets(event, frets_found))
         if 0 < len(frets_found) < event.heads:
-            # 和弦里延下来的那几个音 TAB 上常不印：说不准印着的是哪个符头，不拿高度去对音高，照实说少写了。
+            # Tied voices inside a chord are often omitted on TAB: we cannot tell which staff notehead corresponds to the printed digits, so skip staff_y matching and flag the omission.
             issues.append(f"五线谱符头和 TAB 品位对不上：和弦有 {event.heads} 个符头、TAB 只印了 {len(frets_found)} 个数字，少写了音（多半是延下来的），请核对")
         elif staff is not None and event.head_y is not None:
             note.staff_y = (event.head_y - staff.top) / staff.spacing
@@ -433,7 +434,7 @@ def _pair(
         placed.append((event.x, note))
         sources.append((event, note))
     added: list[tuple[Event, ScoreNote]] = []
-    # 粗体的 X 常只有一帧读得够有把握，过不了投票：五线谱上同一位置的符干也接着 X 形符头，就是闷音。
+    # Bold X dead notes sometimes pass threshold in only one frame and miss voting: recover them if the staff stem at the same x also carries an X notehead.
     for stray in sorted((note for note in reserve or [] if note.dead), key=lambda note: -note.score):
         if any(abs(x - stray.x) <= 0.8 * spacing for x in [x for x, _note in placed] + [group.x for group in remaining]):
             continue
@@ -441,11 +442,10 @@ def _pair(
         if found is not None and found.x_head:
             remaining.append(Onset(x=stray.x, notes=[replace(stray, slide=None, slide_next=False, slide_in=None, slide_x=None, arc=None, arc_next=False, slur_next=False, legato=False)]))
     for group in remaining:
-        # 五线谱上没认出符头（X 形闷音符头、被背景盖住）：同一位置有符干就按符干补上这个音；
-        # 没有符干的，看是不是全音符。
+        # Staff notehead was missed (X dead-notehead or background occlusion): recover from a stem at the same x, or fall back to whole-note detection.
         found = find_stem(group.x) if find_stem is not None else None
         if found is not None and not found.duration:
-            # 数字没看出小一号（宽的 4、粘着一截弦线），五线谱上的符头是小一号的：也是装饰音。后面没有音的照样按符尾算。
+            # Digit did not look small (e.g., wide '4' or merged string stroke), yet staff shows a small grace notehead: treat as grace if followed by a note, else fall back to beam duration.
             if leads(group):
                 placed.append((group.x, ScoreNote(Fraction(0), frets=list(group.notes), kind="eighth", grace=True)))
                 continue
@@ -469,9 +469,10 @@ def _pair(
 
 
 def _slide_owners(image: np.ndarray, staff, notes: list[ScoreNote]) -> None:
-    """TAB 上两个音之间的一道斜线，GP 画滑出（前一个音）和滑入（后一个音）都一样；五线谱上分得开：
-    斜笔的中点和它那个音的符头一样高（粗体字的谱里滑出从符头往外走、滑入走到符头为止，差半个线距），
-    横向离它也总是一样远：滑出的左端在符头中心右边约 1.05 个线距，滑入的右端在符头中心左边约 0.87 个。"""
+    """Resolve whether a TAB slash between two notes belongs to the first (slide-out) or second (slide-in) using the standard staff,
+    where the two are distinguishable: the slash midpoint aligns with its owner's notehead height (offset by 0.5 Sp in bold fonts
+    where slide-out starts at the notehead and slide-in terminates at it) and sits at a consistent horizontal offset (~1.05 Sp right
+    of the first notehead for slide-out; ~0.87 Sp left of the second notehead for slide-in)."""
     spacing = staff.spacing
     ink = (image < 128).astype(np.uint8)
     length = max(9, int(round(1.5 * spacing)))
@@ -479,7 +480,7 @@ def _slide_owners(image: np.ndarray, staff, notes: list[ScoreNote]) -> None:
     tall = max(9, int(round(1.2 * spacing)))
     stems = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, tall)))
     strokes = cv2.subtract(cv2.subtract(ink, lines), stems)
-    # 斜笔被谱线切成上下两截：竖着接回去。
+    # Reconnect diagonal slashes split vertically by staff-line removal.
     strokes = cv2.morphologyEx(strokes, cv2.MORPH_CLOSE, np.ones((5, 1), np.uint8))
     sounding = [note for note in notes if not note.rest and not note.grace and note.frets and note.x is not None and note.staff_y is not None]
     for first, second in zip(sounding, sounding[1:]):
@@ -504,7 +505,7 @@ def _slide_owners(image: np.ndarray, staff, notes: list[ScoreNote]) -> None:
             if xs.size < 4 or np.std(xs) == 0:
                 continue
             slope = float(np.corrcoef(xs, ys)[0, 1])
-            # "/" 往右上（行号变小，相关为负），"\\" 往右下。
+            # "/" slopes up-right (y decreases with x -> negative correlation); "\\" slopes down-right.
             if (fret.slide == "/") != (slope < -0.5) or abs(slope) < 0.5:
                 continue
             if best is None or area > best[0]:
@@ -517,17 +518,17 @@ def _slide_owners(image: np.ndarray, staff, notes: list[ScoreNote]) -> None:
         leaving = min(abs(beyond), abs(beyond - 0.5)) + abs((left - first.x) / spacing - 1.05)
         arriving = min(abs(short), abs(short - 0.5)) + abs((second.x - right) / spacing - 0.87)
         if abs(ay - by) < 0.1 * spacing:
-            # 前后同一个音，高低帮不上忙，两边的间距又差不多时算滑入：滑出去再弹同一个音的谱上基本见不到。
+            # Same pitch on both notes: height cannot disambiguate, so bias slightly toward slide-in when distances are similar (sliding out and re-attacking the exact same pitch is rare).
             arriving -= 0.15
         first.slide_owner = "in" if arriving < leaving else "out"
 
 
 def _tie_arcs(images: list[np.ndarray], staff, notes: list[ScoreNote]) -> None:
-    """同一小节里两个一样高的相邻音之间，五线谱上有没有延音弧线（记在后一个音的 tie_arc 上）。
+    """Detect staff tie arcs between adjacent same-height notes within a measure and record the result on `second.tie_arc`.
 
-    GP 把小节内延音的后半个音在 TAB 上省掉，只在五线谱上画一道弧线；跨小节线的写成括号数字，不用看。
-    弧线在符头上方或下方（两边都看），离符头中心 1.8 个线距以内（有的字体弧线平平地夹在两个符头之间，两头几乎和符头中心一样高）：
-    抹掉谱线、符干、实心符头后，在那条带里找弯的细墨块（借用 TAB 击勾弦的 _arcs），够宽、在两个音中间。几帧里有一帧看到就算。
+    GP omits intra-measure tied continuations on TAB and draws only a staff tie arc (cross-bar ties use parenthesized digits and need no check).
+    Inspect both above and below the noteheads within 1.8 Sp (some fonts draw flat arcs almost level with the notehead centers):
+    after erasing staff lines, stems, and solid noteheads, search for curved thin ink spans (reusing TAB's `_arcs`) that are wide enough and centered between the two notes. Any single frame suffices.
     """
     from video2score.tab import _arcs
 
@@ -539,21 +540,21 @@ def _tie_arcs(images: list[np.ndarray], staff, notes: list[ScoreNote]) -> None:
     strokes_list = []
     loose = []
     for image in images:
-        # 延音线只有一像素粗，抗锯齿后偏灰：门槛放宽一些。谱线发虚的谱上弧线也粗（平均到 0.38 个线距）：用平常的门槛，粗细放宽到 0.4。
+        # Tie arcs can be 1px thick and antialiased gray, so relax the threshold; on soft-lined scores arcs are thicker (~0.38 Sp), so use normal thresholding with stroke limit 0.4.
         black = image <= 145
         crisp = _without_soft_lines(black, 255 - image.astype(np.int16), staff.lines, spacing)
         ink = (image < 170 if crisp is black else crisp).astype(np.uint8)
         stroke = 0.25 if crisp is black else 0.4
         length = max(9, int(round(1.5 * spacing)))
-        # 只抹谱线那几行上的长横线：长延音线的底部也是一段平的长横线，不能一起抹掉。
-        # 谱线只有一两像素粗，只抹线上那一行和上下各一行：贴着谱线走的弧线中段比它粗，还能留下一截。
+        # Erase long horizontal runs only on staff-line rows so the flat bottom of a long tie arc is not wiped out.
+        # Restrict the mask to each staff line +/-1 row so an arc grazing a line still retains a thicker middle segment.
         band = np.zeros_like(ink)
         crossing = np.zeros_like(ink)
         touching = np.zeros_like(ink)
         for line in staff.lines:
             row = int(round(line))
             band[max(0, row - 1) : row + 2] = 1
-            # 谱线上下两行（谱线那三行以外）左右两列内都有墨：弧线斜着穿过谱线的地方，这几列的谱线留着，弧线才不断。
+            # Ink on both sides (outside the 3-row line band) within +/-2 cols marks an arc crossing the staff line: preserve those pixels so the arc stays connected.
             if 2 <= row < ink.shape[0] - 2:
                 above = cv2.dilate(ink[row - 2 : row - 1], np.ones((1, 5), np.uint8))
                 below = cv2.dilate(ink[row + 2 : row + 3], np.ones((1, 5), np.uint8))
@@ -563,10 +564,10 @@ def _tie_arcs(images: list[np.ndarray], staff, notes: list[ScoreNote]) -> None:
         lines = long & (1 - crossing)
         tall = max(9, int(round(1.2 * spacing)))
         stems = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, tall)))
-        # 实心符头也抹掉（再往外扩一像素）：小的延音弧线紧贴着符头，不抹会连成一块。
+        # Also erase solid noteheads (dilated by 1px) so tight tie arcs do not merge with notehead blobs.
         size = max(3, int(round(0.4 * spacing)))
         heads = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size)))
-        # 弧线底部压在谱线上时，弧线加谱线也有半个线距厚，开运算会留下一条扁长块：不到 0.55 个线距高的不是符头，不抹。
+        # When an arc rides along a staff line, their combined thickness (~0.5 Sp) can survive opening as a flat strip; exclude blobs <0.55 Sp tall so they are not erased as noteheads.
         count, labels, stats, _centroids = cv2.connectedComponentsWithStats(heads, connectivity=8)
         flat = [index for index in range(1, count) if stats[index][cv2.CC_STAT_HEIGHT] < 0.55 * spacing]
         if flat:
@@ -574,10 +575,10 @@ def _tie_arcs(images: list[np.ndarray], staff, notes: list[ScoreNote]) -> None:
         heads = cv2.dilate(heads, np.ones((3, 3), np.uint8))
         strokes = cv2.subtract(cv2.subtract(cv2.subtract(ink, lines), stems), heads)
         strokes_list.append((strokes, stroke))
-        # 弧线顶（底）顺着谱线走一段时，只从一边贴着谱线，按上面的抹法会断成三截：另存一份只抹两边都没墨的谱线，
-        # 前面每帧都没找到时再看（一律这样抹会让别的弧线连上谱线残段、量不准弯度）。
+        # When an arc's apex runs tangent to a staff line from one side only, strict erasure splits it into three pieces;
+        # keep a fallback pass erasing only untouched line pixels (applying it unconditionally would attach line stubs and distort curvature).
         loose.append((cv2.subtract(cv2.subtract(cv2.subtract(ink, long & (1 - touching)), stems), heads), stroke))
-    # 只用第一帧看两个音中间有没有别的竖笔（升降号、别的音的符干）：有的话那儿挤，弧线常画走样（括号里的音、V 形连线），不下结论。
+    # Check the first frame for intervening vertical strokes (accidentals, other stems): crowding distorts arcs (e.g., parentheses, V-shaped slurs), so stay indeterminate there.
     first_ink = (images[0] < 128).astype(np.uint8)
     tall = max(9, int(round(1.2 * spacing)))
     verticals = cv2.morphologyEx(first_ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, tall)))
@@ -585,7 +586,7 @@ def _tie_arcs(images: list[np.ndarray], staff, notes: list[ScoreNote]) -> None:
         y = staff.top + (first.staff_y + second.staff_y) / 2.0 * spacing
         x0, x1 = int(first.x + 0.2 * spacing), int(second.x - 0.2 * spacing)
         gap = x1 - x0
-        # 弧线画在哪一侧就看哪一侧：带符尾的音，符尾的竖边在符干那一侧，不碍着另一侧的弧线。
+        # Evaluate each side independently: a flag's vertical edge sits on the stem side and does not obstruct an arc on the opposite side.
         columns = slice(max(0, int(first.x + spacing)), max(0, int(second.x - spacing)))
         clear = [side for side in (-1, 1) if not verticals[max(0, int(min(y, y + 2.0 * side * spacing))) : max(0, int(max(y, y + 2.0 * side * spacing))), columns].any()]
         if not clear:
@@ -603,9 +604,9 @@ def _tie_arcs(images: list[np.ndarray], staff, notes: list[ScoreNote]) -> None:
                     continue
                 window = strokes[y0:y1, x0c:x1c].astype(bool)
                 spans = sorted(_arcs(window, side, spacing, min_width=0.5, along=True, stroke=stroke))
-                # 弧顶正好压在谱线上走一段，跟着谱线抹掉了，剩左右两截：中间的空不比哪一截长，就当一道。
+                # If the arc's apex rode a staff line and was erased leaving two halves, bridge them when the gap does not exceed either half.
                 spans += [(a[0], b[1]) for a, b in zip(spans, spans[1:]) if 0 < b[0] - a[1] <= min(a[1] - a[0], b[1] - b[0])]
-                # 挨得近的两个音之间的弧线只有半个多线距宽：够宽（半个线距、两音间距的三成以上）、居中就算。
+                # Tightly spaced notes have arcs just over 0.5 Sp wide: accept if wide enough (>=max(0.5 Sp, 30% of gap)) and roughly centered.
                 if any(
                     right - left >= max(0.5 * spacing, 0.3 * gap) and 0.2 * gap <= (left + right) / 2.0 <= 0.8 * gap
                     for left, right in spans
@@ -614,13 +615,13 @@ def _tie_arcs(images: list[np.ndarray], staff, notes: list[ScoreNote]) -> None:
                     break
             if found:
                 break
-        # 有一侧看不清时，没找到不等于没有。
+        # If one side was obstructed, absence of a detection does not prove there is no tie arc.
         second.tie_arc = found or (False if len(clear) == 2 else None)
 
 
 def _from_reserve(reserve: list[FretNote], x: float, spacing: float) -> list[FretNote]:
-    """五线谱上这个位置有音、投票结果里没有数字：各帧零星读到的数字里，每根弦取读到最多（按把握加权）、
-    至少读到两次的那个品位。"""
+    """Fallback when a staff note has no voted TAB digit: among sporadic per-frame readings in `reserve`, pick the
+    highest confidence-weighted fret per string provided it was seen at least twice."""
     near = [note for note in reserve if abs(note.x - x) <= 0.8 * spacing and not note.small]
     chosen: list[FretNote] = []
     for string in sorted({note.string for note in near}):
@@ -632,10 +633,10 @@ def _from_reserve(reserve: list[FretNote], x: float, spacing: float) -> list[Fre
                 weights[key] = weights.get(key, 0.0) + note.score
                 counts[key] = counts.get(key, 0) + 1
         (fret, dead), _weight = max(weights.items(), key=lambda item: item[1])
-        # 只在一帧里出现的是背景杂点：至少两次读到同一个品位才用。
+        # Single-frame detections are usually background noise: require at least two sightings of the same fret.
         if counts[(fret, dead)] < 2:
             continue
         best = max((note for note in near if note.string == string and note.fret == fret and note.dead == dead), key=lambda note: note.score)
-        # 零星读数只取品位：它旁边的斜线、弧线多半也是同一处画面不干净读出来的。
+        # Keep only the fret value from sporadic detections: nearby slashes/arcs are usually artifacts of the same noisy region.
         chosen.append(replace(best, slide=None, slide_next=False, slide_in=None, slide_x=None, arc=None, arc_next=False, slur_next=False, legato=False))
     return chosen

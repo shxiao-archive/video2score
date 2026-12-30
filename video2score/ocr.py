@@ -1,7 +1,7 @@
-"""读小节号：在小节线上方那一块里切出一串数字，逐字和模板比。
+"""Read measure numbers: segment a run of digits above the barline and match each digit against templates.
 
-模板有三类：numbers.py 里从真实视频取的手工模板、本机字体渲染的 0~9，
-以及每段视频第一遍读出来的可信字形平均出的专属模板（adapt）。
+Three template sources: hand-extracted real-video templates in numbers.py, local font renderings of 0-9,
+and video-specific adapted templates averaged from confident first-pass readings (adapt).
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import numpy as np
 from video2score.measures import HEAD_LABEL_LEFT, LABEL_ABOVE, LABEL_LEFT, Measure
 from video2score.numbers import _DIGIT_BANKS, _fit_glyph, _glyph_corr, corr_all
 
-# 本机字体里常见的谱面字体。找不到的跳过。
+# Common score fonts on local systems; missing ones are skipped.
 _FONT_DIRS = (
     Path("C:/Windows/Fonts"),
     Path("/usr/share/fonts"),
@@ -29,7 +29,7 @@ _FONT_FILES = (
     "segoeui.ttf", "calibri.ttf", "tahoma.ttf", "verdana.ttf",
     "DejaVuSerif.ttf", "DejaVuSans.ttf", "LiberationSerif-Regular.ttf", "LiberationSans-Regular.ttf",
 )
-# 认一个字至少要这么像，并且比第二名高出这么多。
+# Minimum correlation score and margin over the runner-up required to accept a digit.
 MIN_SCORE = 0.55
 MIN_MARGIN = 0.04
 
@@ -46,7 +46,7 @@ Bank = tuple[tuple[int, np.ndarray], ...]
 
 @lru_cache(maxsize=1)
 def generic_bank() -> Bank:
-    """手工模板加字体渲染的模板：用冻结的（resources/glyphs.npz），没有才用本机字体现画。"""
+    """Hand-extracted plus font-rendered templates: use frozen templates (resources/glyphs.npz), falling back to local fonts."""
     from video2score.glyphs import frozen_bank
 
     return frozen_bank("generic", numeric=True) or _generic_bank_from_fonts()
@@ -66,7 +66,7 @@ def _font_paths() -> list[Path]:
             if not directory.is_dir():
                 continue
             direct = directory / name
-            # Linux 的字体分散在子目录里，要往下找。
+            # Linux fonts live in nested subdirectories, so search recursively.
             hit = direct if direct.is_file() else next(directory.rglob(name), None)
             if hit is not None:
                 found.append(hit)
@@ -95,10 +95,10 @@ def _render_font(path: Path) -> list[tuple[int, np.ndarray]]:
 
 
 def stroke_mask(label: np.ndarray, valid: np.ndarray | None, spacing: float, refill: bool = False) -> np.ndarray:
-    """比周围暗一截的细笔画。阈值跟着这一块的对比度走：GP 的小节号是很浅的灰。
+    """Extract thin dark strokes relative to surroundings, adapting the threshold to local contrast (GP measure numbers are very light gray).
 
-    refill：浅灰的号旁边有纯黑的字、符头时，按最黑的墨定的阈值会把号的细笔断掉（0 断成两竖，读成 11）。
-    已经露出一截的笔画，按它自己那一块最黑处定阈值补全；整块都没过阈值的（背景里的淡影）还是不要。
+    refill: when pitch-black text or noteheads sit next to a light-gray number, a threshold anchored to the darkest ink breaks thin strokes (e.g., '0' splits into two bars read as '11').
+    For strokes already partially above threshold, re-threshold each connected component against its own peak; faint background shadows below threshold everywhere remain excluded.
     """
     size = max(7, int(round(spacing * 0.6)) | 1)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
@@ -125,10 +125,10 @@ def read_label(
     bank: Bank | None = None,
     bar_x: float | None = None,
 ) -> Reading | None:
-    """读一块小节号区域。读不出、或不像数字时返回 None。bar_x 是号该挨着的位置（默认是小节线）。
+    """Read a measure-number crop, returning None if unreadable or non-numeric. `bar_x` is the expected anchor column (default: barline).
 
-    断掉的浅笔补全了再读一遍（stroke_mask 的 refill），读出别的号就用补全的（411 其实是 40，11 其实是 115）。
-    补全也会把背景的影子粘到字上：读不出、读得勉强（不到 0.65），或者号没变时，用原来的。
+    Re-reads with refilled light strokes (`stroke_mask(..., refill=True)`) to fix broken digits (e.g., '411' -> '40', '11' -> '115');
+    keeps the original reading if refilling pulls in background shadow (unreadable, score < 0.65, or unchanged number).
     """
     if label is None:
         return None
@@ -152,8 +152,8 @@ def _read_strokes(label: np.ndarray, mask: np.ndarray, valid: np.ndarray | None,
     if found is None:
         return None
     blob, bx, by = found
-    # 粘连的几位按字宽在最窄处切开；切点差一两个像素就可能把 4 的横笔切给前一位、剩下半个像 1。
-    # 切点左右挪一两个像素各读一遍，取每一位都认得最像的那种切法。
+    # Touching digits are split at the thinnest column near expected digit width; being off by 1-2 px can slice a '4' crossbar onto the previous digit and leave a '1'.
+    # Try shifting split points by +-1..2 px and pick the reading with the highest minimum digit score.
     best: Reading | None = None
     tried: list[list[tuple[int, int, int, int]]] = []
     for shift in (0, -1, 1, -2, 2):
@@ -174,7 +174,7 @@ def _read_boxes(label: np.ndarray, boxes: list[tuple[int, int, int, int]], bx: i
     scores: list[float] = []
     canvases: list[np.ndarray] = []
     for y0, y1, x0, x1 in boxes:
-        # 切字用笔画，认字用灰度：小字的细斜笔二值化后常断，灰度里还在。
+        # Segment using the binary stroke mask, but classify on grayscale: thin diagonals break when binarized yet remain intact in grayscale.
         canvas = fit_gray(label[by + y0 : by + y1, bx + x0 : bx + x1])
         digit, score, margin = classify(canvas, bank)
         if digit is None or score < MIN_SCORE or margin < MIN_MARGIN:
@@ -189,7 +189,7 @@ def _read_boxes(label: np.ndarray, boxes: list[tuple[int, int, int, int]], bx: i
 
 
 def fit_gray(patch: np.ndarray) -> np.ndarray:
-    """灰度字缩到 20×12：高固定 18 像素，左右居中，最黑处拉到 1。和 numbers._fit_glyph 同一种摆法。"""
+    """Resize a grayscale glyph to 20x12 (fixed 18 px height, horizontally centered, normalized to peak=1), matching numbers._fit_glyph."""
     height, width = patch.shape
     values = patch.astype(np.float32)
     peak = float(values.max())
@@ -210,21 +210,21 @@ def _pick_blob(
     bar_x: float,
     edges: tuple[int, int] | None = None,
 ) -> tuple[np.ndarray, int, int] | None:
-    """整个号码当一块找：笔画膨胀后连成的块，高度像一行字、宽度不超过三位数。
+    """Locate the whole measure number as one dilated blob matching single-line digit height and up to 3 digits wide.
 
-    取离小节线最近、最贴近谱线的那块，返回 (它的笔画, 左上角 x, y)。
-    没有衬线的 1 只是一道竖笔，等宽的数字里它两边空得多，膨胀连不上（12 只剩 2）：旁边一样高、一样平的也接上。
+    Picks the candidate closest to the barline and nearest the staff top, returning (stroke_mask, x, y).
+    Sans-serif '1' is a single vertical stroke with wide side bearings in monospaced fonts and may not bridge via dilation ('12' leaving only '2'); re-attach level neighbors of matching height.
     """
-    # 横向按字距膨胀，同一个号的几位连成一块；纵向只补断笔。
+    # Dilate horizontally by character spacing to bridge digits of one number; vertically just enough to mend broken strokes.
     reach = max(5, int(round(0.45 * spacing)) | 1)
     grown = cv2.dilate(mask.astype(np.uint8), np.ones((3, reach), np.uint8))
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(grown, connectivity=8)
-    # 每一块的 (代价, 编号, 笔画的左、右、上、下)。
+    # Each entry: (cost, label_id, stroke_x0, stroke_x1, stroke_y0, stroke_y1).
     kept: list[tuple[float, int, int, int, int, int]] = []
     bottom = mask.shape[0]
     for index in range(1, count):
         x, y, width, height, _area = (int(value) for value in stats[index])
-        # 膨胀让高多了两像素、宽多了 reach-1。
+        # Dilation expands height by 2 px and width by reach - 1.
         if not 0.45 * spacing <= height - 2 <= 1.45 * spacing:
             continue
         if width - reach > 3.3 * spacing:
@@ -232,17 +232,17 @@ def _pick_blob(
         strokes = mask[y : y + height, x : x + width] & (labels[y : y + height, x : x + width] == index)
         if int(strokes.sum()) < 8:
             continue
-        # 贴着左右边缘（或画面截断处）的号可能被截掉了一位，半个 2 会被认成 1。宁可不读。
+        # Numbers touching left/right crop or frame edges may be truncated (half a '2' misread as '1'); skip them.
         first, last = edges if edges is not None else (0, mask.shape[1] - 1)
         columns = np.flatnonzero(strokes.any(axis=0))
         if x + columns[0] <= first or x + columns[-1] >= last:
             continue
-        # 一根细竖笔一直伸到这一块的下沿：谱线里的音符干冒出来的一截，不是 1（号印在谱线上方，不挨着）。只能跟着旁边的数字接上。
+        # A thin vertical stroke reaching the bottom edge is a note stem poking above the staff, not a standalone '1' (only allowed if attached beside another digit).
         stem = columns[-1] - columns[0] + 1 <= 0.3 * spacing and strokes[bottom - y - 2 :].any()
         horizontal = 0.0 if x <= bar_x <= x + width else min(abs(x - bar_x), abs(x + width - bar_x))
         rows = np.flatnonzero(strokes.any(axis=1))
         kept.append((np.inf if stem else horizontal + 0.5 * (bottom - (y + height)), index, x + int(columns[0]), x + int(columns[-1]) + 1, y + int(rows[0]), y + int(rows[-1]) + 1))
-    # 速度“♩ = 120”的数字也印在第一小节上方，它不是小节号。
+    # Tempo digits ("♩ = 120") also appear above measure 1; exclude them from measure-number candidates.
     equals = _equals_signs(mask, spacing)
     kept = [item for item in kept if not any(item[4] <= middle <= item[5] and item[2] - 1.5 * spacing <= right < item[3] for right, middle in equals)]
     if not kept or min(kept)[0] == np.inf:
@@ -264,7 +264,7 @@ def _pick_blob(
 
 
 def _equals_signs(mask: np.ndarray, spacing: float) -> list[tuple[int, float]]:
-    """等号的 (右边一列, 中间那一行)：两道一样长的扁短横上下叠着。"""
+    """Find equals signs as (right_column, middle_row): two stacked short horizontal bars of equal width."""
     _count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
     flat = [
         (int(x), int(y), int(w), int(h))
@@ -281,9 +281,9 @@ def _equals_signs(mask: np.ndarray, spacing: float) -> list[tuple[int, float]]:
 
 
 def _split_digits(blob: np.ndarray, shift: int = 0) -> list[tuple[int, int, int, int]]:
-    """按列投影在空白处切开；粘连的两位按字宽在最窄处再切（切点再往右挪 shift 个像素）。
+    """Split digits at blank column gaps, subdividing touching runs at the thinnest column near expected digit width (shifted right by `shift` px).
 
-    返回每一位的 (y0, y1, x0, x1)，按这一位自己的笔画裁紧。
+    Returns tight bounding boxes (y0, y1, x0, x1) for each digit's strokes.
     """
     columns = blob.any(axis=0)
     pieces: list[tuple[int, int]] = []
@@ -320,7 +320,7 @@ def _split_digits(blob: np.ndarray, shift: int = 0) -> list[tuple[int, int, int,
         cols = np.flatnonzero(piece.any(axis=0))
         if rows.size == 0:
             continue
-        # 切下来的碎渣（小于字高一半）不当一位。
+        # Discard tiny fragments (< half the digit height) as noise rather than digits.
         if rows[-1] - rows[0] + 1 < 0.5 * height:
             continue
         boxes.append((int(rows[0]), int(rows[-1]) + 1, left + int(cols[0]), left + int(cols[-1]) + 1))
@@ -328,9 +328,9 @@ def _split_digits(blob: np.ndarray, shift: int = 0) -> list[tuple[int, int, int,
 
 
 def classify(canvas: np.ndarray, bank: Bank) -> tuple[int | None, float, float]:
-    """(数字, 最像的相关值, 和第二个数字的差距)。
+    """Return (best_digit, best_correlation, margin_over_second).
 
-    整页谱每帧十几个小节、每个号要和一百多个模板比：用 corr_all 一次算完。
+    Page-view frames contain a dozen measures compared against 100+ templates each; use vectorized corr_all.
     """
     scores: dict[int, float] = {}
     for (digit, _template), score in zip(bank, corr_all(canvas, bank)):
@@ -344,7 +344,7 @@ def classify(canvas: np.ndarray, bank: Bank) -> tuple[int | None, float, float]:
 
 
 def above_label(measure: Measure) -> tuple[np.ndarray, int]:
-    """号区上沿再往上 1.5 个线距（比号的最大高度多一点）、小节图里有的那一块，和它左沿在号区里的列。"""
+    """Return the strip 1.5 staff spaces directly above the label box (slightly taller than max digit height) from the measure crop, plus its left column offset in label coordinates."""
     left, top = measure.origin
     x0, y0 = int(round(measure.left - LABEL_LEFT * measure.spacing)) - left, int(round(measure.top - LABEL_ABOVE * measure.spacing)) - top
     width = measure.label.shape[1] if measure.label is not None else 0
@@ -353,8 +353,8 @@ def above_label(measure: Measure) -> tuple[np.ndarray, int]:
 
 
 def _whole_label(measure: Measure) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """号区。印得高的号顶着号区上沿、头上被切掉一截时，把上面那一截接回来（只接号所在的几列，旁边的和弦名不要）。
-    接回来以后太高的是排练框、和弦名的下半截，读号时自然落选。"""
+    """Return the label crop, stitching back the strip above if a high-printed measure number touches the top edge and got clipped (restricted to the number's columns to avoid adjacent chord names).
+    If the stitched height becomes too tall (rehearsal boxes or chord names), _pick_blob naturally rejects it."""
     label, valid, spacing = measure.label, measure.label_valid, measure.spacing
     if label is None or valid is None or not valid[0].any():
         return label, valid
@@ -376,7 +376,7 @@ def _whole_label(measure: Measure) -> tuple[np.ndarray | None, np.ndarray | None
 
 
 def read_measure(measure: Measure, bank: Bank | None = None) -> Reading | None:
-    """读一个小节的号。谱行第一小节的号印在谱号、调号、拍号后面：小节线上方读不出时再到那儿读。"""
+    """Read a measure's number. System-opening measures print their number after the clef/key/time signature; fall back to `head_label` if the barline label yields nothing."""
     label, valid = _whole_label(measure)
     reading = read_label(label, valid, measure.spacing, bank)
     if reading is not None or measure.head_label is None:
@@ -386,7 +386,7 @@ def read_measure(measure: Measure, bank: Bank | None = None) -> Reading | None:
 
 @lru_cache(maxsize=1)
 def _hash_template() -> np.ndarray:
-    """“#”的字形（和 fit_gray 同一种摆法）：两道略斜的竖、两道横，各种字体都差不多，直接画。"""
+    """Synthetic '#' template aligned like fit_gray: two slightly slanted verticals and two horizontals (consistent across fonts)."""
     canvas = np.zeros((180, 120), np.uint8)
     for x in (42, 86):
         cv2.line(canvas, (x + 12, 8), (x - 12, 172), 255, 13)
@@ -396,10 +396,9 @@ def _hash_template() -> np.ndarray:
 
 
 def read_pinned(patch: np.ndarray, spacing: float) -> int | None:
-    """横向滚动的打谱软件钉在谱头上方的“#29”：画面左边露着的那一小节的号。patch 是谱头上方那一块。
-    一个 # 后面紧跟一到三位数字，几个字一样高。读不出、不是这种写法返回 None。
-    右边隔开的字（和弦名）不管它；# 和第一位粘在一起时（“#39”只会读成 9）切开，切在两边都认得的地方。
-    旁边有纯黑的和弦名时，按最黑的墨定的阈值会把浅灰的号整个丢掉：读不出就把最黑的墨压浅一些再读。"""
+    """Read a pinned measure indicator like "#29" above the system header in horizontal-scrolling notation software (showing the leftmost visible bar).
+    Expects '#' followed by 1-3 digits of matching height; ignores separated text to the right (chord names), splits '#' if fused with the first digit (e.g., "#39"),
+    and retries with capped ink intensity if adjacent pitch-black chord names raise the threshold enough to erase a light-gray number."""
     peak = int(patch.max(initial=0))
     readings = (_read_pinned(np.minimum(patch, int(cap * peak)).astype(np.uint8), spacing) for cap in (1.0, 0.75, 0.5))
     return next((number for number in readings if number is not None), None)
@@ -417,7 +416,7 @@ def _read_pinned(patch: np.ndarray, spacing: float) -> int | None:
         return fit_gray(patch[y : y + height, x : x + width])
 
     def hashed(box: tuple[int, int, int, int]) -> bool:
-        # 真的“#”在 0.6 上下，数字、和弦名的字母不到 0.45（最像的是 4）。
+        # A true '#' scores around 0.6, whereas digits and chord letters stay below 0.45 ('4' is closest).
         return _glyph_corr(canvas(box), _hash_template()) >= 0.5
 
     x, y, width, height = boxes[0]
@@ -430,7 +429,7 @@ def _read_pinned(patch: np.ndarray, spacing: float) -> int | None:
     end = 1
     while end < len(boxes):
         (x0, y0, w0, h0), (x1, y1, w1, h1) = boxes[end - 1], boxes[end]
-        # 等宽的数字里，没有衬线的 1 两边空得多（“#116”的两个 1 之间）。
+        # Monospaced sans-serif '1' has wider side bearings (e.g., between the two 1s in "#116").
         apart = 0.9 if min(w0 / h0, w1 / h1) <= 0.4 else 0.6
         if x1 - x0 - w0 > apart * spacing or abs(y1 - y0) > 0.3 * spacing or abs(h1 - h0) > 0.3 * spacing:
             break
@@ -441,7 +440,7 @@ def _read_pinned(patch: np.ndarray, spacing: float) -> int | None:
     for box in boxes[1:end]:
         digit, score, _margin = classify(canvas(box), generic_bank())
         if box[2] <= 0.4 * box[3]:
-            # 没有衬线的 1 就是一道竖笔，缩到模板大小以后和别的数字分不清：只有它这么窄。
+            # A sans-serif '1' is just a thin vertical bar that loses distinctiveness when scaled to template width; only '1' is this narrow.
             digit, score = 1, 1.0
         if digit is None or score < 0.65:
             return None
@@ -450,7 +449,7 @@ def _read_pinned(patch: np.ndarray, spacing: float) -> int | None:
 
 
 def adapted_bank(samples: dict[int, list[np.ndarray]], minimum: int = 3) -> Bank:
-    """这段视频里可信读数的字形按数字取平均，放在通用模板前面。"""
+    """Average confident digit glyphs from this video into per-digit adapted templates placed ahead of the generic bank."""
     own: list[tuple[int, np.ndarray]] = []
     for digit, canvases in samples.items():
         if len(canvases) >= minimum:

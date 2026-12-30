@@ -1,15 +1,13 @@
-"""正式逐帧找小节之前，先在整段视频里均匀抽一些帧，看谱面是哪一种，后面按对应的模式处理。
+"""Before frame-by-frame measure extraction, uniformly sample frames across the video to determine the score layout and processing mode.
 
-两种谱面：
-- 谱带（band）：横贯画面的一行谱，横着滚动或一格一格跳。大多数动态谱视频是这种。
-- 整页（page）：打谱软件的页面视图录屏，一屏是一张白纸上好几行谱，上下滚动或翻页。
-  按白纸认：包住谱线、左右两边是软件界面（不贯通画面）的白纸。不按每帧几行谱认，谱带的框有时也框进两三行。
-  纸铺满画面宽度的（打谱软件窗口里只有页面）认不出白纸，再看谱行：一半以上的抽样帧里有两行以上结构相同的完整谱行，
-  而且谱行在帧之间上下挪动（竖着滚动），也按整页处理。
+Two score layouts:
+- Scrolling band (`band`): a single score system spanning the frame, scrolling horizontally or stepping bar by bar. Used by most dynamic-score videos.
+- Page view (`page`): screen recording of notation software in page view, showing multiple systems on a white sheet that scrolls vertically or flips pages.
+  Detected by the white page bounding the staves with software UI on the left/right (not spanning the full frame) — not by system count per frame, since band crops can occasionally catch 2–3 systems.
+  When the page fills the full frame width (only the page is visible in the notation-software window), fall back to inspecting systems: if over half of sampled frames contain 2+ structurally identical full systems that shift vertically between frames, treat it as page view.
 
-另看要不要放大：谱面小时数字、滑音线、连线挤在两三个像素里，各处按线距定的门槛都不准，放大到线距约 _TARGET 像素
-再找小节常常读得准得多；但同样大小的谱面，有的放大后反而读得差（原图本来清楚，放大只是糊开）。光看线距定不了，
-所以实测：抽几帧，原尺寸和放大后各读一遍 TAB 品位和小节号，放大后有把握的读数明显多才放大。
+Also decides whether to upscale: when the score is small, digits, slide lines, and ties crowd into 2–3 pixels and staff-space-based thresholds lose accuracy, so upscaling to ~_TARGET px staff space before measure detection often reads much better.
+However, some small scores actually read worse when upscaled (already crisp originals just blur). Staff space alone cannot tell them apart, so we empirically test a few frames at native and upscaled resolution by reading TAB frets and measure numbers, upscaling only when confident readings increase substantially.
 """
 
 from __future__ import annotations
@@ -26,23 +24,23 @@ from video2score.ocr import read_measure
 from video2score.staff import find_systems
 from video2score.tab import read_frets, tab_staff
 
-# 抽多少帧看谱面类型和线距。
+# Number of frames to sample for layout type and staff spacing.
 _SAMPLES = 24
-# 其中多少帧拿来试放大。
+# Number of sampled frames used to trial upscaling.
 _TRIALS = 8
-# 放大到这个线距。测试视频里 1080p 的谱带线距是 15 像素左右，各处门槛按这个尺寸调过。
+# Target staff spacing for upscaling. 1080p band videos typically have ~15 px spacing, which downstream thresholds are tuned for.
 _TARGET = 15.0
-# 放大不到这么多倍的不试（谱面已经够大）。
+# Skip upscaling trials if the scale factor is below this (score is already large enough).
 _MIN_SCALE = 1.05
-# 放大后有把握的读数（品位、小节号）要比原尺寸多这么多倍才放大：放大以后要处理的像素多好几倍，慢得多。
+# Require at least this multiplier in confident readings (frets + measure numbers) to upscale, since upscaling multiplies pixel workload.
 _GAIN = 1.2
-# 读数有这么有把握才算数。
+# Minimum confidence score for a reading to count.
 _SURE = 0.8
-# 两种尺寸有把握的读数都不到这么多：字体和通用模板差得远，比不出来。这时按调好门槛的线距放大。
+# If neither resolution reaches this many confident readings, the font differs too much from generic templates to compare; upscale to the tuned spacing.
 _FEW = 20
-# 竖着滚动的整页：一帧里结构相同的完整谱行至少这么多行。
+# Vertically scrolling page view: minimum number of structurally identical full systems per frame.
 _PAGE_ROWS = 2
-# 谱行在前后两个抽样帧之间挪动超过这么多个线距才算滚动（画面抖一两个像素不算），至少挪动 _SCROLLS 次。
+# A system must shift by more than this many staff spaces between consecutive sampled frames to count as scrolling (ignoring 1-2 px jitter), at least _SCROLLS times.
 _SCROLL = 1.5
 _SCROLLS = 2
 
@@ -50,13 +48,13 @@ _SCROLLS = 2
 @dataclass(frozen=True)
 class Mode:
     layout: str = "band"
-    # 视频里原本的线距（像素）；没抽到谱面是 0。
+    # Native staff spacing in the video (pixels); 0 if no score was sampled.
     spacing: float = 0.0
-    # 读帧以后放大的倍数，1 是不放大。
+    # Upscale factor applied after reading frames (1.0 = no scaling).
     scale: float = 1.0
-    # 抽到的帧里每帧几行谱（中位数）。
+    # Median number of systems per sampled frame.
     rows: float = 1.0
-    # 试过的放大倍数和各自有把握的读数个数，如 ((1.0, 66), (1.94, 138))。谱面够大、没试时是空的。
+    # Trial scale factors and their confident reading counts, e.g. ((1.0, 66), (1.94, 138)); empty if skipped.
     trials: tuple[tuple[float, int], ...] = ()
 
     def describe(self) -> str:
@@ -86,8 +84,8 @@ def survey(
     end_sec: float | None = None,
     ratios: tuple[float | None, float | None, float | None, float | None] = (None, None, None, None),
 ) -> Mode:
-    """在 start_sec~end_sec 里均匀抽 _SAMPLES 帧：一半以上是整页视图的白纸就按整页处理；线距取所有谱行的中位数。
-    谱面比 _TARGET 小时，从中再挑 _TRIALS 帧试读，定要不要放大。"""
+    """Uniformly sample _SAMPLES frames in [start_sec, end_sec]: use page view if over half show a white page; take median spacing across all systems.
+    When staff spacing is smaller than _TARGET, run a reading trial on _TRIALS frames to decide whether to upscale."""
     capture = cv2.VideoCapture(str(video_path))
     try:
         fps = float(capture.get(cv2.CAP_PROP_FPS) or 0) or 10.0
@@ -133,7 +131,7 @@ def survey(
 
 
 def _systems(frame: Frame, ratios) -> tuple[list, bool]:
-    """这一帧的谱行，以及是不是整页视图的白纸。手动给了谱面区域（ratios）就只按它框。"""
+    """Return the systems in this frame and whether they sit on a page-view sheet. When manual crop `ratios` are given, use only that crop."""
     manual = any(value is not None for value in ratios)
     for candidate in (frame, inverted(frame)):
         page = None if manual else page_box(candidate.rgb)
@@ -148,7 +146,7 @@ def _systems(frame: Frame, ratios) -> tuple[list, bool]:
 
 
 def _page_rows(frame: Frame) -> list:
-    """整帧里结构相同（每行几组谱线、各几条）、线距相近的谱行，按从上到下。线距小得多的是界面上的杂线。"""
+    """Return top-to-bottom systems in the full frame with matching structure (staves and line counts) and similar spacing; much smaller spacings are UI artifacts."""
     for candidate in (frame, inverted(frame)):
         systems = find_systems(np.ascontiguousarray(candidate.rgb))
         if systems:
@@ -162,8 +160,8 @@ def _page_rows(frame: Frame) -> list:
 
 
 def _scrolling_page(frames: list[Frame]) -> bool:
-    """纸铺满画面宽度、竖着滚动的整页视图：一半以上的帧有 _PAGE_ROWS 行以上结构相同的谱行，谱行位置至少挪动 _SCROLLS 次。
-    横向滚动的谱带一帧只有一行（五弦贝斯的五线谱和 TAB 都是五条线，也配成一行）；多行的谱带位置不动。"""
+    """Detect full-width vertically scrolling page view: over half the frames have at least _PAGE_ROWS structurally identical systems, shifting vertically at least _SCROLLS times.
+    Horizontally scrolling bands have one system per frame (even 5-string bass pairs its 5-line staff and 5-line TAB into one system); multi-row bands stay stationary."""
     layouts = [_page_rows(frame) for frame in frames]
     multi = [rows for rows in layouts if len(rows) >= _PAGE_ROWS]
     if not frames or len(multi) * 2 <= len(frames):
@@ -177,7 +175,7 @@ def _scrolling_page(frames: list[Frame]) -> bool:
 
 
 def _confident(frames: list[Frame], ratios, scale: float, page: bool) -> int:
-    """按这个放大倍数切小节，用通用模板读 TAB 品位和小节号，数有把握的读数。"""
+    """Segment measures at this scale factor and count confident TAB fret and measure-number readings using generic templates."""
     finder = MeasureFinder(ratios, scale, page)
     total = 0
     for frame in frames:
@@ -187,7 +185,7 @@ def _confident(frames: list[Frame], ratios, scale: float, page: bool) -> int:
         for measure in found.measures:
             ox, oy = measure.origin
             staff = tab_staff({"staff_top": measure.top - oy, "lines": list(measure.lines), "layout": measure.layout})
-            # 下沿被画面切掉的小节（darkness 不够高）不读品位。
+            # Skip fret reading if the bottom of the measure is clipped by the frame edge (darkness is too short).
             if staff is not None and staff.bottom + 0.8 * staff.spacing < measure.darkness.shape[0]:
                 image = (255 - measure.darkness).astype(np.uint8)
                 total += sum(note.score >= _SURE for note in read_frets(image, staff, bars=(measure.left - ox, measure.right - ox)))

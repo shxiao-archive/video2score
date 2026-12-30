@@ -1,4 +1,4 @@
-"""一次转换：取视频 → 逐帧切小节 → 追踪去重 → 清洗 → 重新排版成 PDF。"""
+"""End-to-end conversion pipeline: fetch video -> slice measures per frame -> track & deduplicate -> clean -> typeset PDF."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ from video2score.survey import survey
 from video2score.track import Slot, Tracker, fragments, ordered_slots, summary, uncollected_page_rows, unseen_bars
 from video2score.videoinfo import VideoInfo, lookup
 
-# 取帧间隔。要让相邻两帧之间谱面的位移小于半个小节。
+# Frame sampling interval (seconds); chosen so score displacement between adjacent samples is under half a measure.
 DEFAULT_SAMPLE_EVERY = 0.33
 
 
@@ -47,13 +47,13 @@ class Options:
     sample_every: float = DEFAULT_SAMPLE_EVERY
     ratios: tuple[float | None, float | None, float | None, float | None] = (None, None, None, None)
     debug: bool = False
-    # 除了 score.musicxml 另外导出的格式："gp"、"gpx"、"gp5"、"pdf"（按识别结果重新排版的谱）。
+    # Additional export formats besides score.musicxml: "gp", "gpx", "gp5", "pdf" (re-engraved from recognized notation).
     exports: tuple[str, ...] = ()
-    # 本地视频的原视频链接：用来查曲名、原唱，页脚印上出处。
+    # Original video URL for local files: used to look up song title/artist and print attribution in the footer.
     link: str | None = None
-    # 乐器："bass" 或 "guitar"（用户选的）。None 是没选：按 TAB 线数猜，6 弦贝斯会被当成吉他。
+    # User-selected instrument: "bass" or "guitar". When None, inferred from TAB string count (6-string bass defaults to guitar).
     instrument: str | None = None
-    # False：截图谱做完就停，不读 TAB、不导出（调用方随后自己调 write_tab_score，比如基准测试要换曲名、拿读出的小节）。
+    # If False, stop after generating the screenshot PDF without reading TAB or exporting (e.g., benchmarks calling write_tab_score separately).
     tab: bool = True
 
 
@@ -79,7 +79,7 @@ def run(
     }
     if options.instrument:
         manifest["instrument"] = options.instrument
-    # 一开始就写下来：进程半路被杀，界面上还能看见这个作业。
+    # Persist immediately so the job remains visible in the UI even if the process is killed mid-run.
     save_manifest(job_dir, manifest, strict=False)
     try:
         if is_pdf(kind, ref):
@@ -89,7 +89,7 @@ def run(
         save_manifest(job_dir, manifest)
         return job_dir
     except Cancelled:
-        # 用户不要了：不留半截作业。刚关掉的文件可能还被杀毒软件占着，没删干净就等一下再删。
+        # Clean up cancelled jobs so no partial artifacts remain; retry briefly in case antivirus holds a recently closed file.
         for _ in range(20):
             shutil.rmtree(job_dir, ignore_errors=True)
             if not job_dir.exists():
@@ -109,11 +109,12 @@ def is_pdf(kind: str, ref: str) -> bool:
 
 
 def _rescan_tail(tracker: Tracker, found: Iterable[FrameMeasures], first: int | None = None) -> list[Slot]:
-    """补看结尾的几帧，返回要接在最后一格后面的小节。原有的槽位不动。
-    first：补看从第几帧开始；它前面的采样帧才接得上（追踪认定谱只往前走，更早的帧不能接在后面）。
+    """Rescan trailing frames and return newly observed measures to append after the last slot without mutating existing slots.
+    `first`: starting frame index of the rescan; only prior sampled frames can connect (tracker assumes monotonic forward progress).
 
-    只收补看帧里出现在原来最后一格右边、补看后够次数的：谱面淡出时同一屏的小节常认不出来、
-    另起了槽位，它们排在中间或开头，多看几帧也会凑够次数。原有槽位也不收淡出帧的观测，免得被换成淡掉的画面。
+    Only keep slots appearing to the right of the previous final measure that accumulate enough observations: during fade-out,
+    earlier measures on the same screen often fail to match and spawn spurious slots mid-page. Existing slots also ignore
+    fade-out frames so their clean observations aren't degraded.
     """
     kept = ordered_slots(tracker)
     if not kept:
@@ -129,13 +130,13 @@ def _rescan_tail(tracker: Tracker, found: Iterable[FrameMeasures], first: int | 
 
 
 def _open_tail(video: Path, finder: MeasureFinder, slots: list[Slot]) -> list[Slot]:
-    """视频在最后一小节露全之前就切走：最后一格右边谱线一直延到画面边上，收尾线始终没进画面。
-    这时把最后一格右边到画面边上这一段收作截断的最后一格（只露出一小截的不收）。
-    结尾翻回前面某一页的不收：这一行里读得清的号（两格以上）全是前面收过的。"""
+    """Handle videos that cut away before the final measure fully enters frame: staff lines extend to the right edge
+    without a closing barline. Capture the trailing segment as a truncated final measure (unless too narrow).
+    Skip if the ending loops back to an earlier page (2+ clearly read measure numbers in this system already appear earlier)."""
     seen = slots[-1].latest
     with contextlib.closing(frames_between(video, seen.frame, seen.frame + 1)) as frames:
         found = next((finder(frame, open_end=True) for frame in frames), None)
-    # 只看最后一行：上面几行右边延到边上的谱线在下一行接着。
+    # Inspect only the bottom system; upper systems whose lines hit the right edge continue on the next system.
     if found is None or any(measure.row > seen.row for measure in found.measures):
         return []
     row = [measure for measure in found.measures if measure.row == seen.row]
@@ -158,9 +159,10 @@ def _open_tail(video: Path, finder: MeasureFinder, slots: list[Slot]) -> list[Sl
 
 
 def page_turned(before: FrameMeasures, after: FrameMeasures) -> bool:
-    """两帧的小节大半对不上：画面挪过了（翻页、滚动）。光标挡住一道小节线不算。
+    """Return True if most measures changed position between frames (page turn or scroll), ignoring a cursor blocking one barline.
 
-    按整个小节（左右两道线都在原位）比，不按单道线：滚动后碰巧有一两道线落回原来的横坐标很常见。"""
+    Match whole measures (both left and right barlines preserved) rather than individual barlines, since a few barlines often
+    coincidentally align at old x-coordinates after scrolling."""
     tolerance = max(3.0, 0.3 * after.spacing)
     kept = sum(
         1
@@ -175,8 +177,8 @@ def _last_bar(found: FrameMeasures) -> int:
 
 
 def moved(before: FrameMeasures, after: FrameMeasures) -> bool:
-    """两帧挨着的帧之间谱面挪了：后一帧的小节线大半不在前一帧的小节线上。
-    谱带淡出时小节线只会消失、不会挪，留下的都还在原处。只看位置不看长相：快速滚动时一帧就挪近一个小节宽，长相对不准。"""
+    """Return True if the score shifted between adjacent frames (most barlines in `after` no longer align with `before`).
+    During fade-out, barlines vanish in place without moving. Compares positions only, since fast scrolls can shift nearly a full measure per frame."""
     tolerance = max(3.0, 0.3 * after.spacing)
     old = [x for measure in before.measures for x in (measure.left, measure.right)]
     new = {x for measure in after.measures for x in (measure.left, measure.right)}
@@ -195,23 +197,24 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
     tracker = Tracker()
     finder = MeasureFinder(options.ratios, mode.scale, mode.layout == "page")
     sampled = 0
-    # 最后一次找到谱面的帧，和它之后第一个没找到的采样帧。
+    # Last sampled frame with a detected score and the first subsequent sampled frame without one.
     last_seen: int | None = None
     gone: int | None = None
     say("逐帧找小节……")
-    # closing：半路取消时马上关掉视频文件，不然 Windows 上删不掉作业目录。
+    # closing() ensures the video handle closes immediately on cancellation so Windows can delete the job directory.
     with contextlib.closing(iter_frames(video, sample_every=options.sample_every, start_sec=options.start_sec, end_sec=options.end_sec)) as frames, contextlib.closing(finder.scan(frames)) as scanned:
         previous: FrameMeasures | None = None
-        still = False  # 上两次采样之间画面没动
-        turning = False  # 正在逐帧补看一次翻页（翻页滚动可能跨好几个采样间隔，一直补看到画面停下）
-        # 翻页途中的帧（补看的帧标 True）：停稳在新的一页上才收。片尾动画谱面散开、飞走时也像翻页，
-        # 但停不下来、谱面就没了，那时补看的帧扔掉，不然残影会攒够次数变成小节。
+        still = False  # Score remained stationary between the last two samples
+        turning = False  # Currently backfilling frames across a page turn (which may span multiple sampling intervals until settled)
+        # Buffered frames during a turn (backfilled frames tagged True): committed only once a new page settles.
+        # Outro animations that scatter/fly the score away also look like a turn, so discarding unsettled backfilled frames avoids ghost measures.
         pending: list[tuple[FrameMeasures, bool]] = []
-        # 翻页前停稳的最后一帧。翻页停稳后和新一页的第一帧一起记到 turned，等新一页快翻走时再拼被画面边缘截断的那一小节
-        # （measures.join_turn）：刚翻过来时光标常压在新一页开头，两页重叠的正是那一小块。先拿快翻走的那帧拼，拼不上（谱面淡出）再拿第一帧。
+        # Last settled frame before a turn. Once the new page settles, paired with its first frame in `turned` to stitch
+        # any edge-truncated measure via measures.join_turn just before the next turn (the cursor often sits at the start of a fresh page;
+        # try the last settled frame first, falling back to the first frame if the score fades out).
         before_turn: FrameMeasures | None = None
         turned: tuple[FrameMeasures, FrameMeasures] | None = None
-        # 这一页停稳的帧里小节线收到最右边的那帧：光标正压在小节线上的那帧，那条线会被当成光标去掉。
+        # Settled frame on the current page whose detected barlines reach farthest right (when a cursor sits on a barline, that barline is dropped).
         steady: FrameMeasures | None = None
         joined: list[Slot] = []
 
@@ -220,7 +223,7 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
                 return
             left, right = turned[0].measures[-1], turned[1].measures[0]
             if left.number is not None and right.number == left.number + 1 and min(left.number_score, right.number_score) >= 0.7:
-                return  # 两页的号接得上，没有哪一格被截断
+                return  # Adjacent page numbers are contiguous; no measure was truncated
             piece = join_turn(turned[0], steady or previous, finder) or join_turn(*turned, finder)
             if piece is not None:
                 joined.append(Slot(-1 - len(joined), [piece], seen=1, first_seconds=piece.seconds))
@@ -237,11 +240,11 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
                     before_turn = steady or previous
                 turning = jumped and (still or turning)
                 if turning:
-                    # 整屏翻页时翻页前最右边那一小节只露半截，翻页后又出了画面，只有滚动中途的几帧整格露出来：逐帧补看。
+                    # During a full-screen turn, the rightmost measure before the turn may only appear whole mid-scroll: backfill frame-by-frame.
                     with contextlib.closing(frames_between(video, previous.frame.index + 1, frame.index)) as between:
                         middles = [seen for _, seen in finder.scan(between) if seen is not None]
-                    # 只有补看的帧里谱面确实在挪才算翻页滚动：谱带淡出时小节线一条条消失，也会大半对不上，
-                    # 那时逐帧补看只会把残影攒成小节（拆开结尾的合并休止）。
+                    # Confirm actual scroll motion across backfilled frames: during band fade-out, barlines disappear one by one and also trigger `jumped`,
+                    # and backfilling those would accumulate ghost fragments (e.g., splitting a trailing multirest).
                     chain = [previous, *middles, found]
                     turning = any(moved(a, b) for a, b in zip(chain, chain[1:]))
                     pending.extend((seen, True) for seen in (middles if turning else []))
@@ -267,7 +270,7 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
                 previous = found
                 last_seen, gone = frame.index, None
             else:
-                # 谱面没了（转场、黑屏）：“停着”“正在翻页”都作废，不然谱面回来时整段空白会被当成翻页逐帧补看。
+                # Score disappeared (transition/blackout): reset `still` and `turning` so a returning score isn't backfilled across the gap.
                 still = turning = False
                 if last_seen is not None and gone is None:
                     gone = frame.index
@@ -279,9 +282,9 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
                 tracker.add(seen)
     late: list[Slot] = []
     if last_seen is not None and gone is not None:
-        # 视频常在最后一小节刚整格露出来时就切走，采样帧前后那几帧才看得到它：最后一次采样的前后两段都逐帧补看
-        # （只看后一段的话，采样正好落在切走前一两帧时，这一格凑不够次数）。
-        # 前一段从追踪收下的倒数第二帧往后看，翻页时已经补看过的不重复数。
+        # Videos often cut away right as the final measure fully appears, making it visible only in frames around `last_seen`:
+        # backfill both before and after `last_seen` (scanning only after misses measures when `last_seen` lands 1-2 frames before cutoff).
+        # Start after the second-to-last tracked frame to avoid double-counting frames already backfilled during a turn.
         tracked = [item[0].frame.index for item in tracker._history[-2:]]
         first = last_seen + 1
         if len(tracked) == 2 and tracked[1] == last_seen:
@@ -305,7 +308,7 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
     say("读小节号……")
     opening = slots[0]
     slots, numbering = arrange(slots, tracker.rows)
-    # 号断了档的地方，到只出现过一两帧的碎片里找回来。
+    # Recover missing measure numbers from short 1-2 frame fragments.
     late_ids = {slot.id for slot in late}
     slots, rescued = rescue(slots, [slot for slot in fragments(tracker) if slot.id not in late_ids] + joined, opening)
     manifest["numbers"] = {
@@ -322,7 +325,7 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
     manifest["uncollected_rows"] = uncollected_page_rows(tracker)
     if options.debug:
         _write_debug(job_dir, tracker, slots)
-    # 调试输出是最后一个用到追踪观测的：写完就放掉这些整帧大小的图，再到 _finish 里读 TAB。
+    # Debug output is the last consumer of tracker observations: free these frame-sized arrays before reading TAB in _finish.
     tracker.slots.clear()
     tracker.transitions.clear()
     tracker._history.clear()
@@ -332,7 +335,8 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
 
 
 def _run_pdf(job_dir: Path, manifest: dict[str, Any], pdf: Path, options: Options, say: Callable[[str], None]) -> None:
-    """PDF：只收打谱软件导出的矢量谱（有五线谱），直接读文字和线条。只有 TAB 的、截图拼的、扫描的按图识别不如转视频，不做。"""
+    """Handle PDF input: only vector scores with standard notation exported by engraving software are accepted, reading text and vector geometry directly.
+    TAB-only, screenshot-stitched, or scanned PDFs are rejected since video capture yields better results."""
     from video2score.vectorpdf import is_vector_score
 
     if not pdf.is_file():
@@ -344,7 +348,7 @@ def _run_pdf(job_dir: Path, manifest: dict[str, Any], pdf: Path, options: Option
 
 
 def _run_vector(job_dir: Path, manifest: dict[str, Any], pdf: Path, options: Options, say: Callable[[str], None]) -> None:
-    """矢量谱：score.pdf 就是原 PDF；小节库只记每小节的号、页、方框（没有识别问题要配图，不裁小节图）。"""
+    """Vector PDF workflow: keep the original PDF as score.pdf and store only measure numbers, pages, and boxes in measures.json (no cropped measure PNGs)."""
     from video2score.reference import read_reference
 
     say("读矢量谱……")
@@ -366,7 +370,7 @@ def _run_vector(job_dir: Path, manifest: dict[str, Any], pdf: Path, options: Opt
 
 
 def _clean_slots(slots: list[Slot], say: Callable[[str], None]) -> list[CleanMeasure]:
-    """清洗各槽位（最多 4 线程并行，按原顺序返回，限制在途数量避免峰值内存抬高并及时响应取消）。"""
+    """Clean all slots (up to 4 worker threads in original order, bounding in-flight tasks to cap peak memory and stay responsive to cancellation)."""
     total = len(slots)
     workers = min(4, total, os.cpu_count() or 1)
     if workers <= 1:
@@ -398,15 +402,15 @@ def _clean_slots(slots: list[Slot], say: Callable[[str], None]) -> list[CleanMea
 
 
 def _finish(job_dir: Path, manifest: dict[str, Any], slots: list[Slot], options: Options, say: Callable[[str], None]) -> None:
-    """排好序、定了号的小节 → 清洗、小节库、截图谱 PDF，再读 TAB、导出。"""
+    """Take ordered, numbered slots -> clean, save measure library, build screenshot PDF, then read TAB and export."""
     title, artist, credit = score_info(manifest)
     cleaned = _clean_slots(slots, say)
     library = _save_library(job_dir, slots, cleaned)
-    # 乐谱最开头第一小节左边的乐器名、调弦字母。
+    # Instrument name and tuning letters to the left of the opening measure.
     prefix = render_prefix(slots)
     if prefix is not None:
         write_image(job_dir / _PREFIX, prefix)
-    # 第一小节图上面再高一点的一条：速度记号印得高、小节图截不全时读速度用。
+    # Extra strip above the opening measure so high-positioned tempo markings remain intact for tempo OCR.
     above = render_above(slots)
     if above is not None:
         write_image(job_dir / _TEMPO, above)
@@ -425,7 +429,7 @@ def _finish(job_dir: Path, manifest: dict[str, Any], slots: list[Slot], options:
         manifest["artifacts"]["prefix"] = _PREFIX
     manifest["status"] = "captured"
     manifest.pop("pid")
-    # 截图谱和小节图都写好了。读 TAB 用不到槽位观测和排好的图，先放掉，read_job 再从磁盘读自己要的。
+    # Screenshot PDF and measure PNGs are now on disk; release in-memory observations and rendered images before read_job loads what it needs.
     for slot in slots:
         slot.observations.clear()
     cleaned.clear()
@@ -436,10 +440,10 @@ def _finish(job_dir: Path, manifest: dict[str, Any], slots: list[Slot], options:
 
 
 def _tab_and_export(job_dir: Path, manifest: dict[str, Any], options: Options, say: Callable[[str], None]) -> None:
-    # 截图谱已经有了：后面哪一步出错都不算整个作业失败，记一句，界面和命令行都会提示。
+    # Screenshot PDF is already complete: failures below are recorded as warnings rather than failing the whole job.
     if "tab" not in manifest["notation"] or not options.tab:
         return
-    # 读 TAB 时 job_bass、_upscaled 从磁盘读 manifest：先存下抓完小节的状态（仍标进行中，界面不列半成品），和事后重读一致。
+    # TAB reading helpers (job_bass, _upscaled) read manifest.json from disk: save the captured state (still marked running so UI doesn't list an unfinished job).
     save_manifest(job_dir, {**manifest, "status": "running", "pid": os.getpid()}, strict=False)
     try:
         say("读 TAB 和节奏……")
@@ -456,17 +460,17 @@ def _tab_and_export(job_dir: Path, manifest: dict[str, Any], options: Options, s
 
 
 def skipped_measures(measures: list[ScoreMeasure]) -> list[tuple[int, int]]:
-    """号断了档的地方：(从第几小节, 到第几小节) 视频里没读到，谱里缺了。合并休止占的号不算。"""
+    """Find gaps in measure numbering: `(first_missing, last_missing)` ranges not read from the source, excluding measures covered by multirests."""
     numbered = [(index, measure) for index, measure in enumerate(measures) if measure.number is not None]
     skipped = []
     for position, (index, measure) in enumerate(numbered[:-1]):
         following_index, following = numbered[position + 1]
         between = measures[index:following_index]
         expected = measure.number + sum(1 + item.rests_after for item in between)
-        # 整小节休止格后面的断档，是没展开的合并休止，它自己已经列为问题了。
+        # A gap after a whole-measure rest represents an unexpanded multirest, which is already flagged on that measure.
         if following.number <= expected or any(all(note.rest for note in item.notes) for item in between):
             continue
-        # 号可能读错（见过读成 511 的）：后面还有号的，得比它大；已经是最后一个号时，只信小的间隔。
+        # Guard against misread numbers (e.g., 511): require the next numbered measure to be larger, or cap the gap at 16 at the end.
         after = numbered[position + 2][1].number if position + 2 < len(numbered) else None
         if (after is not None and after > following.number) or (after is None and following.number - expected <= 16):
             skipped.append((expected, following.number - 1))
@@ -474,17 +478,17 @@ def skipped_measures(measures: list[ScoreMeasure]) -> list[tuple[int, int]]:
 
 
 def write_tab_score(job_dir: Path, manifest: dict[str, Any], title: str | None = None, progress: Callable[[str], None] | None = None) -> list[ScoreMeasure]:
-    """读小节库里的 TAB 和节奏，写 score.musicxml；有问题的小节列进 tab_issues.txt（界面用的 tab_issues.json 带小节图）。
-    返回读出的小节（和再调一次 read_job 得到的一样）。
+    """Read TAB and rhythm from the measure library and write `score.musicxml`, plus `tab_issues.txt` and UI-facing `tab_issues.json`.
+    Returns the recognized measures (matching a subsequent `read_job` call).
 
-    曲名、原唱、出处（视频作者和链接）按作业的视频信息写；给了 title 就用它当曲名。
+    Title, artist, and attribution come from the job's video metadata unless `title` is explicitly supplied.
     """
     found, artist, credit = score_info(manifest)
     path = job_dir / "score.musicxml"
     where = "PDF" if manifest.get("vector") else "视频"
     tempo_override = int(manifest["tempo_override"]) if manifest.get("tempo_override") else None
     if manifest.get("vector"):
-        # 矢量谱：重新读一遍 score.pdf（就是原 PDF），速度、调弦、演奏法都从矢量里来。
+        # Vector PDF: re-parse score.pdf (the original PDF) for tempo, tuning, and articulations directly from vector data.
         from video2score.vectorpdf import write_score
 
         if progress:
@@ -498,20 +502,20 @@ def write_tab_score(job_dir: Path, manifest: dict[str, Any], title: str | None =
             marks.tempo = tempo_override
             marks.tempo_estimated = False
         elif marks.tempo is None:
-            # 没读到速度记号（多半是没印）：按每格出现在画面上的时间估一个。
+            # No printed tempo marking detected: estimate BPM from measure screen-entry timestamps.
             marks.tempo = estimate_tempo(measures)
             marks.tempo_estimated = marks.tempo is not None
         write_musicxml(path, measures, title=title or found, marks=marks, artist=artist, rights=credit)
         tempo_text = [f"速度：没读到速度记号（可能没印），按视频时间估成 {marks.tempo}"] if marks.tempo_estimated else []
     tempo_text += self_check(path, measures)
-    # 没读到号的（有的谱根本没印），写它在 score.musicxml 里的号。
+    # Fall back to the sequential number written in score.musicxml when a measure has no printed number.
     numbers = [number if measure.number is None else measure.number for number, measure in zip(written_numbers(measures), measures)]
     issues = [
         f"第 {number} 小节：{issue}"
         for number, measure in zip(numbers, measures)
         for issue in measure.issues
     ]
-    # 整首的提醒排在前面：没有对应的小节图。
+    # Song-level warnings come first (no associated measure image).
     overall_entries: list[dict[str, Any]] = []
     for text in tempo_text:
         overall_entries.append(build_entry([text], scope="song"))
@@ -557,8 +561,8 @@ def write_tab_score(job_dir: Path, manifest: dict[str, Any], title: str | None =
 
 
 def _inferred_number_warning(job_dir: Path, manifest: dict[str, Any], numbers: list[int]) -> tuple[str, list[int]] | None:
-    """印有小节号的谱里，若超过两成小节的号没读准（number_score < 0.75 或空，多为邻格推算），
-    发出整首提醒并列出对应小节号。整首没印号的谱不报。"""
+    """For numbered scores, emit a song-level warning listing affected measure numbers if > 20% of measures have
+    low-confidence or missing numbers (`number_score < 0.75` or None, typically inferred from neighbors). Skipped for unnumbered scores."""
     if manifest.get("vector"):
         return None
     path = job_dir / "measures.json"
@@ -582,8 +586,8 @@ def _inferred_number_warning(job_dir: Path, manifest: dict[str, Any], numbers: l
 
 
 def self_check(path: Path, measures: list[ScoreMeasure]) -> list[str]:
-    """写好的 MusicXML 按不看答案的规则再查一遍（xmldiff.check_musicxml：时值守恒、两行谱一一对应、成对记号、闷音写法）。
-    问题记到对应小节的 issues 上（多小节休止写成几个小节，按文件里的小节顺序对回去）；对不上小节的返回成整首的提醒。"""
+    """Run reference-free validation (`xmldiff.check_musicxml`: duration conservation, staff/TAB alignment, paired notations, dead-note encoding) on the written MusicXML.
+    Attach measure-level issues to the corresponding `ScoreMeasure` (mapping expanded multirest measures back in file order); return unmapped issues as song-level warnings."""
     import xml.etree.ElementTree as ET
 
     from video2score.xmldiff import check_musicxml
@@ -595,7 +599,7 @@ def self_check(path: Path, measures: list[ScoreMeasure]) -> list[str]:
         for measure in measures:
             for _ in range(1 + measure.rests_after):
                 owner[next(numbers, None)] = measure
-    except Exception as exc:  # 自检出错不能挡住导出
+    except Exception as exc:  # Self-check errors must not block export
         return [f"MusicXML 自检没做完：{exc}"]
     overall: list[str] = []
     for number, text in problems:
@@ -603,14 +607,14 @@ def self_check(path: Path, measures: list[ScoreMeasure]) -> list[str]:
         if measure is None:
             overall.append(f"第 {number} 小节：MusicXML 自检：{text}")
         elif "时值" in text and any(classify_issue(issue).code == "meter_overflow" for issue in measure.issues):
-            continue  # 时值超出已经列过了
+            continue  # Duration overflow is already reported
         elif f"MusicXML 自检：{text}" not in measure.issues:
             measure.issues.append(f"MusicXML 自检：{text}")
     return overall
 
 
 def export_score(job_dir: Path, manifest: dict[str, Any], formats: tuple[str, ...] | list[str], title: str | None = None) -> list[Path]:
-    """从 score.musicxml 导出 Guitar Pro 文件（score.gp / .gpx / .gp5）和重新排版的 PDF（score_engraved.pdf）。"""
+    """Export Guitar Pro files (`score.gp` / `.gpx` / `.gp5`) and re-engraved PDF (`score_engraved.pdf`) from `score.musicxml`."""
     from video2score.engrave import musicxml_to_pdf
     from video2score.gpfile import export
 
@@ -620,7 +624,7 @@ def export_score(job_dir: Path, manifest: dict[str, Any], formats: tuple[str, ..
     check_formats(formats)
     artifacts = manifest.setdefault("artifacts", {})
     written = export(source, list(formats), job_dir, "score", title)
-    # 边写边记：后面打印 PDF 失败时，已经写好的 Guitar Pro 文件不丢。
+    # Record each exported file as it completes so Guitar Pro outputs are preserved even if PDF engraving fails afterward.
     for path in written:
         artifacts[path.suffix[1:]] = relative_to_job(job_dir, path)
     if "pdf" in formats:
@@ -635,7 +639,7 @@ def _notation(measures: list[CleanMeasure]) -> str:
     return kinds.most_common(1)[0][0]
 
 
-# 乐谱开头那一段（乐器名、调弦字母）存在小节库里。
+# Opening prefix (instrument name, tuning letters) and tempo strip stored inside the measure library.
 _PREFIX = "measures/prefix.png"
 _TEMPO = "measures/tempo.png"
 
@@ -649,9 +653,9 @@ def write_score_pdf(
     artist: str = "",
     credit: str = "",
 ) -> list:
-    """排版写 PDF：每行开头放谱号、调号（小节自带的切掉），上方印这一行第一小节的号；
-    第一行最前面放乐谱开头的乐器名、调弦字母（prefix，和第一小节同一线距、同样的行）。
-    首页写曲名、原唱，每页页脚写出处（credit：视频作者和链接）。"""
+    """Typeset and write the screenshot PDF: prepend clef/key header to each system (cropping per-measure duplicates) and print the system's first measure number above;
+    place the opening instrument/tuning prefix before the first system (same staff spacing and rows as measure 1).
+    Write title and artist on page 1, and source attribution (`credit`) in every page footer."""
     header = extract_header(cleaned)
     opening = None
     if prefix is not None and cleaned:
@@ -667,16 +671,16 @@ def write_score_pdf(
 
 
 def _is_multirest(measure: CleanMeasure) -> bool:
-    """干净图里五线谱中线上有合并休止的粗横杠。"""
+    """Return True if the cleaned image has a thick multirest bar centered on the middle line of the standard staff."""
     geo = geometry(measure.staff_top, measure.lines, measure.layout, measure.kind, measure.spacing, measure.left_bar, measure.right_bar)
     return has_multirest((255.0 - measure.image.astype(np.float32)) / 255.0, geo)
 
 
 def fill_numbers(numbers: list[int | None], rests: list[bool] | None = None) -> list[int | None]:
-    """读不出的号按前一个号 +1 补上。第一格读不出时算第 1 小节（开头那格带谱号，号常读不出；
-    它也常是合并休止，按后面的号往回推会推错）。
+    """Fill unreadable measure numbers by incrementing +1 from the predecessor. Default an unreadable first measure to 1
+    (measure 1 carries a clef that often obscures its number, and may also be a multirest so backward inference would be wrong).
 
-    rests 标出哪几格是合并休止：它后面那格不知道跳了几个号，不按 +1 补，改从后面读到的号往回推。
+    `rests` marks multirest measures: because the measure count skipped after a multirest is unknown, do not increment past it—infer backward from subsequent numbers instead.
     """
     filled = list(numbers)
     rests = rests or [False] * len(filled)
@@ -692,7 +696,7 @@ def fill_numbers(numbers: list[int | None], rests: list[bool] | None = None) -> 
 
 
 def rewrite_pdf(job_dir: Path, link: str | None = None) -> Path:
-    """用小节库里已经清洗好的图重新排版（不重跑视频）。"""
+    """Re-typeset `score.pdf` from already-cleaned measure images in the library without re-running video capture."""
     manifest = load_manifest(job_dir)
     if manifest.get("vector"):
         raise RuntimeError("这个作业是矢量 PDF 转的，score.pdf 就是原谱，不用重新排版。")
@@ -724,9 +728,9 @@ def rewrite_pdf(job_dir: Path, link: str | None = None) -> Path:
 
 
 def video_of(manifest: dict[str, Any], link: str | None = None, say: Callable[[str], None] | None = None) -> VideoInfo | None:
-    """作业的视频信息。manifest 里存了就直接用；没存（或另给了原视频链接 link）就按来源查一次，存进 manifest。
+    """Return cached video metadata for a job, or fetch and store it in `manifest` using the source (or explicit `link`).
 
-    本地视频没给链接时没有可查的。查不到不报错（谱照样出，只是没有曲名、出处）。
+    Local videos without a `link` have nothing to look up. Lookup failures are non-fatal (score generation proceeds without title/credit).
     """
     source = manifest["source"]
     if link is None and source.get("video"):
@@ -744,8 +748,8 @@ def video_of(manifest: dict[str, Any], link: str | None = None, say: Callable[[s
 
 
 def score_info(manifest: dict[str, Any]) -> tuple[str, str, str]:
-    """(曲名, 原唱, 出处)。界面上改过的曲名、原唱（manifest 的 title、artist）优先；
-    没有视频信息时曲名按来源（文件夹名、链接），原唱和出处空着。"""
+    """Return `(title, artist, credit)`. User-edited `title`/`artist` in `manifest` take precedence;
+    without video metadata, derive the title from the source (folder name or URL) and leave artist and credit empty."""
     source = manifest["source"]
     info = VideoInfo.from_dict(source["video"]) if source.get("video") else None
     if info is None:
@@ -759,17 +763,17 @@ def _title(kind: str, ref: str) -> str:
     if kind != "local":
         return ref
     path = Path(ref)
-    # 界面上拖进来的视频存在上传目录里：用文件名（不带扩展名）。
+    # Videos dropped into the UI live in UPLOADS_DIR: use the filename stem.
     if path.parent == UPLOADS_DIR:
         return path.stem
-    # source.mp4、video.mp4 这种通用名没意义，用所在文件夹名（一般是曲名）。
+    # Generic stems like source.mp4 / video.mp4 carry no song info; fall back to the enclosing folder name.
     if path.stem.split("-")[0].lower() in ("source", "video"):
         return path.parent.parent.name if path.parent.name == "download" else path.parent.name
     return path.name
 
 
 def _save_library(job_dir: Path, slots: list[Slot], cleaned: list[CleanMeasure]) -> Path:
-    """每个小节一张干净的图，外加 measures.json：下一步识别 TAB、五线谱时从这里读。"""
+    """Save one cleaned PNG per measure plus `measures.json` for downstream TAB and standard-notation recognition."""
     measure_dir = job_dir / "measures"
     measure_dir.mkdir(exist_ok=True)
     records: list[dict[str, Any]] = []
@@ -806,7 +810,7 @@ def _save_library(job_dir: Path, slots: list[Slot], cleaned: list[CleanMeasure])
 
 
 def _write_debug(job_dir: Path, tracker: Tracker, slots: list[Slot]) -> None:
-    """帧间对应记录，以及每个小节的小节号区域拼图（用来肉眼检查顺序）。"""
+    """Dump frame-to-frame transition logs and a contact sheet of measure-number patches for visual ordering inspection."""
     debug = job_dir / "debug"
     debug.mkdir(exist_ok=True)
     lines = [
@@ -826,7 +830,7 @@ def _write_debug(job_dir: Path, tracker: Tracker, slots: list[Slot]) -> None:
         read = "?" if slot.number is None else str(slot.number)
         cv2.putText(cell, f"{index}: {read}", (2, 11), cv2.FONT_HERSHEY_SIMPLEX, 0.35, 0, 1)
         cells.append(cell)
-    # 每个小节号区域另存一张，方便核对和做识别测试用的样本。
+    # Save each measure-number patch individually for manual verification and OCR test sampling.
     label_dir = debug / "labels"
     label_dir.mkdir(exist_ok=True)
     for index, slot in enumerate(slots, start=1):

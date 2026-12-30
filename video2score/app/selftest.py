@@ -1,9 +1,11 @@
-"""打包后的自检（`video2score --selftest`，CI 构建完跑）：起服务、调接口，在中文目录里把一段合成视频转成谱，
-再把一份合成的小谱导出成 Guitar Pro 文件和排版 PDF。
+"""Post-packaging self-test (`video2score --selftest`, run after CI build): starts the server,
+calls the API, transcribes a synthetic video inside a non-ASCII (Chinese) directory, and exports
+a synthetic mini-score to Guitar Pro formats and an engraved PDF.
 
-用到的是包里自带的东西：网页、GP 模板、冻结的字形模板、下载和登录用的库、Node、alphaTab、Puppeteer 和 chrome-headless-shell。
-打包后的程序一定要导得出 PDF；从仓库跑自检时没有浏览器才跳过。
-中间文件放在数据目录下的 selftest/中文目录/（路径问题要在这里暴露），做完删掉。
+Exercises bundled assets: web UI, GP templates, frozen glyph templates, download/login libraries,
+Node, alphaTab, Puppeteer, and chrome-headless-shell.
+Packaged builds must produce an engraved PDF; running from source skips PDF export when no browser is found.
+Intermediate files live under a non-ASCII subdirectory in `data/selftest/` (to catch non-ASCII path issues) and are removed afterward.
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ from video2score import jobs, paths
 
 
 def _convert_video(folder: Path) -> None:
-    """合成一段滚动的 TAB 视频，走一遍转谱主流程。"""
+    """Synthesize a scrolling TAB video and run it through the main transcription pipeline."""
     import cv2
 
     from video2score.run import Options, run
@@ -30,7 +32,7 @@ def _convert_video(folder: Path) -> None:
     riff = ["4", "4", "4", "4"]
     strip = draw_tab_strip([riff, ["5", "7"], riff, ["2", "2", "3"], riff, ["9"]], measure_width=180)
     last = strip.shape[1] - 640
-    # cv2.VideoWriter 写不了中文路径（读可以）：切进目录写相对文件名。
+    # cv2.VideoWriter cannot write non-ASCII paths (reading works): chdir and write a relative filename.
     with contextlib.chdir(folder):
         writer = cv2.VideoWriter("clip.avi", cv2.VideoWriter_fourcc(*"MJPG"), 10, (640, 360))
         for offset in [0] * 12 + list(range(0, last, 12)) + [last] * 12:
@@ -48,7 +50,7 @@ def _convert_video(folder: Path) -> None:
 
 
 def _check_download_libraries() -> None:
-    """下载和登录用的库（不联网、不读 Cookie）。它们用到时才导入，漏打包了别的检查发现不了。"""
+    """Verify download and login libraries (offline, without reading cookies). They are imported lazily, so missing packaging dependencies would not be caught elsewhere."""
     import certifi
     import qrcode
     import yt_dlp
@@ -59,7 +61,7 @@ def _check_download_libraries() -> None:
 
     with requests.Session(impersonate="chrome124"), yt_dlp.YoutubeDL(ytdlp_options()):
         pass
-    # 这两样是数据文件，缺了照样能导入。
+    # Both are bundled data files; imports succeed even if they are missing.
     assert Path(certifi.where()).is_file(), "缺少 certifi 的根证书"
     assert yt_dlp_ejs.yt.solver.core() and yt_dlp_ejs.yt.solver.lib(), "缺少 yt_dlp_ejs 的脚本"
     buffer = io.BytesIO()

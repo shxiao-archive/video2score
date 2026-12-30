@@ -1,4 +1,4 @@
-"""从真实视频取的数字模板，以及字形缩放和相关计算（读品位、小节号、拍号都用）。"""
+"""Digit templates extracted from real videos, plus glyph scaling and correlation helpers (used for frets, measure numbers, and time signatures)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import numpy as np
 from PIL import Image
 
 
-# 左上角小节号的常见字形。排练号和品位数字不在这组里。
+# Common glyphs for top-left measure numbers. Rehearsal marks and fret digits are not in this set.
 _DIGIT_TEMPLATES = (
     (9, "000000000000003399900000089900099100190000011900190000011900980000000950970000000790970000000790790000000690099900033990099900033990008899600950000000033900000000099800000000999000000008900000000008900000002299000000999900000000000000000000"),
     (0, "000000000000000089900000009900099000094400022900094400022900190000000900790000000940990000000990990000000990990000000990990000000990990000000990990000000980690000000940090000000900094400011900094400011900009900099000000099900000000000000000"),
@@ -41,7 +41,7 @@ _DIGIT_BANKS = _digit_banks()
 
 
 def _fit_glyph(crop: np.ndarray) -> np.ndarray:
-    """把数字缩成和模板一样的 20×12，高度固定，左右居中。"""
+    """Resize a digit crop to the 20x12 template size with fixed height, horizontally centered."""
     height, width = crop.shape
     scale = 18.0 / max(1, height)
     resized_w = max(1, int(round(width * scale)))
@@ -57,14 +57,14 @@ def _fit_glyph(crop: np.ndarray) -> np.ndarray:
     return canvas
 
 
-# 模板库摊成的矩阵（每行去均值、每行的模长），按库对象缓存；按曲子学的库每首新建一个，只留最近几个。
+# Flattened template-bank matrices (zero-mean rows and row norms), cached by bank object; per-song learned banks create a new instance each time, so only keep the latest few.
 _MATRICES: dict[int, tuple[object, tuple[int, ...] | None, np.ndarray, np.ndarray]] = {}
 
 
 def corr_all(canvas: np.ndarray, bank) -> list[float]:
-    """canvas 和库里每个模板的 _glyph_corr（去均值后的归一化相关），按库的顺序。
+    """Compute _glyph_corr (zero-mean normalized correlation) between canvas and every template in bank, preserving bank order.
 
-    整个库摊成一个矩阵一次乘完，结果和逐个算一样；读谱时每个字要和几百个模板比，逐个算太慢。
+    Flattens the bank into a matrix for a single matrix-vector product with identical results; during score reading each glyph is compared against hundreds of templates, so per-template loops are too slow.
     """
     entry = _MATRICES.get(id(bank))
     if entry is None or entry[0] is not bank:
@@ -99,12 +99,12 @@ def _glyph_corr(left: np.ndarray, right: np.ndarray) -> float:
     return float(np.dot(aa.ravel(), bb.ravel()) / denom)
 
 
-# 字形里有几个圈，可能是哪些数字（圈可能没封口，没有圈的不限）。
+# Candidate digits given the number of enclosed holes in a glyph (loops may be open, so 0 holes imposes no restriction).
 _HOLES = {1: "04689", 2: "8"}
 
 
 def _holes(piece: np.ndarray) -> int:
-    """字形里围住的空白有几块（不和外边相连的背景连通块）。"""
+    """Count enclosed background regions inside a glyph (background connected components not touching the border)."""
     padded = np.pad(~piece, 1, constant_values=True).astype(np.uint8)
     count, labels = cv2.connectedComponents(padded, connectivity=4)
     outside = labels[0, 0]

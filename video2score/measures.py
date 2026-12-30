@@ -1,4 +1,4 @@
-"""把一帧切成完整的小节。只留两侧都有小节线的，切残的边缘小节等它完整出现再收。"""
+"""Slice a video frame into complete measures, keeping only measures bounded by barlines on both sides (clipped edge measures wait until they appear whole)."""
 
 from __future__ import annotations
 
@@ -14,43 +14,43 @@ import numpy as np
 from video2score.frames import Frame, inverted, score_box
 from video2score.staff import Staff, System, chroma, find_systems, level_steps
 
-# 两个进程级设置放在这里：命令行、界面、打包版转谱都要导入这个模块，界面启动时又不导入它（不拖慢启动）。
-# 默认 5 毫秒才换一次线程，主线程老在等工作线程（MeasureFinder.scan、run._clean_slots）放开 GIL。
+# Two process-wide settings placed here: CLI, UI, and packaged builds all import this module when converting, while UI startup skips it (avoiding startup overhead).
+# Default 5 ms switch interval leaves the main thread waiting on worker threads (MeasureFinder.scan, run._clean_slots) to release the GIL.
 sys.setswitchinterval(0.0005)
-# OpenCV 默认开满线程，图小、分下去大半在空转，还和工作线程抢核。它不认环境变量 OPENCV_FOR_THREADS_NUM，只能导入后设。
+# OpenCV defaults to spawning all threads, wasting cycles on small patches and contending with worker threads; it ignores OPENCV_FOR_THREADS_NUM so set it after import.
 cv2.setNumThreads(1)
 
-# 小节上下各留几个线距：上面是小节号、高音和演奏记号，下面是 TAB 下方的节奏符干。
+# Vertical padding (in staff spaces) above/below the staves: above for measure numbers, high notes, and articulations; below for TAB rhythm stems.
 PAD_ABOVE = 6.0
-# 行首格另截的速度条：从小节图上沿再往上 ABOVE_EXTRA 个线距，截到上沿往下 ABOVE_OVERLAP 个线距
-# （速度记号有时印到谱表上方 9 个线距，横跨或高出小节图上沿，这一条里是完整的）。
+# Extra tempo strip cropped above the system-start measure: spans from ABOVE_EXTRA Sp above the measure top to ABOVE_OVERLAP Sp below it
+# (tempo markings can sit up to 9 Sp above the staff, straddling or clearing the measure crop top).
 ABOVE_EXTRA = 4.0
 ABOVE_OVERLAP = 2.0
 PAD_BELOW = 4.5
-# 小节号所在的一块：小节线左边、右边、上面各几个线距。
+# Measure-number label region relative to the left barline (in staff spaces).
 LABEL_LEFT = 2.5
 LABEL_RIGHT = 5.5
 LABEL_ABOVE = 3.0
-# 下沿停在第一条谱线上方一点。GP 的小节号几乎贴着谱线。
+# Stop slightly above the top staff line (GP measure numbers nearly touch it).
 LABEL_BELOW = 0.15
-# 行首小节的号：谱号、调号、拍号右端往左、往右各几个线距。
+# System-start measure-number region relative to the right end of the clef/key/time-signature header (in staff spaces).
 HEAD_LABEL_LEFT = 1.0
 HEAD_LABEL_RIGHT = 4.5
-# 钉在谱头上方的“#129”在画面左边多宽以内找（线距）。
+# Search width (in staff spaces) from the left edge for a pinned "#129" badge above the header.
 _PINNED_WIDTH = 11.0
-# 整页模式下，一行里细横线占纸宽这么多就算谱线。
+# Minimum horizontal staff-line coverage ratio in page view.
 _PAGE_COVER = 0.2
-# 最后一行常只剩一两小节，谱线占不到上面那么多：只在已认出的最后一行下面用这个门槛再找（见 _short_last_row）。
+# Final system often has only 1-2 measures; search below the last detected system with this lower threshold (see `_short_last_row`).
 _SHORT_ROW_COVER = 0.1
-# 签名图的线距。要能分出 TAB 上的 3 和 5、符头差半个线距；再细就会被压缩噪点拖累。
+# Staff spacing (px) used for normalized measure signatures: fine enough to distinguish TAB '3' vs '5' and half-space notehead shifts without amplifying compression noise.
 _SIGNATURE_SPACING = 8.0
-# 翻页前后两截的重叠里，字对不上的比例在这以内才拼（和 same_measure 同一个口径）。
+# Max ink mismatch distance in the overlap region when stitching a split measure across a page turn (same threshold as `same_measure`).
 _JOIN_DISTANCE = 0.16
 
 
 @dataclass
 class Measure:
-    """一帧里的一个完整小节。坐标都是整帧坐标。"""
+    """A single complete measure detected in one frame (all coordinates in full-frame pixels)."""
 
     frame: int
     seconds: float
@@ -69,26 +69,26 @@ class Measure:
     head: np.ndarray | None = field(repr=False, default=None)
     label: np.ndarray | None = field(repr=False, default=None)
     label_valid: np.ndarray | None = field(repr=False, default=None)
-    # 比较号区的笔画时，哪些像素算数：在画面里（label_valid）、又没被播放位置的色框罩住（_beat_box）。
+    # Valid mask when comparing label strokes: pixels inside the frame (`label_valid`) and not covered by an active-beat highlight box (`_beat_box`).
     head_valid: np.ndarray | None = field(repr=False, default=None)
-    # 谱行第一小节才有：谱号、调号、拍号后面那一块。行首小节的号印在这儿，不在小节线上方。
+    # System-start measure only: region after the clef/key/time-signature header where system-start measure numbers are printed.
     head_label: np.ndarray | None = field(repr=False, default=None)
     head_label_valid: np.ndarray | None = field(repr=False, default=None)
-    # 彩色像素（光标、正在播放时变色的音符）在 darkness 里记成纸；这里存它们按亮度算的深浅（至少 1），别处是 0。
-    # 合成时彩色像素不算这一帧看到了，交给别的帧；每帧都是彩色的地方才用这里的值。
+    # Colored pixels (cursors, active colored notes) are zeroed out as paper in `darkness`; store their luminance-based darkness (>= 1) here, 0 elsewhere.
+    # During synthesis, colored pixels defer to other frames unless every frame is colored at that pixel.
     tinted: np.ndarray | None = field(repr=False, default=None)
-    # 谱行第一小节才有：它左边那一段（竖排的乐器名、TAB 左边的调弦字母）。
-    # 和 darkness 同样的行，宽 PREFIX_WIDTH（或 PREFIX_WIDTH_CUT）个线距，右端贴着 darkness 的左端。别的小节是 None。
+    # System-start measure only: strip immediately to its left (vertical instrument name, TAB tuning letters).
+    # Shares rows with `darkness`, spans `PREFIX_WIDTH` (or `PREFIX_WIDTH_CUT`) Sp wide, abutting `darkness` on the right; None for other measures.
     prefix: np.ndarray | None = field(repr=False, default=None)
-    # 谱行第一小节才有：横跨小节图上沿的一条（见 ABOVE_EXTRA），印得高的速度记号在这里是完整的。宽和 darkness 一样。
+    # System-start measure only: strip straddling the top edge of the measure crop (see `ABOVE_EXTRA`) so high tempo markings stay intact. Same width as `darkness`.
     above: np.ndarray | None = field(repr=False, default=None)
-    # 右边界是谱面框的右沿、不是小节线：这一格被截断了。
+    # Right boundary is the score-box right edge rather than a barline (measure is truncated).
     cut: bool = False
-    # 整行被画面下沿截断，只露出上面的五线谱（_cut_row）：只给追踪当参照，自己不出小节。cut 也是 True。
+    # System is clipped by the bottom frame edge so only the upper standard staff is visible (`_cut_row`): used as a tracking anchor only (`cut` is also True).
     clipped: bool = False
-    # 谱带视图里正在弹的那一格（_mark_playing）。
+    # Currently playing measure highlighted in scrolling-band view (`_mark_playing`).
     playing: bool = False
-    # 追踪时读出的小节号和把握（track.Tracker 填写；读不出为 None）。
+    # Measure number and confidence read during tracking (populated by `track.Tracker`; None if unreadable).
     number: int | None = None
     number_score: float = 0.0
 
@@ -98,38 +98,38 @@ class Measure:
 
     @property
     def origin(self) -> tuple[int, int]:
-        """darkness 左上角在整帧里的位置。"""
+        """Top-left `(x, y)` of `darkness` in full-frame coordinates."""
         return self.left - _MARGIN, int(round(self.top - PAD_ABOVE * self.spacing))
 
 
-# 小节线左右各多留几列，拼版时两边的线才不会被切掉。
+# Extra columns kept on each side of barlines so barlines aren't clipped during typesetting.
 _MARGIN = 3
-# 谱行开头左边截多宽（线距）：乐器名、调弦字母在这里面。
+# Width (in staff spaces) cropped to the left of a system start for instrument names and tuning letters.
 PREFIX_WIDTH = 10.0
-# 谱线一直通到画面左边（谱号被裁在画面外，左边只剩调号、拍号）时截这么宽：七个升号加两位数的拍号。
+# Wider prefix crop when staff lines run to the left frame edge (clef cropped off, leaving up to 7 sharps + 2-digit time signature).
 PREFIX_WIDTH_CUT = 16.0
 
 
 @dataclass
 class FrameMeasures:
-    """一帧里找到的谱行和完整小节。rows 是每行最上面那条线的 y。"""
+    """Systems and complete measures detected in one frame. `rows` stores the top staff-line y of each system."""
 
     frame: Frame
     box: tuple[int, int, int, int]
     rows: list[float]
     spacing: float
     measures: list[Measure]
-    # 钉在谱头上方的“#29”（ocr.read_pinned）：画面最左边露着的那一小节的号。没有是 None。
+    # Pinned "#29" badge above the header (`ocr.read_pinned`): number of the leftmost visible measure, or None.
     pinned: int | None = None
-    # 第一整格紧接着淡谱头的右沿（_dim_header），左边没有露着半截的：钉的就是它的号，不是它前面那格的。
+    # True when the first full measure immediately follows a dimmed header's right edge (`_dim_header`) with no partial measure in between, so `pinned` labels it directly.
     pinned_whole: bool = False
-    # 左边盖着一块固定的谱头（_panel_edge）。
+    # Fixed header panel covering the left edge (`_panel_edge`).
     panel: bool = False
-    # 盖着固定谱头、没有别的行时，罩住正在弹的那个音的色框（_beat_box）左边在哪一列。没有是 None。
+    # Left x-coordinate of the active-beat highlight box (`_beat_box`) in single-system panel mode, or None.
     beat: float | None = None
-    # 只有一行谱时，竖着贯穿谱线的细彩线在哪几列（_tinted_lines）：播放光标，也可能有彩色的谱头线。
+    # Column centers of thin colored vertical lines spanning the staves (`_tinted_lines`) in single-system mode (playhead or colored header line).
     tinted_lines: tuple[float, ...] = ()
-    # 整页视图里检出或残留但没收进小节的完整谱行数（只用于整首提醒，不改识别结果）。
+    # Count of complete systems in page view that were detected or left uncollected (used only for song-level warnings; does not alter recognition).
     uncollected_rows: int = 0
 
 
@@ -140,8 +140,9 @@ def frame_measures(
     page: bool = False,
     open_end: bool = False,
 ) -> FrameMeasures | None:
-    """scale > 1：谱面太小，找到谱面框以后把框里放大这么多倍再找（见 survey）。之后的坐标都是放大后的整帧坐标。
-    page：整页视图，谱面框框整张白纸。open_end 见 staff.find_systems。"""
+    """Detect systems and slice measures in `frame`.
+    `scale > 1`: upscale the detected score box when staff spacing is too small (see `survey`); all returned coordinates are in upscaled full-frame space.
+    `page`: page view where the score box spans the full sheet. See `staff.find_systems` for `open_end`."""
     box = score_box(frame.rgb, ratios, page)
     if box is None:
         return None
@@ -152,15 +153,14 @@ def frame_measures(
         x0, y0 = int(round(x0 * scale)), int(round(y0 * scale))
         x1, y1 = x0 + crop.shape[1], y0 + crop.shape[0]
         box = (x0, y0, x1, y1)
-    # 整页视图的谱面框是整张纸：最后一行常常没排满（只剩几个小节），谱线只占纸宽的三四成。
-    # 灰度、色差下面找谱行、算深浅、找谱带边都要用，这块裁图只算一次。
+    # In page view the score box covers the full page; the final system often spans only 30-40% of page width.
+    # Grayscale and chroma are reused by system detection, darkness mapping, and band-edge detection, so compute once per crop.
     gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
     color = chroma(crop)
     systems = find_systems(crop, _PAGE_COVER if page else 0.40, gray, color, open_end)
     if page and len(systems) > 1:
-        # 整页视图每一行谱的结构都一样（比如五线谱 + TAB）。最上、最下那行线数比别的行少，是被画面边沿切掉了一截
-        # （只露出五线谱或只露出 TAB，符干还会被当成小节线），这一帧不收，等它整行出现。
-        # 切掉一截的 TAB 和窗口边框线凑成一组时，这一行会拆成两截：从两头往里去，直到完整的一行。
+        # Every system in page view shares the same staff layout (e.g., staff+tab). Top/bottom systems with fewer lines
+        # are vertically clipped by the viewport (only staff or only TAB showing, where stems mimic barlines); trim from both ends until complete.
         lines = [sum(staff.count for staff in system.staves) for system in systems]
         whole = [index for index, count in enumerate(lines) if count == max(lines)]
         systems = systems[whole[0] : whole[-1] + 1]
@@ -174,7 +174,7 @@ def frame_measures(
     measures: list[Measure] = []
     dim = _dim_header(darkness, tinted, systems[0]) if len(systems) == 1 else None
     if dim is not None:
-        # 淡谱头还原成正常的深浅，当成固定的谱头：它盖着的半格不收，谱线的左端补成谱头的左边界。
+        # Restore the dimmed header to normal ink darkness and treat it as a fixed header panel: skip the partial cell underneath and add its left staff end.
         start, edge, gain = dim
         darkness[:, :edge] = np.minimum(255.0, darkness[:, :edge] * gain).astype(np.uint8)
         systems[0] = replace(systems[0], bars=(start, *systems[0].bars))
@@ -219,8 +219,9 @@ def frame_measures(
 
 
 def _cut_row(systems: list[System], height: int) -> System:
-    """谱带里最后一行只露出上半截（五线谱，或者连五线谱都缺了最下一条线，TAB 在画面外）时，按上面完整的一行补齐谱线，标成 clipped。
-    单独收的话，它是一排没有 TAB 的小节；整行出现以后又收一遍。补齐了，追踪才知道翻过去的是哪一行。"""
+    """When the bottom system in a scrolling band only shows its upper half (standard staff, or even missing its bottom line,
+    with TAB outside the frame), extrapolate its full staves from an upper complete system and mark it `clipped`.
+    Capturing it standalone would produce TAB-less duplicates before the full system scrolls in; completing it lets the tracker recognize it."""
     last = systems[-1]
     whole = max(systems[:-1], key=lambda system: sum(staff.count for staff in system.staves))
     first, model = last.staves[0], whole.staves[0]
@@ -237,12 +238,12 @@ def _cut_row(systems: list[System], height: int) -> System:
 
 
 def _mark_playing(rgb: np.ndarray, box: tuple[int, int, int, int], measures: list[Measure]) -> None:
-    """整小节罩着一层淡色、标出正在弹的是哪一格：底色和别的格都不一样的那一格，记到 Measure.playing。"""
+    """Detect a single full-measure active highlight tint (background color distinct from all other measures) and set `Measure.playing`."""
     if len(measures) < 3:
         return
     paper = []
     for measure in measures:
-        # 只看五线谱那几行：半截的谱行只露出这些。
+        # Sample only the upper standard-staff rows, which are visible even on clipped systems.
         top, bottom = int(measure.top) - box[1], int(measure.top + 3 * measure.spacing) - box[1]
         paper.append(np.median(rgb[top:bottom, measure.left - box[0] : measure.right - box[0] : 6].reshape(-1, 3), axis=0))
     apart = np.abs(np.stack(paper) - np.median(np.stack(paper), axis=0)).max(axis=1)
@@ -252,9 +253,9 @@ def _mark_playing(rgb: np.ndarray, box: tuple[int, int, int, int], measures: lis
 
 
 class MeasureFinder:
-    """逐帧找小节，并记住谱面是白底黑字还是黑底白字。
+    """Detect measures frame by frame while remembering whether the score is dark-on-light or light-on-dark.
 
-    先按上一次成功的方向找；找不到再反过来试一次。只有转场、片头的帧会两边都试。
+    Tries the last successful polarity first and falls back to the opposite polarity only on misses (e.g., intros or transitions).
     """
 
     def __init__(
@@ -270,7 +271,7 @@ class MeasureFinder:
         self.found = {False: 0, True: 0}
 
     def __call__(self, frame: Frame, open_end: bool = False, first: tuple[bool, FrameMeasures | None] | None = None) -> FrameMeasures | None:
-        """first：(方向, 结果)，这一帧已按某个方向算好的（scan 在线程里先算的）；方向和这次先试的一样就不再算。"""
+        """`first`: optional `(invert, result)` precomputed by `scan` in a worker thread; reused if it matches the current primary polarity."""
         for invert in self._order:
             if first is not None and first[0] == invert:
                 found = first[1]
@@ -284,8 +285,9 @@ class MeasureFinder:
         return None
 
     def scan(self, frames: Iterable[Frame], ahead: int = 4, workers: int = 2) -> Iterator[tuple[Frame, FrameMeasures | None]]:
-        """逐帧 (帧, self(帧))，但后面几帧先在线程里按现在先试的方向算好（cv2、numpy 多半放开 GIL，两个线程约快一半）。
-        取用时再走 __call__：先试的方向变了或没找到，照旧当场再算，所以结果和逐帧调用一样。"""
+        """Yield `(frame, self(frame))` while speculatively precomputing upcoming frames in worker threads using the current polarity
+        (cv2/numpy release the GIL, giving ~2x throughput with 2 workers). Results pass through `__call__` on consumption,
+        recomputing synchronously if polarity flipped or missed, so output is identical to sequential calls."""
         with ThreadPoolExecutor(workers) as pool:
             queue: deque[tuple[Frame, bool, Future]] = deque()
             source = iter(frames)
@@ -309,20 +311,20 @@ class MeasureFinder:
 
 
 def join_turn(before: FrameMeasures, after: FrameMeasures, finder: MeasureFinder) -> Measure | None:
-    """整屏翻页时被画面右边截断的那一小节，拼回整格。
+    """Stitch a measure split across a full-screen page turn back into a complete measure.
 
-    翻页前它只露出左半（有左线和号），翻页后只露出右半（左线在画面外），两截都不算完整小节。
-    有的视频翻页后从截断处或更早接着显示，两截有一段重叠：在重叠里找出两页差多少，把两帧左右接成一张宽图，
-    照常切小节，跨过接缝的那一格就是它。找不到重叠（翻页后真的少了一截）就不拼。
+    Before the turn only its left half is visible; after the turn only its right half is visible, so neither counts as complete.
+    When the post-turn page overlaps part of that measure, find the horizontal shift in the overlap, concatenate both frames
+    horizontally into one wide image, and slice normally to extract the seam-spanning measure. Return None if no overlap exists.
     """
     if finder.page or any(value is not None for value in finder.ratios):
-        # shortcut: 整页视图、手动框谱面时不拼（框和坐标要另算），遇到这样翻页的视频再补。
+        # Shortcut: skip stitching in page view or with manual crop ratios (box/coordinate transforms would need separate handling).
         return None
     if len(before.rows) != 1 or len(after.rows) != 1 or not before.measures or not after.measures:
         return None
     if abs(after.spacing - before.spacing) > 0.06 * before.spacing or abs(after.rows[0] - before.rows[0]) > 0.3 * before.spacing:
         return None
-    # 小节坐标是放大后的，画面没放大：都换回画面上的像素来比、来接，接好的图再照样放大切小节。
+    # Measure coordinates are upscaled while frame pixels are not: convert back to native frame pixels to match/stitch, then slice at `scale`.
     scale = finder.scale
     spacing = before.spacing / scale
     lines = [(before.measures[0].top + line) / scale for line in before.measures[0].lines]
@@ -332,28 +334,28 @@ def join_turn(before: FrameMeasures, after: FrameMeasures, finder: MeasureFinder
     start = _faded_until(after.frame.rgb, lines, spacing, int(round(after.box[0] / scale)), first)
     need = int(round(2.0 * spacing))
     if first - start < need:
-        # 淡谱头的行首竖线被当成了小节线，谱头和它没盖住的半格一起成了“一小节”：这一格的右线才是截断那一格的右线。
-        # 谱头从行首竖线往右至少盖住一个谱号；只多盖出几个像素的，那条“线”是谱头右边的明暗分界（画面正在淡出），不拼。
+        # The dimmed header's left vertical edge was treated as a barline, turning the header + exposed remnant into a single "measure":
+        # its right barline is the split measure's right barline. Require the faded header to span at least a clef width (a few pixels is just a fade edge).
         remnant = int(round(min(measure.right for measure in after.measures) / scale))
         faded = _faded_until(after.frame.rgb, lines, spacing, int(round(after.box[0] / scale)), remnant)
         if faded - first >= need:
             first, start = remnant, faded
     if end - last < need or first - start < need:
         return None
-    # 只比谱线那几行：上面的小节号、下面的符干在两页里露出的多少不一样。
+    # Compare only the staff-line rows: measure numbers above and stems below may be cropped differently across pages.
     y0 = max(0, int(round(lines[0] - 0.5 * spacing)))
     y1 = int(round(lines[-1] + 0.5 * spacing))
     a, b = _glyph_mask(before.frame.rgb[y0:y1], spacing), _glyph_mask(after.frame.rgb[y0:y1], spacing)
     best: tuple[float, int] | None = None
-    # 翻页后的左沿落在截断那一格里（last 到 end 之间），那一格的右线在翻页前的画面外。
-    # 从重叠最长的试起，取第一个对得上的（挨着的几个像素都对得上时取最准的）：
-    # 一拍一个同样的和弦时，错开一拍也对得上，翻页后多半从那一格开头附近接着显示。
+    # The post-turn left edge falls inside the split measure (between `last` and `end`), whose right barline lies off-screen in `before`.
+    # Scan from longest overlap first and take the first matching local minimum (repeated chords per beat could match shifted by a beat,
+    # whereas page turns usually resume near the start of the split measure).
     for shift in range(last - start + 1, end - start - need + 1):
         if first + shift <= end:
             continue
         left = start + shift
         pa, pb = a[:, left:end], b[:, left - shift : end - shift]
-        if pa.sum() + pb.sum() < 0.5 * spacing * spacing:  # 重叠里至少有一两个字
+        if pa.sum() + pb.sum() < 0.5 * spacing * spacing:  # Require at least 1-2 glyphs in the overlap
             continue
         distance = signature_distance(pa, pb)
         if best is not None and distance >= best[0]:
@@ -374,13 +376,14 @@ def join_turn(before: FrameMeasures, after: FrameMeasures, finder: MeasureFinder
 
 
 def _faded_until(rgb: np.ndarray, lines: list[float], spacing: float, left: int, first: int) -> int:
-    """有的软件翻页后把谱头淡淡地钉在画面左边，盖住滚到它底下的谱：谱线从 left 起一路是淡的，过了谱头才变回正常的深浅。
-    返回谱头盖到哪一列；左边没有淡掉的一截返回 left。first 是第一根小节线，它右边的谱线拿来当正常的深浅。"""
+    """Detect a dimmed fixed header on the left after a page turn: staff lines stay faint from `left` across the header
+    and return to normal darkness afterward. Return the column where the dimmed region ends (or `left` if none).
+    `first` is the first barline; staff lines to its right establish normal darkness."""
     y0 = max(0, int(lines[0] - spacing))
     ink = darkness_map(rgb[y0 : int(lines[-1] + spacing) + 1])
     rows = [int(round(line)) - y0 for line in lines]
     profile = np.median([ink[max(0, row - 1) : row + 2].max(axis=0) for row in rows], axis=0).astype(np.uint8)
-    # 谱线被谱号、音符压着的几列忽深忽浅，半个线距里取中位数。
+    # Smooth over ~0.5 Sp with a median filter to ignore local darkness spikes from clefs and notes.
     profile = cv2.medianBlur(profile[None, :], 2 * max(1, int(round(0.25 * spacing))) + 1)[0]
     faint = np.flatnonzero(profile[left:first] < 0.7 * np.median(profile[first:]))
     if not faint.size or len(faint) < 0.7 * (faint[-1] + 1):
@@ -389,16 +392,16 @@ def _faded_until(rgb: np.ndarray, lines: list[float], spacing: float, left: int,
 
 
 def _glyph_mask(rgb: np.ndarray, spacing: float) -> np.ndarray:
-    """谱带上的字（布尔图），去掉比一个线距长的横线：谱线处处一样，比位移时只会帮倒忙；
-    背景插画让谱线时深时浅，不能按整行去。"""
+    """Boolean mask of notation glyphs with horizontal lines longer than 1 Sp removed: uniform staff lines hinder shift
+    alignment, and uneven background artwork prevents whole-row removal."""
     ink = (darkness_map(rgb) > 128).astype(np.uint8)
     lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, int(round(spacing))), np.uint8))
     return (ink > 0) & (lines == 0)
 
 
 def _short_last_row(crop: np.ndarray, gray: np.ndarray, color: np.ndarray, last: System) -> list[System]:
-    """整页视图里 last 下面那行没排满的谱（全曲结尾只剩一两小节）。和 last 结构、线距、左边都一样才算。
-    不能整张图放低门槛：满行上下的符杠也会凑成线，把真的谱行挤掉。"""
+    """Detect an underfilled final system below `last` in page view (only 1-2 measures at song end), requiring matching
+    staff structure, spacing, and left margin. Lowering the threshold page-wide would let beams mimic lines and disrupt full systems."""
     top = int(last.bottom + last.spacing)
     if gray.shape[0] - top < last.bottom - last.top:
         return []
@@ -420,7 +423,7 @@ def _uncollected_page_rows(
     systems: list[System],
     measures: list[Measure],
 ) -> int:
-    """整页视图里已收的谱行之外，页面内是否还有完整的五线谱+TAB 谱行没被收进来（只提醒，不改结果）。"""
+    """Count complete staff+tab systems on a page-view frame that were not collected into measures (diagnostic warning only)."""
     ref = next((system for system in systems if len(system.staves) >= 2), None)
     if ref is None:
         return 0
@@ -443,7 +446,7 @@ def _uncollected_page_rows(
         )
 
     missed = sum(1 for row, system in enumerate(systems) if row not in collected_rows and matches_ref(system))
-    # 只检查已收谱行之外高度够放下一整行的空白带，避免对整页重复扫谱线。
+    # Scan only uncovered vertical bands tall enough to hold a full system, avoiding redundant full-page scans.
     covered = sorted((system.top - margin, system.bottom + margin) for row, system in enumerate(systems) if row in collected_rows)
     if not covered:
         return missed
@@ -464,16 +467,16 @@ def _uncollected_page_rows(
 
 
 def _band_edges(gray: np.ndarray, system: System, upper: float, lower: float) -> tuple[float, float]:
-    """谱带的上下沿：谱线外侧第一条横贯画面的明暗分界。小节图不越过它。
+    """Clamp measure crops at the top/bottom edges of a scrolling band: the first full-width luminance step outside the staves.
 
-    谱带是贴在画面上的一条浅色半透明底，外面是插画。越过边沿收进来的插画，
-    每次都在同一位置（谱带按固定格子跳），投票也去不掉，只能在这里挡住。
+    A scrolling band is a light semi-transparent strip overlaid on background artwork. Artwork captured beyond the band
+    edge stays fixed at the same coordinates on stepped scrolls, so multi-frame voting cannot remove it—clip it here.
     """
     spacing = system.spacing
     left, right = max(0, system.left), min(gray.shape[1], system.right)
     if right - left < 64:
         return upper, lower
-    # 只算上下限之间那几行（整帧算一遍差分很慢，每帧每行谱都要算）。edge[i] 是第 r0+i 行到下一行的变化。
+    # Compute steps only between `upper` and `lower` (full-frame diffs every frame per system would be slow); `edge[i]` is row `r0+i` -> `r0+i+1`.
     r0 = max(0, int(upper) - 1)
     r1 = min(gray.shape[0], int(lower) + 2)
     edge = level_steps(gray[r0:r1, left:right], max(4, int(round(0.3 * spacing))))
@@ -494,9 +497,9 @@ def _band_edges(gray: np.ndarray, system: System, upper: float, lower: float) ->
 
 
 def _panel_edge(gray: np.ndarray, system: System) -> int | None:
-    """横向滚动的打谱软件把谱头（乐器名、谱号、调号、拍号）钉在画面左边，盖住滚过去的谱，右沿有一道阴影：
-    从谱线上方到下方，七成以上的行（露出半截的音会盖住几行）都在同一列突然变暗，再往右一点点亮回纸色。返回这一列（谱面框里的 x），没有返回 None。
-    小节线、符干、光标右边两三个像素就回到纸色，不是。"""
+    """Detect the drop-shadow edge of a fixed left header panel (instrument name, clef, key, time signature) in horizontal-scrolling
+    notation players: >= 70% of non-staff rows drop sharply at the same column then gradually brighten back to paper.
+    Returns that column (score-box x) or None. Barlines, stems, and cursors return to paper within 2-3 px and won't match."""
     spacing = system.spacing
     lines = np.concatenate([np.asarray(staff.lines, float) for staff in system.staves])
     rows = np.arange(max(0, int(system.top - spacing)), min(gray.shape[0], int(system.bottom + 0.5 * spacing)))
@@ -510,7 +513,7 @@ def _panel_edge(gray: np.ndarray, system: System) -> int | None:
     near = max(4, int(round(0.2 * spacing)))
     for x in np.flatnonzero(((drop >= 30) & (drop <= 140)).mean(axis=0) >= 0.7):
         profile = np.median(band[:, x : x + 2 + width], axis=0)
-        # 左边一刀切：再往左几列还是纸色。两边都慢慢变暗的是画面自带的暗纹；左边更黑的是小节线，右边挨着的是光标。
+        # Sharp left edge: a few columns left must still be flat paper (rules out soft vignettes or a barline beside a cursor).
         if x < 4 or abs(np.median(band[:, x - 4]) - profile[0]) > 6:
             continue
         if len(profile) == 2 + width and profile[2 + near] < profile[0] - 20 and profile[-1] >= profile[0] - 10 and (np.diff(profile[3:]) >= -4).all():
@@ -519,10 +522,10 @@ def _panel_edge(gray: np.ndarray, system: System) -> int | None:
 
 
 def _dim_header(darkness: np.ndarray, tinted: np.ndarray, system: System) -> tuple[int, int, float] | None:
-    """横向翻页的打谱软件把谱头（谱号、调号、拍号）淡淡地钉在画面左边：从谱线左端到谱头右沿，谱线、符号都只有正常的一半深，
-    过了右沿一下子变回正常。返回 (谱线左端, 谱头右沿, 右边比左边深几倍)，没有返回 None。
-    只认第一根小节线左边、里面有谱号的；慢慢变淡的（画面两边渐隐）、弹过的部分整段变淡的都不是。
-    印成彩色的谱头也不是：彩色像素在 darkness 里记成纸，乘几倍都还原不了。"""
+    """Detect a dimmed fixed header on the left in horizontal page-turning players: staff lines and symbols are roughly
+    half-strength from the staff start to the header edge, then jump to normal darkness. Returns `(start, edge, gain)` or None.
+    Requires a clef left of the first barline; excludes gradual edge vignettes, dimmed played regions, and colored headers
+    (colored pixels are zeroed in `darkness` and cannot be restored by scaling)."""
     from video2score.header import _clef_end
 
     spacing, staff = system.spacing, system.staves[0]
@@ -535,7 +538,7 @@ def _dim_header(darkness: np.ndarray, tinted: np.ndarray, system: System) -> tup
     if normal < 40 or not drawn.size:
         return None
     start = int(drawn[0])
-    # 谱线被谱号、拍号、音符压着的几列忽深忽浅：半个线距里取中位数，再找最后一处淡的。
+    # Smooth over ~0.5 Sp to ignore local ink spikes from clefs/meters/notes, then locate the last faint column.
     smooth = cv2.medianBlur(profile[None, :].astype(np.uint8), 2 * max(1, int(round(0.25 * spacing))) + 1)[0]
     faint = start + np.flatnonzero(smooth[start : system.bars[0]] < 0.7 * normal)
     if not faint.size or len(faint) < 0.7 * (faint[-1] + 1 - start):
@@ -550,7 +553,7 @@ def _dim_header(darkness: np.ndarray, tinted: np.ndarray, system: System) -> tup
         return None
     shade = float(np.median(profile[faint]))
     if shade < 0.25 * normal:
-        return None  # 那一段大半没有谱线，不是淡
+        return None  # Mostly missing staff lines rather than dimmed
     gain = normal / shade
     whole = np.minimum(255.0, darkness[:, :edge] * gain).astype(np.uint8)
     if _clef_end(255 - whole, list(staff.lines), staff.spacing, start, edge) is None:
@@ -559,10 +562,10 @@ def _dim_header(darkness: np.ndarray, tinted: np.ndarray, system: System) -> tup
 
 
 def _rest_left(darkness: np.ndarray, system: System, panel: int, right: int) -> int | None:
-    """钉住的谱头右沿 panel 和第一根小节线 right 之间，正好露着一整格的整小节休止：返回这一格的左边界，不是返回 None。
-    整小节休止画在小节正中，按它到右小节线的距离翻到左边就是左边界；没伸到谱头底下、那里又没有小节线，就是全曲第 1 小节：
-    它的谱头正好是钉住的那块，左边本来没有小节线。有音的第 1 小节看不出左边有没有被盖住，不认。
-    有的软件在 TAB 上也画一个同样的休止：上下对齐、一样大的不算别的墨。"""
+    """Detect a complete whole-measure rest between a pinned header edge `panel` and the first barline `right`, returning
+    its inferred left boundary or None. Because a whole rest sits centered in the measure, reflecting its distance from
+    `right` gives the left edge; if it stays clear of `panel` with no barline, it is measure 1 (whose header is the pinned panel).
+    Notes in measure 1 can't prove nothing is covered on the left, so they aren't matched. Matching echoed rests on TAB are allowed."""
     staff, spacing = system.staves[0], system.spacing
     x0 = panel + int(round(0.5 * spacing))
     if staff.count != 5 or right - x0 < 2 * spacing:
@@ -588,8 +591,8 @@ def _rest_left(darkness: np.ndarray, system: System, panel: int, right: int) -> 
 
 
 def _meter_left(darkness: np.ndarray, system: System, panel: int, right: int) -> int | None:
-    """淡谱头的右沿 panel 紧跟着一个拍号：拍号只印在小节开头，这一格从头露着，只有左边那道线压在谱头底下。
-    返回它的左边界（谱头右沿），不是返回 None。"""
+    """If a time signature immediately follows the dimmed header right edge `panel`, this measure is visible from its start
+    (only its left barline sits under the header). Return `panel` as its left boundary, or None."""
     from video2score.tabrhythm import time_signature
 
     staff = system.staves[0]
@@ -610,7 +613,7 @@ def _system_measures(
     panel: int | None = None,
     dim: bool = False,
 ) -> list[Measure]:
-    """darkness 只覆盖谱面框 box，坐标要减去框的左上角。panel 见 _panel_edge，dim 是 _dim_header 认出来的。"""
+    """Slice measures for one system. `darkness` covers only `box`, so subtract box origin. See `_panel_edge` for `panel` and `_dim_header` for `dim`."""
     dx, dy, box_right, box_bottom = box
     spacing = system.spacing
     min_width = max(48, int(round(spacing * 4.0)))
@@ -618,9 +621,9 @@ def _system_measures(
     lines = tuple(line + dy for staff in system.staves for line in staff.lines)
     height = int(round((PAD_ABOVE + PAD_BELOW) * spacing + (system.bottom - system.top)))
     found: list[Measure] = []
-    # 谱行开头只有谱号、调号、拍号的那一段（后面紧跟反复线）不算小节，并进第一小节左边的前缀图。
+    # A header-only segment (clef/key/time signature immediately followed by a repeat barline) is merged into measure 1's prefix rather than emitted as a measure.
     head_left: int | None = None
-    header_left: int | None = None  # 只有谱头的那一段的左边：有的谱把行首的号印在这儿，不在反复线上方
+    header_left: int | None = None  # Left edge of a header-only segment (some scores print the system-start measure number here instead of over the repeat barline)
     bars = _clef_edge(system, darkness) + list(system.bars)
     _erase_outline(darkness, system, bars)
     label_plain = _washed_label(darkness, tinted, system)
@@ -628,7 +631,7 @@ def _system_measures(
     labels: list = []
     for left, right in zip(bars, bars[1:]):
         if panel is not None and left < panel:
-            # 固定的谱头和它右边露出来的半格：只当谱头，并进第一小节左边的前缀图。
+            # Fixed header panel and any exposed partial cell to its right: absorb into measure 1's prefix.
             head_left = left if head_left is None else head_left
             whole_left = _rest_left(darkness, system, panel, right)
             if whole_left is None and dim:
@@ -656,24 +659,24 @@ def _system_measures(
         ox, oy = measure.origin
         width = measure.width + 2 * _MARGIN + 1
         patch = np.zeros((height, width), np.uint8)
-        # 超出画面或伸进相邻谱行的部分不收，记在 valid 里，合成时不参与投票。
+        # Exclude rows outside the frame or overlapping adjacent systems; record valid bounds so synthesis skips them.
         lo = max(oy, int(np.ceil(upper)), dy)
         hi = min(oy + height, int(np.floor(lower)), box_bottom)
         cx0 = max(ox, dx)
         cx1 = min(ox + width, box_right)
-        # 贴着画面右边截断的一格（staff.find_systems 的 open_end）右边留不出边距，照收。
+        # Accept a measure truncated right at the right edge (`staff.find_systems` with `open_end`) even without right margin.
         at_edge = right == system.edge and right + 4 >= box_right - dx
         if hi - lo < spacing * 3 or (cx1 - cx0 < width - 2 and not at_edge):
             continue
         patch[lo - oy : hi - oy, cx0 - ox : cx1 - ox] = darkness[lo - dy : hi - dy, cx0 - dx : cx1 - dx]
         measure.darkness = patch
         if not found:
-            # 谱行第一小节（开头那段谱线太短、不算小节时，是第二段）左边：乐器名、调弦字母（和只有谱头的那一段）。
+            # Left of the system's first measure: instrument name, tuning letters (plus any header-only segment).
             reach = PREFIX_WIDTH if head_left is not None or _lines_start_at(darkness, measure, box) else PREFIX_WIDTH_CUT
             measure.prefix = _prefix_patch(darkness, box, (ox, oy), (lo, hi), height, spacing, head_left, reach)
             measure.above = _above_patch(darkness, box, (ox, oy), upper, (cx0, cx1), width, spacing, frame.rgb if scale == 1.0 else None)
         colored = None if tinted is None else tinted[lo - dy : hi - dy, cx0 - dx : cx1 - dx]
-        # 一点彩色都没有就不存（合成时 None 和全 0 一样）：多数小节省下一块和 darkness 一样大的图，追踪时攒的观测里全是它。
+        # Omit `tinted` when completely zero (identical to None during synthesis) to save memory across accumulated tracker observations.
         if colored is not None and colored.any():
             measure.tinted = np.zeros((height, width), np.uint8)
             measure.tinted[lo - oy : hi - oy, cx0 - ox : cx1 - ox] = colored
@@ -682,12 +685,12 @@ def _system_measures(
         labels.append((measure, "label", _label_patch(label_plain, measure, box), _label_patch(label_ink, measure, box)))
         if not found and head_left is None and _lines_start_at(darkness, measure, box):
             end = _header_end(patch, measure)
-            # 只有 TAB 的谱行开头是“TAB”字样加拍号，后面的空小节也像只有谱头：要有五线谱才认。
+            # TAB-only systems start with "TAB" + meter and look header-only when followed by an empty bar, so require a standard staff.
             if end is not None and measure.layout and measure.layout[0][2] == "staff" and _header_only(patch, measure, end):
                 head_left = header_left = left
                 continue
             if end is not None:
-                # 右边不能伸到下一小节的号上。
+                # Keep the right bound clear of the next measure's number.
                 right_edge = min(end + HEAD_LABEL_RIGHT * spacing, measure.right - 1.0 * spacing)
                 span = (int(round(end - HEAD_LABEL_LEFT * spacing)), int(round(right_edge)))
                 if span[1] - span[0] >= 2.0 * spacing:
@@ -709,9 +712,9 @@ def _system_measures(
 
 
 def _erase_outline(darkness: np.ndarray, system: System, bars: list) -> None:
-    """就地去掉框住正在弹的那一小节的描边框。
-    框走到哪一格，哪一格就多出两横两竖：音少的小节变得不像它自己，框边穿过小节号，号也读不出。
-    框的两条竖边紧挨着两边的小节线，上下都伸出谱线，顶上或底下有横边把它们连起来。"""
+    """Erase in-place the rectangular playback outline box around the active measure.
+    The outline adds two horizontal and two vertical lines to whichever measure is playing, distorting sparse measures
+    and cutting through measure numbers. Its vertical edges hug the barlines, extend above and below the staves, and connect via top/bottom horizontal borders."""
     spacing, reach = system.spacing, int(round(1.5 * system.spacing))
     above = slice(int(round(system.top - 0.7 * spacing)), int(round(system.top - 0.2 * spacing)))
     below = slice(int(round(system.bottom + 0.2 * spacing)), int(round(system.bottom + 0.7 * spacing)))
@@ -726,7 +729,7 @@ def _erase_outline(darkness: np.ndarray, system: System, bars: list) -> None:
         if right - left < 4 * reach or not starts.size or not stops.size:
             continue
         x0, x1 = int(starts[0]), int(stops[-1])
-        # 竖边伸到哪一行：和框边同列的小节号会把它接长，取两条里短的。
+        # Find where the vertical borders end; a measure number aligned with one border can extend it, so take the shorter side.
         paper = darkness[:, [x0, x1]] < 100
         y0 = max(int(np.flatnonzero(up)[-1]) + 1 if up.any() else 0 for up in paper[: above.start].T)
         y1 = below.stop - 1 + min(int(np.flatnonzero(down)[0]) if down.any() else len(down) for down in paper[below.stop :].T)
@@ -741,8 +744,8 @@ def _erase_outline(darkness: np.ndarray, system: System, bars: list) -> None:
 
 
 def _wipe_line(view: np.ndarray, profile: np.ndarray, at: int) -> None:
-    """就地擦掉 view 第 at 行附近（差两行以内）那道细线，连两侧的淡边。profile 是各行的深浅。
-    线两侧还有墨的那几列是音符、数字、谱线穿过来的，原样留着。"""
+    """Erase in-place the thin line within ±2 rows of `at` in `view` (including anti-aliased fringes) using `profile`.
+    Preserve columns that have ink immediately above or below the line (crossing notes, digits, or staff lines)."""
     near = range(max(0, at - 2), min(len(profile), at + 3))
     first = last = max(near, key=lambda row: profile[row])
     if profile[first] < 100:
@@ -763,8 +766,9 @@ def _wipe_line(view: np.ndarray, profile: np.ndarray, at: int) -> None:
 
 
 def _beat_box(tinted: np.ndarray | None, system: System) -> np.ndarray | None:
-    """罩住正在弹的那个音的半透明色框占哪些列（连描边）：竖着贯穿谱线的彩色，宽一到四个线距。没有返回 None。
-    描边不够彩，会在号区里留下一圈细线，像是号不一样。再宽的是整小节的高亮，更窄的是光标，都不算。"""
+    """Return a boolean column mask of any semi-transparent active-beat highlight box (including border): colored pixels
+    spanning the staves vertically with width 1-4 Sp, or None. Its low-chroma border leaves faint lines in the label zone
+    that make numbers appear different. Wider regions are full-measure highlights and narrower ones are cursors."""
     if tinted is None or not tinted.any():
         return None
     rows = (tinted[int(system.top) : int(np.ceil(system.bottom)) + 1] > 0).mean(axis=0) >= 0.5
@@ -777,7 +781,7 @@ def _beat_box(tinted: np.ndarray | None, system: System) -> np.ndarray | None:
 
 
 def _tinted_lines(tinted: np.ndarray | None, system: System) -> list[float]:
-    """竖着贯穿谱线、不到半个线距宽的彩线，各在哪一列（中心）。"""
+    """Column centers of thin (< 0.5 Sp wide) colored vertical lines spanning the staves."""
     if tinted is None or not tinted.any():
         return []
     rows = (tinted[int(system.top) : int(np.ceil(system.bottom)) + 1] > 0).mean(axis=0) >= 0.9
@@ -786,9 +790,9 @@ def _tinted_lines(tinted: np.ndarray | None, system: System) -> list[float]:
 
 
 def _pick_labels(labels: list) -> None:
-    """每个号区在原图和补了彩色的那份之间挑。彩色的号只剩一圈描边、里面是彩色：补进来的彩色墨比原有的深色墨还多，
-    而且过半紧贴着深色墨（离它不到 0.2 个线距，被描边包着），才用彩色那份；成片离深色墨远的彩色是背景插画。
-    彩色的那些和黑字一样黑时不用比多少：深红的号色差正好在“彩色”的门槛上下，只被抹掉零星几块。"""
+    """Choose between plain and color-restored label patches. Colored measure numbers leave only a dark outline in `plain`,
+    so switch to `coloured` when the restored colored ink exceeds existing dark ink (or is as dark as black text, e.g., deep red
+    sitting right on the chroma threshold) and at least half of the added pixels hug the dark outline within 0.2 Sp (ruling out distant colored artwork)."""
     for measure, name, plain, coloured in labels:
         found = plain
         if plain is not None and coloured is not None:
@@ -804,23 +808,23 @@ def _pick_labels(labels: list) -> None:
             setattr(measure, name + "_valid", found[1])
 
 
-# 彩色小节号的像素至少这么深（darkness 的刻度）；更淡的彩色是背景。
+# Minimum darkness (on `darkness` scale) for colored measure-number pixels; lighter colors are background.
 _LABEL_TINT = 80
-# 彩色像素深到这么多就和黑字一样黑（背景插画、黑字边上染了色的一圈都淡得多）。
+# Colored pixels at least this dark match black ink (background artwork and color fringes around black text are much lighter).
 _LABEL_BLACK = 230
-# 彩色号的填充离它的深色描边不超过这么多线距。
+# Max distance (in staff spaces) from colored number fill to its dark outline.
 _LABEL_HUG = 0.2
 
 
 def _washed_label(darkness: np.ndarray, tinted: np.ndarray | None, system: System) -> np.ndarray:
-    """号区那几行里，成片的彩色（一个线距见方以上）是底色本身：半透明的谱带透着彩色的实拍画面，或者整格的高亮。
-    那里颜色说明不了什么，灰的号压在上面也带着底色：按本来的深浅算，不记成纸。细的彩色笔画不动，由 _label_ink 管。
-    只有 _label_patch 会截的那几行有内容；没有成片的彩色时原样返回 darkness。"""
+    """Restore luminance darkness over broad colored background patches (>= 1 Sp square) in the label band:
+    semi-transparent bands over colorful video footage or full-measure highlights tint gray measure numbers as well.
+    Thin colored strokes are left untouched for `_label_ink`. Populates only `_label_patch` rows; returns `darkness` unchanged if no broad patches exist."""
     if tinted is None or not tinted.any():
         return darkness
     label = _label_rows(system)
     side = max(3, int(round(system.spacing)))
-    # 数字的笔画颜色淡，在成片的底色上留下细缝：先补上再量够不够一片；一片的边上参差的那一圈也算进来。
+    # Digit strokes have lower chroma and leave thin cracks in solid colored backgrounds: close first before measuring patch size, then include ragged edges.
     colour = cv2.morphologyEx((tinted[label] > 0).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
     whole = cv2.morphologyEx(colour, cv2.MORPH_OPEN, np.ones((side, side), np.uint8))
     washed = (cv2.dilate(whole, np.ones((side, side), np.uint8)) > 0) & (colour > 0)
@@ -832,14 +836,14 @@ def _washed_label(darkness: np.ndarray, tinted: np.ndarray | None, system: Syste
 
 
 def _label_rows(system: System) -> slice:
-    """号区占的几行。上下各多留一行：_label_patch 按整帧坐标取整，可能差一行。"""
+    """Row slice covering the measure-number zone (padded by ±1 row to account for full-frame rounding in `_label_patch`)."""
     return slice(max(0, int(system.top - LABEL_ABOVE * system.spacing) - 1), max(0, int(system.top - LABEL_BELOW * system.spacing) + 2))
 
 
 def _label_ink(darkness: np.ndarray, tinted: np.ndarray | None, system: System) -> np.ndarray:
-    """读小节号用的深浅图：有的谱把小节号印成彩色，darkness 里彩色记成纸、号只剩一圈描边。
-    这里深的彩色像素按本来的深浅算墨（淡的是渗进来的背景插画），但竖着贯穿这行谱线的彩色列（播放光标）照旧记纸。
-    用不用由 _pick_labels 按整行决定。只有 _label_patch 会截的那几行有内容，别的行是 0。"""
+    """Build a darkness map for reading colored measure numbers: restore dark colored pixels (excluding pale background bleed)
+    while keeping full-height vertical colored cursor columns zeroed out. `_pick_labels` decides per patch whether to use this.
+    Populates only `_label_patch` rows (zeros elsewhere)."""
     if tinted is None or not tinted.any():
         return darkness
     rows = (tinted[int(system.top) : int(np.ceil(system.bottom)) + 1] > 0).mean(axis=0)
@@ -855,11 +859,10 @@ def _label_ink(darkness: np.ndarray, tinted: np.ndarray | None, system: System) 
 
 
 def _clef_edge(system: System, darkness: np.ndarray) -> list[int]:
-    """谱线一直通到画面左边缘、紧贴着边缘就是谱号时（视频把谱行开头的竖线裁在了画面外），画面边缘当这一行的左边界：
-    返回要补在最前面的那条“小节线”（darkness 的列），不是这种情况返回空。横向滚动的谱只有全曲开头印谱号，
-    别处被画面边缘截断的小节开头不会是谱号。被截断的一串连杠音符、画面边上的装饰花纹也又宽又高，像谱号：
-    有 TAB 时 TAB 开头还要有竖着叠起来的三个字母（窄而高）才算。
-    谱号也被裁掉、画面边上直接是调号的见 _key_edge。"""
+    """When staff lines reach the left frame edge and a clef sits right against it (system-start barline cropped off-screen),
+    treat the left edge as a virtual barline and return `[col]`, else `[]`. In horizontal scrolling scores only measure 1
+    prints a clef. Because clipped beamed notes or decorative borders can mimic a clef, also verify stacked "TAB" letters
+    (narrow and tall) when a TAB staff is present. Falls back to `_key_edge` if the clef itself was cropped off."""
     from video2score.header import _clef_end, _height, _segments
 
     if system.left > 3 or not system.bars or len(system.staves) not in (1, 2):
@@ -884,8 +887,9 @@ def _clef_edge(system: System, darkness: np.ndarray) -> list[int]:
 
 
 def _key_edge(image: np.ndarray, staff: Staff, left: int, right: int) -> list[int]:
-    """谱号被裁在画面外，画面左边直接是调号加拍号（两样都读得出才算，行中很少同时换调换拍）：左边界取第一个升降号前半个线距，
-    滚动时小节宽度才不变。拍号到小节线不足一个半线距的只有谱头（后面紧跟反复线），留给前缀图。"""
+    """Handle a clef cropped off-screen leaving a key signature plus time signature directly at the left edge (require both,
+    as mid-system simultaneous key+meter changes are rare): anchor 0.5 Sp left of the first accidental so measure width stays
+    stable while scrolling. Leave header-only segments (< 1.5 Sp after the time signature, e.g. before a repeat barline) to the prefix."""
     from video2score.header import key_signature
     from video2score.tabrhythm import time_signature
 
@@ -916,9 +920,9 @@ def _above_patch(
     spacing: float,
     rgb: np.ndarray | None = None,
 ) -> np.ndarray | None:
-    """小节图上沿（整帧坐标 origin 的 y）往上 ABOVE_EXTRA、往下 ABOVE_OVERLAP 个线距的一条，不伸进上一行。
-    谱面框的上沿只留到谱线上方 7 个线距，常从速度数字中间切过去：rgb 是整帧画面，框上面还是白底的那几行从这里补。
-    （框放大过的不补，rgb 给 None。）上沿以上一行也截不到返回 None。"""
+    """Crop a strip spanning `ABOVE_EXTRA` Sp above to `ABOVE_OVERLAP` Sp below the measure top (`origin[1]`), without entering the previous system.
+    Because the score box only pads ~7 Sp above the staff and can slice through high tempo digits, extend upward into white rows
+    of full-frame `rgb` when unscaled (`rgb` is None when upscaled). Return None if no rows exist above `origin[1]`."""
     dx, dy = box[0], box[1]
     ox, oy = origin
     extra = int(round(ABOVE_EXTRA * spacing))
@@ -931,11 +935,11 @@ def _above_patch(
             white -= 1
     if white >= oy:
         return None
-    lo = min(lo, bottom)  # 框的上沿比这一条的下沿还低：整条都在框外面
+    lo = min(lo, bottom)  # Score-box top sits below this strip's bottom: entire strip lies above the box
     patch = np.zeros((bottom - (oy - extra), width), np.uint8)
     patch[lo - (oy - extra) :, cx0 - ox : cx1 - ox] = darkness[lo - dy : bottom - dy, cx0 - dx : cx1 - dx]
     if white < lo:
-        # 多带几行一起算深浅：局部的纸色要够大一片才准。
+        # Include a few lower rows when computing darkness so local paper estimation has enough area.
         outside = darkness_map(np.ascontiguousarray(rgb[white:bottom, cx0:cx1]))
         patch[white - (oy - extra) : lo - (oy - extra), cx0 - ox : cx1 - ox] = outside[: lo - white]
     return patch
@@ -951,8 +955,8 @@ def _prefix_patch(
     head_left: int | None = None,
     reach: float = PREFIX_WIDTH,
 ) -> np.ndarray:
-    """谱行开头左边那一段：小节图左端（整帧坐标 origin）往左 reach 个线距，行和小节图对齐，截到谱面框边为止。
-    head_left：谱行开头只有谱头的那一段的左小节线，从它再往左 reach 个线距截起。"""
+    """Crop the prefix strip immediately left of the system-start measure (`reach` Sp wide, row-aligned with `darkness`, clamped to `box`).
+    When `head_left` is given (left barline of a header-only segment), extend `reach` Sp left of `head_left`."""
     dx, dy = box[0], box[1]
     ox, oy = origin
     lo, hi = rows
@@ -964,19 +968,20 @@ def _prefix_patch(
     return patch
 
 
-# 大窗口里的最亮处比底色亮这么多，就不是纸色（darkness_map）；亮到 _DEEP 的才会被当成墨（_veiled_ground）。
+# Thresholds for detecting non-uniform semi-transparent backgrounds: `_UNEVEN` triggers local ground adjustment in `darkness_map`; `_DEEP` indicates false ink in `_veiled_ground`.
 _UNEVEN = 24
 _DEEP = 64
-# 底色至少这么亮：更暗的是挤成一大块的墨（合并休止的粗横杠、四道符杠，中间的缝不到 5 像素），压缩后的墨在 20~80。
+# Minimum luminance for true background (darker regions are dense ink clusters like multirest bars or stacked beams; compressed ink sits around 20-80).
 _GROUND = 95
 
 
 def _veiled_ground(gray: np.ndarray, paper: np.ndarray, spacing: float) -> np.ndarray | None:
-    """半透明的谱带透着后面的画面：画面里的亮线条、亮色块会把大窗口里的最亮处 paper 带高，旁边本来的底色就成了一片灰墨。
-    返回底色：先抹掉不到 5 像素宽的亮线，再闭运算填掉墨，明暗分界留在原处。窗口三个线距：两三道符杠连同贴着的谱线、符头要填得掉。
-    五分之一以上的画面底色比 paper 暗出一大截才用，否则返回 None：淡淡的一层影子多帧投票就去得掉，
-    按底色重算反而会让细笔画（升号的竖笔、符头边上）变浅断开。"""
-    # 连墨带底色都没这么多暗的（白底的谱都是），不用往下算。
+    """Estimate local background behind a semi-transparent band when bright background strokes/highlights inflate `paper`,
+    making normal paper look like gray ink. Removes bright lines < 5 px wide then morphologically closes over dark ink
+    (3 Sp window covers stacked beams + staff lines + noteheads) while preserving luminance step edges.
+    Only activates if >= 20% of the frame is deeply darker than `paper`; otherwise returns None so faint shadows are left
+    to multi-frame voting without thinning delicate strokes (sharp verticals, notehead edges)."""
+    # Fast path: skip if even ink + background combined don't have >= 20% dark pixels (true for all white-paper scores).
     if (cv2.subtract(paper, gray) > _DEEP).mean() < 0.2:
         return None
     side = 2 * int(round(1.5 * spacing)) + 1
@@ -993,19 +998,19 @@ def darkness_map(
     color: np.ndarray | None = None,
     veiled: float = 0.0,
 ):
-    """每个像素有多"像墨"：0 是纸，255 是谱线那么黑。彩色像素（光标、彩色高亮）记 0。
+    """Map each pixel to ink darkness: 0 = paper, 255 = staff-line black. Colored pixels (cursors, highlights) map to 0.
 
-    深浅按局部的纸色和谱线色拉伸。谱带后面的插画比纸暗，但比墨浅得多，落到中间值，
-    后面多帧投票和收尾阈值会把它去掉。
+    Stretched between local paper brightness and nominal ink black; darker background artwork behind a band falls in the
+    midrange and is later removed by multi-frame voting and thresholding.
 
-    with_tinted 时另外返回彩色像素本来的深浅（其余是 0）：正在播放的小节里音符会变色，
-    记成纸就等于这一帧里音符没了。
-    gray、color：调用方算好的这张图的灰度和 chroma（不给就自己算）。
-    veiled：谱带可能是半透明的，底色深浅不匀的地方另算纸色（逐帧切小节时用）。给的是线距，0 是不算。
+    When `with_tinted=True`, also return the luminance darkness of colored pixels (0 elsewhere) so active notes that turn
+    colored during playback aren't lost if colored on every frame.
+    `gray`, `color`: optional precomputed grayscale and chroma maps.
+    `veiled`: staff spacing (px) to enable semi-transparent background correction (`0` disables).
     """
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY) if gray is None else gray
-    # 纸色：大窗口里的亮部。墨色：固定按接近黑来算，视频压缩后黑线在 20~70 之间。
-    # 膨胀趁还是 uint8 时做（取最大值，结果和浮点图上一样）。后面都写回同一张图：多一张整图大小的临时图，申请内存比算还慢。
+    # Paper level: local bright envelope; ink level: fixed near black (video-compressed lines sit around 20-70).
+    # Run dilation on uint8 (equivalent to float) and reuse arrays in-place to avoid costly full-frame allocations.
     paper = cv2.dilate(gray, np.ones((31, 31), np.uint8))
     ground = _veiled_ground(gray, paper, veiled) if veiled else None
     if ground is None:
@@ -1022,16 +1027,16 @@ def darkness_map(
     value *= 255.0
     value = np.clip(value, 0.0, 255.0, out=value).astype(np.uint8)
     colored = (chroma(rgb) if color is None else color) > 70
-    # 彩色像素至少记 1，好和不是彩色的像素（0）分开：彩色的纸（高亮框底色）这一帧也不算看到。
+    # Store at least 1 for colored pixels to distinguish colored paper (highlight fill) from uncolored pixels (0) during synthesis.
     tinted = np.where(colored, np.maximum(value, 1), 0).astype(np.uint8)
     value[colored] = 0
     return (value, tinted) if with_tinted else value
 
 
 def _signature(patch: np.ndarray, measure: Measure) -> tuple[np.ndarray, tuple[int, int]]:
-    """小节内部的墨迹缩略图，去掉谱线和两边的小节线。用来判断两帧里是不是同一个小节。
+    """Build a downscaled boolean ink thumbnail of the measure interior (with staff lines and barlines stripped) for cross-frame matching.
 
-    缩略图总是覆盖谱线上下各三个线距。被画面边缘截掉的行记在返回的行范围外，比较时跳过。
+    Always covers 3 Sp above to 3 Sp below the staves; rows clipped by the frame edge fall outside the returned valid row span and are skipped when comparing.
     """
     spacing = measure.spacing
     top = int(round(PAD_ABOVE * spacing))
@@ -1061,9 +1066,9 @@ def _label_patch(
     box: tuple[int, int, int, int],
     span: tuple[int, int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray] | None:
-    """小节线上方、左右各伸出几个线距的一块：小节号印在这里，常常骑在小节线上。span 给出别的左右范围（整帧坐标）。
+    """Crop the measure-number region above the left barline (or custom full-frame horizontal `span`).
 
-    返回 (这一块, 哪些像素在画面里)；被谱面框截掉时返回 None。
+    Returns `(patch, valid_mask)`, or None if clipped too heavily by the score box.
     """
     spacing = measure.spacing
     x0 = int(round(measure.left - LABEL_LEFT * spacing)) if span is None else span[0]
@@ -1073,7 +1078,7 @@ def _label_patch(
     bx0, by0, bx1, by1 = box
     if y1 > by1:
         return None
-    # 被谱面框截掉的部分补 0，并记进 label_valid。大小保持一致，才能逐像素比。
+    # Zero-pad areas outside `box` and track them in `label_valid` so patch sizes stay uniform for pixel-wise comparison.
     cy0, cx0, cx1 = max(y0, by0), max(x0, bx0), min(x1, bx1)
     if y1 - cy0 < 1.6 * spacing or cx1 - cx0 < 1.5 * spacing:
         return None
@@ -1085,8 +1090,8 @@ def _label_patch(
 
 
 def _lines_start_at(darkness: np.ndarray, measure: Measure, box: tuple[int, int, int, int]) -> bool:
-    """谱线从这一小节的左小节线才开始（谱行的开头）：小节线左边 0.5~2 个线距里，谱线那几行基本没墨。
-    横向滚动时画面最左边那一格的左边谱线还连着，不是谱行开头（那儿开头的一摞和弦数字不是谱号）。"""
+    """Return True if staff lines begin at this measure's left barline (system start), i.e., staff rows 0.5-2 Sp to the left
+    are mostly ink-free. In horizontal scrolling scores, lines continue left of the leftmost visible measure (not a system start)."""
     dx, dy, _box_right, _box_bottom = box
     spacing = measure.spacing
     x0 = int(round(measure.left - 2.0 * spacing)) - dx
@@ -1099,16 +1104,16 @@ def _lines_start_at(darkness: np.ndarray, measure: Measure, box: tuple[int, int,
     if not rows:
         return False
     covered = np.mean([(darkness[max(0, row - 1) : row + 2, x0:x1] >= 128).any(axis=0) for row in rows], axis=0)
-    # 连着五线谱和 TAB 的粗括号从上到下都是墨，不是谱线。
+    # A solid vertical system bracket spanning standard staff + TAB is not staff lines.
     bracket = (darkness[max(0, rows[0]) : rows[-1] + 1, x0:x1] >= 128).mean(axis=0) >= 0.95
     return bool(np.where(bracket, 0.0, covered).mean() < 0.3)
 
 
 def _header_end(patch: np.ndarray, measure: Measure) -> int | None:
-    """谱行第一小节开头的谱号、调号、拍号的右端（整帧的 x）；开头没有谱号返回 None。
+    """Return the full-frame right x-coordinate of the clef/key/time-signature header in a system's first measure, or None if no clef.
 
-    和 header._header_end 一样按列找符号段：第一段贴着左边小节线、高过 2 个线距是谱号；后面挨着的窄段是调号；
-    又高又粗（上下两个粗体数字）的是拍号，算进去以后就停。
+    Mirrors `header._header_end` column segmentation: first tall (> 2 Sp) segment hugging the left barline is the clef;
+    adjacent narrow segments are key-signature accidentals; stop after including a tall bold time signature.
     """
     from video2score.header import _bold, _height, _segments
 
@@ -1129,7 +1134,7 @@ def _header_end(patch: np.ndarray, measure: Measure) -> int | None:
         return None
     end = segments[0][1]
     for (a, b), height in zip(segments[1:], heights[1:]):
-        # 调号和拍号挨得紧时会连成一段（六个升号加拍号有十个线距宽）。
+        # Tightly spaced key + time signatures can merge into one segment (e.g., 6 sharps + meter ~10 Sp wide).
         if a - end > 1.5 * spacing or b - a > 12.0 * spacing:
             break
         end = b
@@ -1139,7 +1144,7 @@ def _header_end(patch: np.ndarray, measure: Measure) -> int | None:
 
 
 def _staff_symbols(patch: np.ndarray, measure: Measure, group: int = 0) -> np.ndarray | None:
-    """第 group 组谱线上下各一个线距里、去掉谱线以后的墨（列号和 patch 一样）。没有这一组返回 None。"""
+    """Extract non-staff-line ink within ±1 Sp of staff `group` (patch column coordinates), or None if absent."""
     spacing = measure.spacing
     _ox, oy = measure.origin
     counts = [int(item[0]) for item in measure.layout] if measure.layout else [5]
@@ -1156,7 +1161,7 @@ def _staff_symbols(patch: np.ndarray, measure: Measure, group: int = 0) -> np.nd
     ink = (patch[y0:y1] >= 128).astype(np.uint8)
     lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, max(5, int(round(1.5 * spacing)))), np.uint8))
     symbols = cv2.subtract(ink, lines)
-    # 谱线深浅不匀时断成一截截短的，上面抹不掉，剩下一两个像素高的碎段，会把隔开的两个符号连成一段。
+    # Uneven staff lines can fragment into 1-2 px horizontal remnants that survive opening and falsely bridge adjacent symbols.
     solid = cv2.morphologyEx(symbols, cv2.MORPH_OPEN, np.ones((3, 1), np.uint8))
     for y in ys:
         rows = slice(max(0, int(round(y)) - y0 - 1), int(round(y)) - y0 + 2)
@@ -1165,8 +1170,8 @@ def _staff_symbols(patch: np.ndarray, measure: Measure, group: int = 0) -> np.nd
 
 
 def _right_bar(symbols: np.ndarray, measure: Measure) -> int:
-    """右边那道小节线的左沿（symbols 的列号，symbols 见 _staff_symbols）。反复线粗细两条并成一条，measure.right 在两条中间，
-    粗线的左沿能到它左边近一个线距，不减掉会被当成粗体的拍号。"""
+    """Left edge (column in `symbols`, see `_staff_symbols`) of the right barline. Repeat barlines merge thick + thin lines
+    so `measure.right` sits between them; trimming the thick line's left edge (~1 Sp left) keeps it from looking like a bold meter."""
     spacing, lines = measure.spacing, measure.lines[: int(measure.layout[0][0]) if measure.layout else 5]
     stop = measure.right - measure.origin[0]
     first = max(0, stop - int(round(1.2 * spacing)))
@@ -1175,10 +1180,11 @@ def _right_bar(symbols: np.ndarray, measure: Measure) -> int:
 
 
 def _header_only(patch: np.ndarray, measure: Measure, end: int) -> bool:
-    """谱头（_header_end 的右端 end，整帧 x）到右小节线之间没有音：这一段只有谱号、调号、拍号（后面紧跟反复线）。
+    """Return True if no notes exist between header right edge `end` (full-frame x) and the right barline—meaning this
+    segment holds only clef/key/time signature before a repeat barline.
 
-    _header_end 会把又高又密的一串升号当成拍号停下，所以后面还许有一个拍号（又高又粗的窄段）；
-    别的小节线上的段（休止符、音符）一个都不许有，TAB 那几行也不许有字。拍号的 4 有的字体笔画细、中间镂空，不够粗时读得出拍号才算。
+    Since `_header_end` can stop early on a dense stack of sharps, allow one remaining tall bold time-signature segment
+    (falling back to `_reads_meter` for thin/hollow '4' glyphs), no other staff symbols, and no TAB ink.
     """
     from video2score.header import _bold, _height, _segments
 
@@ -1188,7 +1194,7 @@ def _header_only(patch: np.ndarray, measure: Measure, end: int) -> bool:
     staff = _staff_symbols(patch, measure)
     if staff is None:
         return False
-    # 反复线的粗线比细小节线宽，抗锯齿的边会伸过来
+    # Thick repeat barlines are wider than single barlines, with anti-aliased fringes reaching further left.
     x1 = min(measure.right - ox - int(round(0.7 * spacing)), _right_bar(staff, measure))
     if x1 <= x0:
         return False
@@ -1199,7 +1205,7 @@ def _header_only(patch: np.ndarray, measure: Measure, end: int) -> bool:
             return False
         if _bold(piece, spacing) < 0.5 and not _reads_meter(patch, measure, (x0, x1)):
             return False
-    # 谱头（连同没算进去的拍号）后面紧跟着小节线。空出一大截的是真的小节：连进来的延音弧和淡色的音和升号粘成一段，也算成了谱头。
+    # A header-only segment ends right at the barline; a large gap means a real measure (e.g., tie + faint note merged into sharps).
     if x1 - x0 - (segments[0][1] if segments else 0) > 4 * spacing:
         return False
     tab = _staff_symbols(patch, measure, 1)
@@ -1207,7 +1213,7 @@ def _header_only(patch: np.ndarray, measure: Measure, end: int) -> bool:
 
 
 def _reads_meter(patch: np.ndarray, measure: Measure, span: tuple[int, int]) -> bool:
-    """第一组谱线的这几列（patch 的列）里读得出一个拍号。"""
+    """Return True if a valid time signature is readable in columns `span` of the first staff in `patch`."""
     from video2score.tabrhythm import time_signature
 
     count = int(measure.layout[0][0]) if measure.layout else 5
@@ -1217,10 +1223,10 @@ def _reads_meter(patch: np.ndarray, measure: Measure, span: tuple[int, int]) -> 
 
 
 def _head(measure: Measure) -> np.ndarray | None:
-    """小节号的笔画。
+    """Extract thin strokes of the measure-number label.
 
-    很多谱一连几小节音符完全一样，只有小节号不同。这一块单独比，才分得开。
-    小节号常是浅灰细字，按细笔画取（比周围暗一截的窄线条），背景插画的大片明暗不算。
+    Many scores repeat identical measures in a row, differing only in measure number; comparing this region separates them.
+    Uses morphological top-hat to pull out thin light-gray digits while ignoring broad background shading.
     """
     if measure.label is None:
         return None
@@ -1230,19 +1236,19 @@ def _head(measure: Measure) -> np.ndarray | None:
 
 
 def labels_agree(left: Measure, right: Measure) -> bool:
-    """小节号那一块没有明显冲突。背景插画的细线也会混进来，所以只在比较几种可能时用。"""
+    """Return True if the measure-number regions have no clear stroke conflict (used as a tiebreaker since artwork lines can intrude)."""
     return not _heads_differ(left, right)
 
 
 def _heads_differ(left: Measure, right: Measure) -> bool:
-    """两边小节号那一块都有字、而字对不上。一边没字或被截掉时不下结论。"""
+    """Return True if both measure-number regions contain text whose strokes clearly disagree; inconclusive if either is blank/cropped."""
     found = _heads_distance(left, right)
-    # 22 和 26 只有一位不同，一半的笔画是重合的；同一个号在两帧里几乎完全重合。
+    # Numbers like 22 and 26 share half their strokes, whereas the same number across frames overlaps nearly 100%.
     return found is not None and found[2] >= 8 and found[0] > 0.08
 
 
 def _shifted(mask: np.ndarray, shift: int) -> np.ndarray:
-    """布尔图整体右移 shift 列（负数左移），移出去的丢掉，空出来的补 False。"""
+    """Shift a boolean mask horizontally by `shift` columns (positive = right, negative = left), zero-filling exposed edges."""
     moved = np.zeros_like(mask)
     if shift > 0:
         moved[:, shift:] = mask[:, :-shift]
@@ -1258,21 +1264,21 @@ def _heads_distance(
     right: Measure,
     reach: int | None = None,
 ) -> tuple[float, int, int] | None:
-    """(对不上的比例, 两边笔画总数, 对不上的像素)，取左右挪动后最好的一次。没法比时返回 None。"""
+    """Return `(mismatch_ratio, total_stroke_pixels, mismatched_pixels)` at the best horizontal shift, or None if incomparable."""
     a, b = left.head, right.head
     if a is None or b is None or left.head_valid is None or right.head_valid is None:
         return None
-    # 线距差零点几像素时两块会差一行一列，裁成一样大。
+    # Sub-pixel spacing differences can shift patch dimensions by 1 px; crop to common size.
     height = min(a.shape[0], b.shape[0])
     width = min(a.shape[1], b.shape[1])
     valid_a = left.head_valid[:height, :width]
     valid_b = right.head_valid[:height, :width]
     a = a[:height, :width]
     b = b[:height, :width]
-    # 小节线偶尔会差几像素（动画、双线），号也跟着错开。左右挪一挪取最好的。
+    # Barlines can jitter by a few pixels (animations, double barlines); try small horizontal shifts.
     if reach is None:
         reach = max(2, int(round(left.spacing * 0.5)))
-    # 只留有笔画的那一块（四周多留挪动的距离和膨胀的一像素）：没墨的地方怎么挪都不影响计数，块小了快很多。
+    # Restrict to the bounding box of ink (+ shift reach + 1 px dilation margin) to speed up shift search.
     rows = np.flatnonzero((a | b).any(axis=1))
     columns = np.flatnonzero((a | b).any(axis=0))
     if rows.size and columns.size:
@@ -1282,8 +1288,7 @@ def _heads_distance(
         valid_a, valid_b = valid_a[r0:r1, c0:c1], valid_b[r0:r1, c0:c1]
     kernel = np.ones((3, 3), np.uint8)
     best: tuple[float, int, int] | None = None
-    # 两块都整块可见、墨离左右边都超过挪动距离时（常见），下面每次挪动都只是把 b 整块平移，
-    # 没有笔画被裁掉：两边各膨胀一次再平移，和逐次裁、逐次膨胀算出来一样。
+    # Fast path when both patches are fully valid and ink clears the edges by > `reach`: dilate each once before shifting.
     ink = np.flatnonzero((a | b).any(axis=0))
     if ink.size and ink[0] > reach and ink[-1] < a.shape[1] - reach - 1 and valid_a.all() and valid_b.all():
         one_count, two_count = int(np.count_nonzero(a)), int(np.count_nonzero(b))
@@ -1307,7 +1312,7 @@ def _heads_distance(
         total = one_count + two_count
         if one_count < 15 or two_count < 15:
             return None
-        # 数字只有十来个像素高，只容一像素抖动，否则 5 和 6 互相都盖得住。
+        # Digits are only ~10 px tall, so allow only 1 px dilation (wider dilation lets '5' and '6' cover each other).
         grown_one = cv2.dilate(one.astype(np.uint8), kernel) > 0
         grown_two = cv2.dilate(two.astype(np.uint8), kernel) > 0
         missing = int((one & ~grown_two).sum()) + int((two & ~grown_one).sum())
@@ -1318,18 +1323,18 @@ def _heads_distance(
 
 
 def same_layout(left: tuple, right: tuple) -> bool:
-    """两次观测的谱线分组一样：每组线数、谱类相同，各组相对第一条线的偏移差不到 0.3 个线距。
-    偏移按 0.1 个线距四舍五入，正好卡在半档上的会在两档之间来回跳（见过 TAB 在 10.8 和 10.9 之间跳，
-    要求完全相等时一整屏小节帧帧都对不上，被当成残影丢掉）。"""
+    """Return True if two system layouts share identical staff counts and kinds with relative vertical offsets within 0.3 Sp.
+    Offsets are rounded to 0.1 Sp, so values near a midpoint can oscillate across frames (e.g., TAB 10.8 vs 10.9),
+    which would reject an entire screen as ghosts if exact equality were required."""
     return len(left) == len(right) and all(
         a[0] == b[0] and a[2:] == b[2:] and abs(a[1] - b[1]) < 0.3 for a, b in zip(left, right)
     )
 
 
 def same_measure(left: Measure, right: Measure, cache: dict | None = None) -> bool:
-    """同一张谱上的同一个小节：谱类一样、宽度差不多、墨迹缩略图对得上。
+    """Return True if two observations depict the same measure: matching layout, similar width/spacing, and matching ink signature.
 
-    一连几小节音符相同时这里分不开，要再看 labels_agree。cache 见 _distance。
+    Identical consecutive measures must be further separated with `labels_agree`. See `_distance` for `cache`.
     """
     if not same_layout(left.layout, right.layout):
         return False
@@ -1342,7 +1347,7 @@ def same_measure(left: Measure, right: Measure, cache: dict | None = None) -> bo
 
 
 def loosely_same(left: Measure, right: Measure, cache: dict | None = None) -> bool:
-    """位置已经对上时用：长相大体一致即可。"""
+    """Looser visual match used when spatial position already aligns."""
     if not same_layout(left.layout, right.layout):
         return False
     if abs(left.spacing - right.spacing) > max(0.8, 0.06 * left.spacing):
@@ -1352,10 +1357,10 @@ def loosely_same(left: Measure, right: Measure, cache: dict | None = None) -> bo
 
 
 def _distance(left: Measure, right: Measure, cache: dict | None) -> float | None:
-    """signature_distance(*_common_rows(left, right))，没法比时返回 None。
+    """Compute `signature_distance(*_common_rows(left, right))`, or None if incomparable.
 
-    一帧的每个小节要和上一帧的每个小节比：给了 cache（只在这一批比较里用的空字典）时，
-    每个小节那几行缩略图只膨胀一次、记在里面，结果和逐对算一样。"""
+    When comparing every measure in one frame against every measure in another, passing a batch-local `cache` dict
+    dilates each measure's row slice only once with identical results."""
     if cache is None or left.signature.shape != right.signature.shape:
         a, b = _common_rows(left, right)
         return None if a is None or b is None else signature_distance(a, b)
@@ -1371,7 +1376,7 @@ def _distance(left: Measure, right: Measure, cache: dict | None) -> float | None
 
 
 def _grown_rows(measure: Measure, span: tuple[int, int], cache: dict) -> tuple[np.ndarray, np.ndarray, int]:
-    """缩略图的 span 那几行、膨胀一格后盖不到的地方、墨点数。"""
+    """Return `(rows, inverted_1px_dilation, ink_count)` for `measure.signature[span[0]:span[1]]`, cached by `(id, span)`."""
     key = (id(measure), span)
     found = cache.get(key)
     if found is None:
@@ -1382,7 +1387,7 @@ def _grown_rows(measure: Measure, span: tuple[int, int], cache: dict) -> tuple[n
 
 
 def _common_rows(left: Measure, right: Measure) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """两次观测都完整可见的那几行。至少要盖住谱线那一段。"""
+    """Return the signature rows visible in both observations, provided they cover at least the staff lines."""
     a, b = left.signature, right.signature
     if a.shape != b.shape:
         b = cv2.resize(b.astype(np.uint8), (a.shape[1], a.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
@@ -1393,12 +1398,12 @@ def _common_rows(left: Measure, right: Measure) -> tuple[np.ndarray | None, np.n
 
 
 def _row_span(left: Measure, right: Measure) -> tuple[int, int] | None:
-    """_common_rows 取的行范围 [first, last)；盖不住谱线那一段时返回 None。"""
+    """Common valid row interval `[first, last)` for `_common_rows`, or None if staff lines aren't adequately covered."""
     height = left.signature.shape[0]
     first = max(left.sig_rows[0], right.sig_rows[0])
     last = min(left.sig_rows[1], right.sig_rows[1], height)
     needed = int(round(_SIGNATURE_SPACING * 3.0))
-    # 半截的谱行（Measure.clipped）只露出五线谱：谱线那一段看到第四条线就比。
+    # Clipped systems (`Measure.clipped`) expose only the upper standard staff: compare once visible through the 4th line.
     clipped = any(getattr(item, "clipped", False) for item in (left, right))
     if first > needed or last < (2 * needed if clipped else height - needed):
         return None
@@ -1406,12 +1411,12 @@ def _row_span(left: Measure, right: Measure) -> tuple[int, int] | None:
 
 
 def signature_distance(a: np.ndarray, b: np.ndarray) -> float:
-    """两张缩略图互相覆盖不到的墨迹比例。膨胀一格，容许一像素抖动。"""
+    """Fraction of ink pixels in two thumbnails not covered by a 1 px dilation of the other (tolerating 1 px jitter)."""
     if a.shape != b.shape:
         b = cv2.resize(b.astype(np.uint8), (a.shape[1], a.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
     total = int(a.sum()) + int(b.sum())
     if total < 12:
-        # 两边都几乎是空小节（整小节休止）。一边空一边满时 total 不会这么小。
+        # Both measures are nearly empty (whole-measure rests); an empty vs. populated pair won't have `total < 12`.
         return 0.0
     kernel = np.ones((3, 3), np.uint8)
     grown_a = cv2.dilate(a.astype(np.uint8), kernel) > 0

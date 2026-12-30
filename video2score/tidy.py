@@ -1,9 +1,9 @@
-"""把投票后的小节图收拾干净：谱线整条重画、清掉背景残渣、抹掉视频里的小节号。
+"""Clean up a voted measure image: redraw full staff lines, remove background residue, and erase video-printed measure numbers.
 
-输入是墨迹图（0~1，1 是纯黑）和谱线几何；原地修改。
-- 谱线：五线谱整条画；TAB 在压着数字的地方断开（线上下半个线距内有一段够高的墨）。
-- 残渣：落在谱表上方 5 个、下方 3 个线距以外的块、从画面边缘截进来的谱表外的块、大块的浅灰块。
-- 小节号：左右小节线旁边、谱表上方的小数字块（排版时按正确的号重印）。
+Takes an ink map (0..1, 1 = pure black) and staff geometry, modifying it in place.
+- Staff lines: redraw standard staves continuously; break TAB lines where digits sit on them (sufficient vertical ink within half a staff space).
+- Residue: drop components outside 5 staff spaces above / 3 below the staff, border-touching out-of-staff fragments, and large faint gray blobs.
+- Measure numbers: erase small digit blobs above the staff near left/right barlines (re-engraved with verified numbers during layout).
 """
 
 from __future__ import annotations
@@ -13,16 +13,16 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-# 画出来的谱线、小节线有多黑。
+# Target ink darkness for redrawn staff lines and barlines.
 _LINE = 0.9
 
 
 @dataclass
 class Geometry:
-    """一张小节图里的谱线位置（绝对 y）和小节线位置。"""
+    """Staff line positions (absolute y) and barline columns inside a measure image."""
 
     spacing: float
-    groups: list[tuple[list[float], bool]]  # (这组谱线的 y, 是不是 TAB)
+    groups: list[tuple[list[float], bool]]  # (y-coordinates of this staff group, is_tab)
     left: int
     right: int
 
@@ -36,9 +36,9 @@ class Geometry:
 
 
 def geometry(staff_top: float, lines: tuple[float, ...], layout, kind: str, spacing: float, left: int, right: int) -> Geometry:
-    """从小节记录（相对 staff_top 的谱线、layout、谱类）算出几何。
+    """Build Geometry from a measure record's staff-relative lines, layout, and kind.
 
-    哪组是 TAB：layout 里标了就用标记；没标时，五线谱+TAB 的第二组、纯 TAB 谱、不是 5 条线的组是 TAB。
+    TAB classification uses explicit layout tags when present; otherwise, the second group of staff+tab, any tab-only score, or any group with count != 5 is TAB.
     """
     groups: list[tuple[list[float], bool]] = []
     start = 0
@@ -59,7 +59,7 @@ def tidy(ink: np.ndarray, geo: Geometry) -> np.ndarray:
     geo = _snap_lines(ink, geo)
     ink = _drop_residue(ink, geo)
     ink = _drop_faint(ink)
-    # 哪些列压着 TAB 数字，要在抹旧线之前看：抹线会带走数字贴着线的笔画。
+    # Determine which columns hold TAB digits before erasing old lines, since erasing can remove strokes touching the line.
     occupied = {
         int(round(y)): _occupied(ink, int(round(y)), geo.left, geo.right, geo.spacing, _thickness(geo.spacing))
         for ys, is_tab in geo.groups
@@ -67,15 +67,14 @@ def tidy(ink: np.ndarray, geo: Geometry) -> np.ndarray:
         for y in ys
     }
     _erase_old_lines(ink, geo, occupied)
-    # 抹小节号放在抹旧线之后：压在顶线上的号这时才和谱线分开。
+    # Erase measure numbers after erasing old lines so numbers touching the top line detach from it first.
     _erase_labels(ink, geo)
     _redraw_lines(ink, geo, occupied)
     return ink
 
 
 def _snap_lines(ink: np.ndarray, geo: Geometry) -> Geometry:
-    """谱线位置对到图里旧线真正所在的行：检测出的线位是小数，四舍五入可能差一行，
-    重画的线就会挪一像素、压到贴着线的符头边上。旧线不够明显时保持原位。"""
+    """Snap fractional detected staff-line positions to the actual row of the old line so rounding off by 1 px does not shift redrawn lines onto adjacent noteheads; keep original if the old line is faint."""
     groups: list[tuple[list[float], bool]] = []
     solid = ink[:, geo.left : geo.right + 1] >= 0.35
     need = 0.3 * solid.shape[1]
@@ -94,7 +93,7 @@ def _snap_lines(ink: np.ndarray, geo: Geometry) -> Geometry:
 
 
 def _crossing_arc(ink: np.ndarray, labels: np.ndarray, index: int, box: np.ndarray, spacing: float) -> bool:
-    """跨过小节线的细弧：比一个线距宽、不到一个线距高、墨稀（一道细笔），而且是纯黑的（不是投票剩下的灰色插画）。"""
+    """Thin black arc crossing a barline (tie/slur): wider than 1 staff space, shorter than 1 staff space, sparse stroke ink, and solid black (not residual gray illustration)."""
     x, y, w, h, area = (int(value) for value in box)
     if w < 1.0 * spacing or h > 1.0 * spacing or area > 0.35 * spacing * w:
         return False
@@ -107,8 +106,8 @@ def _thickness(spacing: float) -> int:
 
 
 def clusters(solid: np.ndarray, gap: int = 1) -> tuple[int, np.ndarray, np.ndarray]:
-    """连通块，但只隔 gap 像素的碎点算一块（断成一串点的空心符头算一整块）：在膨胀过的图上分块。
-    返回（块数，每个像素的块号，每块的外框和面积）。面积只数 solid 里的像素。"""
+    """Connected components where dots within `gap` pixels merge into one cluster (keeping dotted/broken hollow noteheads intact), evaluated on a dilated mask.
+    Returns (count, labels, stats) with stats areas counting only original `solid` pixels."""
     solid = solid.astype(np.uint8)
     size = 2 * gap + 1
     grown = cv2.dilate(solid, np.ones((size, size), np.uint8))
@@ -119,7 +118,7 @@ def clusters(solid: np.ndarray, gap: int = 1) -> tuple[int, np.ndarray, np.ndarr
 
 
 def _drop_faint(ink: np.ndarray) -> np.ndarray:
-    """整块都不够黑（没有一个像素过 0.6）的淡灰碎屑：投票没投干净的背景。"""
+    """Remove faint gray clusters whose darkest pixel never reaches 0.6 (residual background left after voting)."""
     faint = (ink >= 0.12).astype(np.uint8)
     count, labels, _stats = clusters(faint)
     if count < 2:
@@ -132,10 +131,10 @@ def _drop_faint(ink: np.ndarray) -> np.ndarray:
 
 
 def _erase_old_lines(ink: np.ndarray, geo: Geometry, occupied: dict[int, np.ndarray]) -> None:
-    """重画之前先抹掉原来的谱线（谱线碎段、错开一两像素的旧线）。
+    """Erase original staff lines (broken segments or lines shifted by 1-2 px) before redrawing.
 
-    只抹线附近几行里、竖着很薄、又属于一整段长横线（超过 1 个线距）的墨。数字、字母的横笔短，
-    符头、符杠、符干在竖直方向厚，都留着；TAB 上压着数字的列不动。
+    Only removes vertically thin ink near each staff line belonging to long horizontal runs (> 1 staff space). Short digit/letter strokes and
+    vertically thick noteheads, beams, and stems are preserved; TAB columns occupied by digits are untouched.
     """
     spacing = geo.spacing
     thickness = _thickness(spacing)
@@ -156,7 +155,7 @@ def _erase_old_lines(ink: np.ndarray, geo: Geometry, occupied: dict[int, np.ndar
 
 
 def _redraw_lines(ink: np.ndarray, geo: Geometry, occupied: dict[int, np.ndarray]) -> None:
-    """按检测到的线位画标准粗细的直线，TAB 在压着数字的列断开；并重画两侧小节线。"""
+    """Redraw straight staff lines at standard thickness (breaking TAB lines at digit columns) and redraw left/right barlines."""
     spacing = geo.spacing
     thickness = _thickness(spacing)
     width = geo.right - geo.left + 1
@@ -177,16 +176,16 @@ def _redraw_lines(ink: np.ndarray, geo: Geometry, occupied: dict[int, np.ndarray
 
 
 def _occupied(ink: np.ndarray, row: int, left: int, right: int, spacing: float, thickness: int) -> np.ndarray:
-    """TAB 线上压着数字的列：线上下半个线距内，这一列有好几行墨（数字的笔画）。
+    """Locate TAB columns occupied by digits: columns with multiple inked rows within half a staff space above and below the line.
 
-    符干只有一两像素宽、延音弧只有一两行高，都不算：线从它们下面画过去。
+    Stems (1-2 px wide) and ties (1-2 rows tall) do not qualify, so the line is drawn continuously beneath them.
     """
     reach = int(round(0.5 * spacing))
     above = ink[max(0, row - reach) : max(0, row - thickness), left : right + 1] >= 0.5
     below = ink[row + thickness + 1 : row + reach + 1, left : right + 1] >= 0.5
     rows = above.sum(axis=0) + below.sum(axis=0)
     tall = (rows >= max(3, int(round(0.2 * spacing)))).astype(np.uint8)[None, :]
-    # 太窄的（符干）不算；剩下的左右各让出两像素。
+    # Exclude narrow features (stems) and pad remaining runs by 2 px on each side.
     tall = cv2.morphologyEx(tall, cv2.MORPH_OPEN, np.ones((1, max(2, int(round(0.2 * spacing)))), np.uint8))
     tall = cv2.dilate(tall, np.ones((1, 5), np.uint8))[0] > 0
     _join_wide_digits(ink[:, left : right + 1], row, tall, spacing)
@@ -194,22 +193,22 @@ def _occupied(ink: np.ndarray, row: int, left: int, right: int, spacing: float, 
 
 
 def _join_wide_digits(ink: np.ndarray, row: int, tall: np.ndarray, spacing: float) -> None:
-    """字距大的两位数（等宽字体的 17）：两个字中间原来就没有弦线（垫着一整块白底），空隙也算压着数字，不画线，不然看着像 1-7。
-    尺寸和 tab._groups 认两位数的一样：打头的 1 很窄（不到 0.35 字高）、中心距不到 1.15 字高。中间看得到弦线的是两个音，照旧画。"""
+    """Keep the gap inside wide-kerned two-digit frets (e.g., monospaced '17') blank when no string line exists between them, so redrawing does not make it look like '1-7'.
+    Uses the same geometry criteria as tab._groups: narrow leading '1' (< 0.35 height) with center spacing <= 1.15 height. Gaps with a visible string line belong to separate notes and stay drawn."""
     lined = (ink[max(0, row - 2) : row + 3] >= 0.2).any(axis=0)
     if lined[~tall].mean() < 0.5:
-        return  # 弦线印得太淡，看不出哪里没有线
+        return  # String line is too faint to tell where it is absent.
     edges = np.flatnonzero(np.diff(np.concatenate(([False], tall, [False])).astype(np.int8)))
     runs = [(int(a), int(b)) for a, b in zip(edges[::2], edges[1::2])]
     reach = int(round(0.9 * spacing))
     top = max(0, row - reach)
-    # 弦线那几行不看：线会把两边的字连成一块。
+    # Exclude the string-line rows so the line does not bridge adjacent digits.
     solid = (ink[top : row + reach + 1] >= 0.5).astype(np.uint8)
     solid[max(0, row - top - 2) : row - top + 3] = 0
     _count, labels, stats, _centroids = cv2.connectedComponentsWithStats(solid, connectivity=8)
 
     def box(x0: int, x1: int) -> tuple[int, int]:
-        """压在这几列上的字的宽、高：弦线把它分成上下两半，合起来量；0 的左右两笔是一个字。"""
+        """Measure combined width and height of the digit spanning these columns (rejoining halves split by the string line, or left/right strokes of '0')."""
         near = [index for index in np.unique(labels[:, x0:x1]) if index]
         left, up, width, height = stats[near, 0], stats[near, 1], stats[near, 2], stats[near, 3]
         return int((left + width).max() - left.min()), int((up + height).max() - up.min())
@@ -217,7 +216,7 @@ def _join_wide_digits(ink: np.ndarray, row: int, tall: np.ndarray, spacing: floa
     joined = False
     for (a0, a1), (b0, b1) in zip(runs, runs[1:]):
         (width, height), (_other, size) = box(a0, a1), box(b0, b1)
-        # 和右边的字差不多高才是数字的 1（小节线、符干顶到上下沿）。一个数最多两个字，刚并过的不再往后并。
+        # Must match the right digit's height to be a leading '1' (barlines and stems reach top/bottom edges); cap at two digits per fret.
         near = not joined and width <= 0.35 * size and (b0 + b1 - a0 - a1) / 2.0 <= 1.15 * size and 0.8 * size <= height <= 1.2 * size < 2.4 * reach
         half = size // 2
         joined = bool(near and (ink[max(0, row - half) : row + half + 1, a1:b0] >= 0.2).any(axis=0).mean() < 0.3)
@@ -226,24 +225,24 @@ def _join_wide_digits(ink: np.ndarray, row: int, tall: np.ndarray, spacing: floa
 
 
 def _drop_residue(ink: np.ndarray, geo: Geometry) -> np.ndarray:
-    """按连通块清背景残渣。"""
+    """Remove background residue by connected component."""
     spacing = geo.spacing
     solid = (ink >= 0.35).astype(np.uint8)
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(solid, connectivity=8)
     height, width = ink.shape
-    # 谱表上方 3 个线距以内的都留（速度、滑音记号、连音数字）；更高处只留粗体的块（合并休止的小节数）。
+    # Keep everything within 3 staff spaces above the staff (tempo, slide marks, tuplet digits); higher up, only keep bold components (multirest counts).
     zone_top = geo.top - 3.0 * spacing
     bold_top = geo.top - 5.5 * spacing
     zone_bottom = geo.bottom + 3.0 * spacing
     staff_top = geo.top - 0.5 * spacing
     staff_bottom = geo.bottom + 0.5 * spacing
-    # 只有合并休止的小节，谱表上方高处才可能有东西（它的小节数，粗体）。
+    # High bold numbers above the staff only belong on multirest measures.
     multirest = has_multirest(ink, geo)
     drop = np.zeros(count, bool)
     for index in range(1, count):
         x, y, w, h, area = (int(value) for value in stats[index])
         y1 = y + h
-        # 完全在谱表下方 3 个线距以外；上方 3 个线距以外的，除非是粗体。
+        # Completely beyond 3 staff spaces below or 5.5 above; between 3 and 5.5 above, keep only bold multirest counts or high ledger dots.
         if y > zone_bottom or y1 < bold_top:
             drop[index] = True
             continue
@@ -251,14 +250,14 @@ def _drop_residue(ink: np.ndarray, geo: Geometry) -> np.ndarray:
             drop[index] = True
             continue
         outside = y1 < staff_top or y > staff_bottom
-        # 谱表外、碰到画面边缘：从邻格截进来的残块、画面外伸进来的插画。
-        # 跨小节线的连线、滑音弧（从这一格的音一直画过小节线）也碰左右边：纯黑的细弧、伸进格里一个线距以上的留着。
+        # Out-of-staff blobs touching the image border are neighbor-measure fragments or intruding illustrations.
+        # Preserve pure-black thin arcs extending > 1 staff space inward (cross-barline ties/slurs).
         if outside and (x <= 0 or x + w >= width or y <= 0 or y1 >= height) and not (
             y > 0 and y1 < height and _crossing_arc(ink, labels, index, stats[index], spacing)
         ):
             drop[index] = True
             continue
-        # 大块的浅灰：没投掉的背景画。
+        # Large light-gray blobs: residual background art.
         if area > 4 * spacing * spacing:
             part = labels[y:y1, x : x + w] == index
             if float(ink[y:y1, x : x + w][part].mean()) < 0.55:
@@ -269,7 +268,7 @@ def _drop_residue(ink: np.ndarray, geo: Geometry) -> np.ndarray:
 
 
 def _high_dot(solid: np.ndarray, box: np.ndarray, spacing: float) -> bool:
-    """高音加线上的附点：不到半个线距见方的实心小圆，左边两个线距以内有大半个符头那么多的墨。"""
+    """Augmentation dot on a high ledger-line note: compact solid circle under 0.55 staff spaces wide with notehead-sized ink within 2 staff spaces to its left."""
     x, y, w, h, area = (int(value) for value in box)
     if not (0.2 * spacing <= min(w, h) and max(w, h) <= 0.55 * spacing and area >= 0.5 * w * h):
         return False
@@ -279,9 +278,9 @@ def _high_dot(solid: np.ndarray, box: np.ndarray, spacing: float) -> bool:
 
 
 def rest_bar(dark: np.ndarray, top: int, bottom: int, need: float, thick: float, spacing: float) -> bool:
-    """dark（布尔墨迹图，只含这一小节）的 [top, bottom) 行里有没有一道合并休止的粗横杠：墨连成 need 像素以上的行不少于 thick 行。
-    谱表中间一道平的连音横杠也够粗够长：它的符干只朝一边伸（十六分音符靠里那道横杠，另一边也只伸到外面那道），休止横杠两头的短竖上下对称（或者没有）。
-    贴着中线的延音弧线加上谱线也够厚：它越往弧顶越短，横杠是矩形，各行两头齐。"""
+    """Check whether rows [top, bottom) of `dark` (boolean measure ink) contain a thick multirest bar: at least `thick` rows with a continuous ink run >= `need` pixels.
+    Rejects horizontal mid-staff beams (whose stems extend asymmetrically on one side, whereas multirest end-caps are symmetric or absent) and
+    ties hugging the middle line (whose row widths taper toward the apex, whereas a multirest bar is rectangular with aligned ends)."""
     longest: list[tuple[int, int, int]] = []
     for row in range(max(0, top), min(dark.shape[0], bottom)):
         edges = np.flatnonzero(np.diff(np.concatenate(([0], dark[row].astype(np.int8), [0]))))
@@ -291,12 +290,12 @@ def rest_bar(dark: np.ndarray, top: int, bottom: int, need: float, thick: float,
             longest.append((row, int(edges[2 * index]), int(edges[2 * index + 1])))
     if len(longest) < thick:
         return False
-    # 压着谱线的一两行、压着背景的几行长短不一：取中位数，看多数行齐不齐。
+    # Rows overlapping a staff line or background have varying endpoints; check alignment via median absolute deviation.
     edges = np.array(longest)[:, 1:]
     if (np.median(np.abs(edges - np.median(edges, axis=0)), axis=0) > 0.2 * spacing).any():
         return False
-    _row, start, end = min(longest, key=lambda item: item[2] - item[1])  # 压着谱线的那几行会一直连到小节线
-    # 从横杠往外，两头这几列里的墨连着伸出去多远。
+    _row, start, end = min(longest, key=lambda item: item[2] - item[1])  # Staff-line rows extend all the way to the barlines.
+    # Measure how far vertical ink extends above and below the two ends of the bar.
     side = max(2, int(round(0.3 * spacing)))
     ends = np.concatenate((dark[:, max(0, start - 1) : start + side], dark[:, end - side : end + 1]), axis=1).any(axis=1)
 
@@ -308,21 +307,21 @@ def rest_bar(dark: np.ndarray, top: int, bottom: int, need: float, thick: float,
 
 
 def has_multirest(ink: np.ndarray, geo: Geometry) -> bool:
-    """五线谱中线上一道粗横杠（合并休止）：中线上下 0.4 个线距里，有好几行墨连成小节宽度的四分之一以上。"""
+    """Detect a thick multirest bar on the middle staff line: within +-0.4 staff spaces of the middle line, several rows have continuous ink spanning over a quarter of the measure width."""
     ys, _is_tab = geo.groups[0]
     middle = int(round((ys[0] + ys[-1]) / 2))
     reach = int(round(0.4 * geo.spacing))
-    # 谱线本身占一两行；粗横杠要比它厚得多。
+    # The staff line itself is 1-2 rows thick; a multirest bar is much thicker.
     thick = max(4, int(round(0.35 * geo.spacing)))
     return rest_bar(ink[:, geo.left : geo.right + 1] >= 0.5, middle - reach, middle + reach + 1, 0.25 * (geo.right - geo.left), thick, geo.spacing)
 
 
 def simile_mark(ink: np.ndarray, geo: Geometry) -> int:
-    """小节反复记号：一格里是 %（重复前一小节）返回 1，是骑在小节线上的 //（重复前两小节）的一半返回 2，都不是返回 0。
+    """Detect measure-repeat (simile) marks: returns 1 for '%' (repeat previous bar), 2 for half of '//' straddling a barline (repeat previous 2 bars), or 0 otherwise.
 
-    记号是一道从左下到右上的粗斜杠（加两个点），每组谱线（五线谱、TAB）中间都画一个，横向位置相同。
-    腐蚀掉 0.2 个线距后（谱线、小节线、符干、细滑音线都没了），找高 1.5 个线距以上、斜 35°～65° 的块；
-    贴着左右小节线的是 //（另一半在相邻那格），否则是 %。
+    The mark is a thick diagonal slash from bottom-left to top-right (with two dots) centered in every staff group (standard and TAB) at the same horizontal position.
+    After eroding by 0.2 staff spaces (removing staff lines, barlines, stems, and thin slides), look for components >= 1.5 staff spaces tall angled at 35°-65°;
+    slashes hugging a barline are '//' (with the other half in the adjacent bar), otherwise '%'.
     """
     size = max(2, int(round(0.2 * geo.spacing)))
     solid = cv2.erode((ink >= 0.5).astype(np.uint8), np.ones((size, size), np.uint8))
@@ -352,7 +351,7 @@ def simile_mark(ink: np.ndarray, geo: Geometry) -> int:
 
 
 def _is_bold(mask: np.ndarray, spacing: float) -> bool:
-    """粗体的块：够高，腐蚀掉 0.15 个线距以后还剩三成以上的墨（细的文字、插画线条剩不了多少）。"""
+    """Check if a component is bold: sufficiently tall, retaining >= 30% of its ink after eroding by 0.15 staff spaces (thin text and illustration strokes erode away)."""
     if mask.shape[0] < 0.8 * spacing:
         return False
     size = max(2, int(round(0.15 * spacing)))
@@ -361,7 +360,7 @@ def _is_bold(mask: np.ndarray, spacing: float) -> bool:
 
 
 def _on_ledger(region: np.ndarray, y: int, geo: Geometry) -> bool:
-    """谱上加线的全音符（没有符干，个头和号差不多）：第一线往上整数个线距处有一道加线横穿整块。y 是 region 第一行。"""
+    """Detect a whole note on upper ledger lines (no stem, similar size to a measure number): a full-width ledger line crosses the component at an integer staff-space step above line 1. `y` is the top row of `region`."""
     reach = max(1, int(round(0.12 * geo.spacing)))
     whole = region.mean(axis=1) >= 0.95
     rows = (int(round(geo.top - step * geo.spacing)) - y for step in (1, 2, 3))
@@ -369,12 +368,12 @@ def _on_ledger(region: np.ndarray, y: int, geo: Geometry) -> bool:
 
 
 def _erase_labels(ink: np.ndarray, geo: Geometry) -> None:
-    """视频里印的小节号：小节线左 2.5 到右 5.5 个线距（右边线只看左侧，那是下一小节的号露进来），
-    谱表顶线上方 3 个线距以内、不连谱线、个头不超过 1.1 个线距的块。"""
+    """Erase video-printed measure numbers: small components (<= 1.1 staff spaces tall, detached from staff lines) within 3 staff spaces above the top line,
+    located from 2.5 staff spaces left to 5.5 right of the left barline (or left of the right barline where the next measure's number peeks in)."""
     spacing = geo.spacing
     top = geo.top
     y0 = max(0, int(top - 3.0 * spacing))
-    # 号的底边可能压着顶线（抹掉旧线以后它和谱线分开了）。
+    # The bottom of a measure number may touch the top staff line (detached once old lines are erased).
     y1 = int(top + 0.3 * spacing)
     if y1 <= y0:
         return
@@ -393,7 +392,7 @@ def _erase_labels(ink: np.ndarray, geo: Geometry) -> None:
         x, y, w, h, _area = (int(value) for value in stats[index])
         if y < y0 - 2 or y + h > y1 or h > 1.1 * spacing or w > 2.5 * spacing:
             continue
-        # 被别的块框住的字（排练号方框里的字母）不是小节号。
+        # A character enclosed inside another component (e.g., a boxed rehearsal letter) is not a measure number.
         if any(fx0 <= x and x + w <= fx1 and fy0 <= y and y + h <= fy1 for fx0, fy0, fx1, fy1 in frames):
             continue
         if any(a <= x and x + w <= b for a, b in boxes):

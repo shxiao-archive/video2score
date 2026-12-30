@@ -1,11 +1,11 @@
 "use strict";
 
-// 视频转谱的页面：新建转谱（链接或拖入视频、PDF）、进行中的任务、我的谱（历史作业：搜索、重新识别、重试、清理视频缓存）、
-// 作业详情（识别摘要、改曲名原唱、有问题的小节）、B 站扫码登录、检查更新。
+// Web UI for video2score: new conversion (URL or dropped video/PDF), active tasks, score library (search, re-recognize, retry, clear video cache),
+// job details (recognition summary, edit title/artist, measures to review), Bilibili QR login, and update check.
 const TOKEN = document.querySelector('meta[name="token"]').content;
 const $ = (selector) => document.querySelector(selector);
 
-// ---------------------------------------------------------------- 工具
+// ---------------------------------------------------------------- Utilities
 
 async function api(path, options = {}) {
   const init = { method: options.method || "GET", headers: { "X-Token": TOKEN } };
@@ -27,7 +27,7 @@ function fileUrl(job, path, key, download) {
   return `/api/jobs/${job}/file?${query}`;
 }
 
-// 建一个元素：h("div", {class: "x", onclick: fn}, 子元素或文字…)
+// Create a DOM element: h("div", {class: "x", onclick: fn}, children or text...)
 function h(tag, attrs = {}, ...children) {
   const element = document.createElement(tag);
   for (const [name, value] of Object.entries(attrs)) {
@@ -60,7 +60,7 @@ async function guarded(action) {
   }
 }
 
-// ---------------------------------------------------------------- 状态和任务
+// ---------------------------------------------------------------- State & Tasks
 
 let state = { tasks: [] };
 let lastActive = new Set();
@@ -69,7 +69,7 @@ async function refreshState() {
   try {
     state = await api("state");
   } catch {
-    // 更新时旧程序会退出，新版本装好后自己打开新页面。下载失败、取消时后端会把 updating 复位，不会走到这里。
+    // During an update the old process exits and the new version opens a fresh page once installed. If download fails or is cancelled, the backend resets `updating`, so this branch is not reached.
     if (state.updating) document.body.replaceChildren(h("main", {}, h("section", { class: "card" }, h("h2", {}, "正在安装新版本"), h("p", { class: "muted" }, "装好后会自动打开新的页面，可以关闭这个页面了。"))));
     return;
   }
@@ -77,7 +77,7 @@ async function refreshState() {
   renderLogin();
   renderTasks();
   const active = new Set(state.tasks.filter((task) => task.state === "queued" || task.state === "running").map((task) => task.id));
-  // 有任务结束了：刷新"我的谱"。
+  // A task just finished: refresh the score list.
   if ([...lastActive].some((id) => !active.has(id))) refreshJobs();
   lastActive = active;
 }
@@ -148,7 +148,7 @@ function formatDuration(seconds) {
   return rest ? `${minutes}分${rest}秒` : `${minutes}分钟`;
 }
 
-// ---------------------------------------------------------------- 我的谱
+// ---------------------------------------------------------------- Score Library
 
 let allJobs = [];
 
@@ -160,7 +160,7 @@ async function refreshJobs() {
 }
 
 function renderJobs() {
-  // 谱少时不显示搜索、筛选（也不按它们过滤）。
+  // Hide search and filter controls (and ignore their values) when there are few jobs.
   const many = allJobs.length >= 6;
   $("#job-filter").hidden = !many;
   const words = many ? $("#job-search").value.trim().toLowerCase() : "";
@@ -331,7 +331,7 @@ function videoJumpUrl(link, seconds) {
   return null;
 }
 
-// 一处要核对的地方：小节号、视频时间（在线视频可跳转）、已核对勾选、原图/干净图切换、前后相邻小节预览、估算速度内联修正。
+// One review item: measure number, video timestamp (clickable for online videos), reviewed checkbox, raw/cleaned image toggle, adjacent measure previews, and inline tempo fix.
 function issueItem(job, item, onToggle) {
   const id = job.id;
   const image = item.image ? h("img", { src: fileUrl(id, item.image), alt: `第 ${item.number} 小节` }) : null;
@@ -387,7 +387,7 @@ function issueItem(job, item, onToggle) {
         item.checked = res.checked;
         card.classList.toggle("checked", item.checked);
         if (onToggle) onToggle();
-        const listed = allJobs.find((other) => other.id === id);  // 只改这一首的数，不重取整个列表（几百首时要等半秒多）
+        const listed = allJobs.find((other) => other.id === id);  // Update only this job's count instead of refetching the full list (which takes >0.5s with hundreds of jobs)
         if (listed) listed.issues = res.remaining;
         renderJobs();
       },
@@ -409,7 +409,7 @@ function issueItem(job, item, onToggle) {
     tempo,
     neighborStrip,
     image,
-  ].filter(Boolean));  // append(null) 会写出“null”三个字
+  ].filter(Boolean));  // append(null) would insert the literal string "null"
   return card;
 }
 
@@ -441,7 +441,7 @@ async function rename(job, title, artist) {
   refreshState();
 }
 
-// ---------------------------------------------------------------- 新建转谱
+// ---------------------------------------------------------------- New Conversion
 
 let chosenFile = null;
 
@@ -454,7 +454,7 @@ function chooseFile(file) {
 }
 
 function upload(file) {
-  // 用 XMLHttpRequest 才能看到上传进度（视频可能很大）。
+  // Use XMLHttpRequest to track upload progress (video files can be large).
   return new Promise((resolve, reject) => {
     const request = new XMLHttpRequest();
     request.open("POST", `/api/upload?name=${encodeURIComponent(file.name)}`);
@@ -463,7 +463,7 @@ function upload(file) {
       if (event.lengthComputable) $("#upload-status").textContent = `正在载入视频 ${Math.round((event.loaded / event.total) * 100)}%`;
     };
     request.onload = () => {
-      // 回来的不是 JSON 时 JSON.parse 会在这里抛出，Promise 永远不结束，"开始转谱"按钮一直灰着。
+      // If the response is not JSON, JSON.parse would throw here and leave the Promise unsettled, keeping the Start button stuck disabled.
       let data = {};
       try { data = JSON.parse(request.responseText || "{}"); } catch {}
       if (request.status === 200) resolve(data);
@@ -502,7 +502,7 @@ async function startConvert(event) {
   }
 }
 
-// ---------------------------------------------------------------- 登录、退出
+// ---------------------------------------------------------------- Login & Quit
 
 let loginKey = null;
 let loginTimer = null;
@@ -562,7 +562,7 @@ async function quit() {
   document.body.replaceChildren(h("main", {}, h("section", { class: "card" }, h("h2", {}, "视频转谱已退出"), h("p", { class: "muted" }, "可以关闭这个页面了。再用时重新打开 video2score。"))));
 }
 
-// ---------------------------------------------------------------- 启动
+// ---------------------------------------------------------------- Startup
 
 function init() {
   $("#convert-form").addEventListener("submit", startConvert);
@@ -578,7 +578,7 @@ function init() {
     drop.classList.remove("over");
     if (event.dataTransfer.files.length) chooseFile(event.dataTransfer.files[0]);
   });
-  // 拖到页面别处也不要让浏览器直接打开视频。
+  // Prevent the browser from opening a dropped video file outside the drop zone.
   window.addEventListener("dragover", (event) => event.preventDefault());
   window.addEventListener("drop", (event) => event.preventDefault());
   $("#login-button").addEventListener("click", openLogin);
@@ -591,7 +591,7 @@ function init() {
   for (const button of document.querySelectorAll("[data-close]")) button.addEventListener("click", () => button.closest("dialog").close());
   refreshState();
   refreshJobs();
-  // 有任务在跑时每秒刷新，空闲时每 5 秒。
+  // Poll every second while tasks are active, and every 5 seconds when idle.
   let tick = 0;
   setInterval(() => {
     tick += 1;

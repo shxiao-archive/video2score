@@ -1,6 +1,6 @@
-"""把粘贴的哔哩哔哩链接解析成视频文件。
+"""Resolve a pasted Bilibili link into a downloaded video file.
 
-只用分 P 列表和 playurl。不请求会在当前网络返回 412 的 view 接口。
+Uses only the pagelist and playurl endpoints, avoiding the view API which returns HTTP 412 on some networks.
 """
 
 from __future__ import annotations
@@ -37,13 +37,13 @@ def bvid_from_source(source: str) -> str:
 
 
 def part_from_source(source: str) -> int:
-    """链接选的第几 P（?p=3），没写就是第 1 P。"""
+    """Extract the 1-based part number (?p=3) from a URL, defaulting to 1."""
     match = _PART_RE.search(source or "")
     return max(1, int(match.group(1))) if match else 1
 
 
 def percent_steps(progress: Callable[[str], None] | None) -> Callable[[int, int], None]:
-    """下载进度：每 5% 报一次，免得命令行刷屏。取消也靠这个回调打断。"""
+    """Report download progress in 5% increments to avoid flooding stdout; also serves as the cancellation hook."""
     last = [-5]
 
     def report(done: int, total: int) -> None:
@@ -56,7 +56,7 @@ def percent_steps(progress: Callable[[str], None] | None) -> Callable[[int, int]
 
 
 def download_bilibili(source: str, dest: Path, progress: Callable[[str], None] | None = None) -> Path:
-    """下载视频到 dest，返回写入的路径。文件必须非空。"""
+    """Download the video to dest and return the written path. Raises if the resulting file is empty."""
     from curl_cffi import requests
 
     bvid = bvid_from_source(source)
@@ -82,7 +82,7 @@ def download_bilibili(source: str, dest: Path, progress: Callable[[str], None] |
         media_url = str(stream["url"])
         expected = int(stream.get("size") or 0)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    # 下视频本体不用上面那个会重试的连接：_read_range 自己会重试，叠起来断网时要等十几分钟。
+    # Use a non-retrying session for the media body: _read_range already retries, and nested retries stall for minutes when offline.
     media = requests.Session(impersonate="chrome124")
     last_error: Exception | None = None
     for _attempt in range(3):
@@ -105,7 +105,7 @@ def _download_ranges(
     expected: int,
     progress: Callable[[str], None] | None = None,
 ) -> None:
-    """按区间下载。整文件 HTTP/2 流在这几个 CDN 上会挂起或被重置。"""
+    """Download in byte ranges; full-file HTTP/2 streams tend to stall or reset on these CDNs."""
     from curl_cffi.const import CurlHttpVersion
 
     if expected < 1000:
@@ -128,7 +128,7 @@ def _download_ranges(
                     raise RuntimeError(
                         f"playurl 媒体不是视频：{' '.join(snippet.split())}"
                     )
-                # 服务器不理 Range 时，第一段回 200 和整个文件，也是对的。
+                # When the server ignores Range, the first request returns 200 with the entire file, which is also valid.
                 if len(data) != end - start + 1 and not (start == 0 and len(data) == expected):
                     raise RuntimeError(
                         f"区间 {start}-{end} 长度不符：{len(data)}"
@@ -180,7 +180,7 @@ def _read_range(
 def load_cookie() -> str | None:
     try:
         return COOKIE_PATH.read_text(encoding="utf-8").strip() or None
-    except OSError:  # 没登录过，或者是这台电脑的别的用户登录的（读不了）：当没登录
+    except OSError:  # Not logged in, or cookie owned by another OS user (unreadable): treat as logged out
         return None
 
 
@@ -198,7 +198,7 @@ def _api_headers(bvid: str) -> dict[str, str]:
 def _select_dash(
     session: Any, bvid: str, cid: int, headers: dict[str, str]
 ) -> tuple[str, int] | None:
-    """登录后高清晰度在 DASH 里。只要 AVC，OpenCV 读不了 HEVC。"""
+    """Higher resolutions after login are served via DASH; pick AVC only since OpenCV cannot decode HEVC."""
     play = session.get(_PLAYURL_DASH.format(bvid=bvid, cid=cid), headers=headers, timeout=20)
     body = _json_body(play, "playurl")
     videos = ((body.get("data") or {}).get("dash") or {}).get("video") or []
@@ -237,7 +237,7 @@ def _remote_size(session: Any, url: str, headers: dict[str, str]) -> int:
 def _select_stream(
     session: Any, bvid: str, cid: int, headers: dict[str, str]
 ) -> tuple[dict[str, Any], int]:
-    """从高到低要单文件 MP4。接口降级时继续试下一档，留下实际给到的最高档。"""
+    """Request single-file MP4 streams from highest to lowest quality; continue on downgrade and keep the highest actually returned."""
     best_stream: dict[str, Any] | None = None
     best_qn = -1
     for qn in _QN_TRY:

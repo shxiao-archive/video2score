@@ -1,13 +1,13 @@
-# 文本文件仓库里和工作区里都用 LF；Windows 脚本用 CRLF
+# Use LF for text files in the repository and working tree; use CRLF for Windows scripts
 * text=auto eol=lf
 *.bat text eol=crlf
 *.cmd text eol=crlf
 *.ps1 text eol=crlf
 
-# GP8 模板原样打进 .gp，不做换行转换
+# Keep GP8 template files verbatim when packing into .gp (no line-ending conversion)
 video2score/gp_template/** -text
 
-# 二进制
+# Binary files
 *.npz binary
 *.png binary
 *.jpg binary

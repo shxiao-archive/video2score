@@ -1,4 +1,4 @@
-"""python -m video2score 的命令行。"""
+"""Command-line interface for `python -m video2score`."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from video2score.run import DEFAULT_SAMPLE_EVERY, Options, run
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["app"]:
-        # 网页界面的参数由它自己解析（打包好的 video2score 直接调它）。
+        # The web UI parses its own arguments (the packaged video2score binary invokes it directly).
         from video2score.app.server import main as app_main
 
         return app_main(argv[1:])

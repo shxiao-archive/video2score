@@ -1,8 +1,8 @@
-"""冻结的字形模板和字宽：读号、读品位、拍号、连音数字、调弦字母用到的模板事先画好存成 resources/glyphs.npz。
+"""Frozen glyph templates and font widths: templates used for measure numbers, frets, time signatures, tuplet digits, and tuning letters are pre-rendered into resources/glyphs.npz.
 
-这些模板原本是运行时用本机字体（Times、Cambria、Segoe UI……）现画的，换台电脑（尤其是 mac）字体不全，识别率就会变。
-存下来以后每台电脑用的都是同一套，结果一致。`python -m video2score glyphs` 在装齐这些字体的 Windows 上重新生成；
-没有这个文件时各处照旧用本机字体现画。
+These templates were originally rendered at runtime from local system fonts (Times, Cambria, Segoe UI, ...), causing recognition accuracy to vary across machines (especially macOS) when fonts are missing.
+Pre-storing them ensures every machine uses the exact same template set for consistent results. Run `python -m video2score glyphs` on a Windows machine with all required fonts installed to regenerate it;
+if the file is missing, callers fall back to rendering from local fonts as before.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ def _frozen() -> dict[str, np.ndarray] | None:
 
 
 def frozen_bank(name: str, numeric: bool = False) -> tuple | None:
-    """存下来的一套模板：((标签, 20×12 的图), ...)；没有这个文件或这一套时返回 None。"""
+    """Load a saved template bank as ((label, 20x12 image), ...); return None if the file or bank is missing."""
     data = _frozen()
     if data is None or f"{name}_labels" not in data:
         return None
@@ -36,7 +36,7 @@ def frozen_bank(name: str, numeric: bool = False) -> tuple | None:
 
 
 def build() -> dict[str, int]:
-    """用本机字体把每套模板画一遍，写进 glyphs.npz；返回每套的个数。"""
+    """Render every template bank using local system fonts and write them to glyphs.npz; return the count per bank."""
     from video2score.marks import _letter_bank_from_fonts
     from video2score.ocr import _generic_bank_from_fonts
     from video2score.rhythm import _tuplet_bank_from_fonts
@@ -57,7 +57,7 @@ def build() -> dict[str, int]:
     RESOURCES.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(GLYPHS, **arrays)
     _frozen.cache_clear()
-    # 排版 PDF 用的字宽也存下来（engrave.font_widths 量的本机字体）。
+    # Also persist font widths used for PDF engraving (measured from local fonts by engrave.font_widths).
     from video2score.engrave import FONT_WIDTHS, font_widths
 
     FONT_WIDTHS.write_text(json.dumps(font_widths(), indent=1) + "\n", encoding="utf-8")

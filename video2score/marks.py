@@ -1,8 +1,8 @@
-"""谱面上的几样记号：TAB 左边的调弦字母、第一小节上方的速度。都在清洗后的图上读（白底黑字）。
+"""Non-note score markings read from cleaned images (black ink on white): tuning letters left of TAB and tempo above measure 1.
 
-- 调弦：乐谱开头截到的那一段（measures/prefix.png）里，每条 TAB 线的高度上最靠右的那个字母（左边竖排的是乐器名）。
-  字母按本机字体渲染的模板认，只在离标准调弦两个半音以内挑（Drop D 的最低弦是 D1）。
-- 速度：第一小节上方"♩ = 140"：找到等号（上下两道短横），读它右边那几位数字；"♩ = c. 100" 的"约"跳过去。
+- Tuning: in the opening prefix crop (`measures/prefix.png`), take the rightmost letter at each TAB line's y-coordinate (vertical text further left is the instrument name).
+  Letters are matched against font-rendered templates, restricted to within 2 semitones of standard tuning (e.g., Drop D puts the lowest string at D1).
+- Tempo: "♩ = 140" above measure 1: locate the equals sign (two stacked short horizontal bars) and read the digits to its right, skipping "c." / "ca." in "♩ = c. 100".
 """
 
 from __future__ import annotations
@@ -17,13 +17,13 @@ from video2score.tab import _font_paths, _render, tab_bank
 
 _LETTERS = "CDEFGAB"
 _SEMITONES = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
-# 不是标准调弦的字母，要比标准的那个像这么多才换。
+# Minimum correlation margin required to choose a non-standard tuning letter over the standard one.
 _SWITCH = 0.1
 
 
 @lru_cache(maxsize=1)
 def _letter_bank() -> tuple[tuple[str, np.ndarray], ...]:
-    """调弦字母：用冻结的（resources/glyphs.npz），没有才用本机字体现画。"""
+    """Tuning-letter templates: use frozen templates (resources/glyphs.npz), falling back to local fonts."""
     from video2score.glyphs import frozen_bank
 
     return frozen_bank("letters") or _letter_bank_from_fonts()
@@ -37,9 +37,9 @@ def _letter_bank_from_fonts() -> tuple[tuple[str, np.ndarray], ...]:
 
 
 def read_tuning(prefix: np.ndarray, tab_lines: list[float], standard: tuple[int, ...]) -> tuple[int, ...] | None:
-    """每根弦的空弦音高（MIDI），第 1 弦（最上面那条线）在前。tab_lines 是 TAB 各线在 prefix 图里的 y。
+    """Read open-string MIDI pitches from string 1 (top line) downward. `tab_lines` are TAB line y-coordinates in `prefix`.
 
-    有一根读不出，整个不用，返回 None。
+    Returns None if any single string cannot be read reliably.
     """
     if len(tab_lines) != len(standard):
         return None
@@ -55,19 +55,19 @@ def read_tuning(prefix: np.ndarray, tab_lines: list[float], standard: tuple[int,
         scores: dict[str, float] = {}
         for label, template in _letter_bank():
             scores[label] = max(scores.get(label, -1.0), _glyph_corr(canvas, template))
-        # 十来个像素高的字，E 和 B、D 的相关值只差一点：只在离标准调弦两个半音以内的音里挑（降调、Drop D），
-        # 标准的那个优先，别的要明显更像才换。
+        # For ~10 px tall letters, E, B, and D correlate very closely: restrict candidates to within 2 semitones of standard tuning (detuned, Drop D),
+        # preferring the standard pitch unless another is clearly a better match.
         options = {}
         for label, score in scores.items():
             pitch = min((12 * octave + _SEMITONES[label] + alter for octave in range(0, 9)), key=lambda value: abs(value - open_string))
             if abs(pitch - open_string) <= 2:
                 options[pitch] = max(options.get(pitch, -1.0), score)
-        # 带升降号时（整体降半音），标准调弦的字母降半音后是首选。
+        # When an accidental is present (e.g., half-step down), the altered standard letter is the primary candidate.
         expected = open_string + alter
         if expected not in options or options[expected] < 0.4:
             return None
         pitch = max(options, key=lambda value: options[value] - (0.0 if value == expected else _SWITCH))
-        # D 和 E（Drop D 就差在这根弦上）按宽窄分：D 的圆肚让它和高差不多宽，E 窄得多。
+        # Distinguish D vs E (the key difference in Drop D) by aspect ratio: D's round bowl makes it nearly as wide as tall, whereas E is much narrower.
         names = {value % 12 for value in (pitch, open_string)}
         if not alter and names == {_SEMITONES["D"], _SEMITONES["E"]}:
             wide = crop.shape[1] >= 0.95 * crop.shape[0]
@@ -77,8 +77,8 @@ def read_tuning(prefix: np.ndarray, tab_lines: list[float], standard: tuple[int,
 
 
 def _letter_at(ink: np.ndarray, y: float, gap: float) -> tuple[np.ndarray, int] | None:
-    """TAB 线 y 上、最靠右的那个字母（左边竖排的是乐器名），以及它后面的升降号（降半音调弦写成 "G♭"）：-1、0、+1。
-    按列分段时不看线所在的那两三行（伸进来的谱线段）。"""
+    """Extract the rightmost letter on TAB line `y` (skipping vertical instrument text further left) and any trailing accidental (e.g. "G♭"): -1, 0, or +1.
+    Excludes the 2-3 rows containing the staff line itself when segmenting columns."""
     top, bottom = max(0, int(y - 0.45 * gap)), min(ink.shape[0], int(y + 0.45 * gap) + 1)
     window = ink[top:bottom]
     if window.size == 0:
@@ -89,7 +89,7 @@ def _letter_at(ink: np.ndarray, y: float, gap: float) -> tuple[np.ndarray, int] 
     columns = np.flatnonzero(window[rows].any(axis=0))
     if columns.size == 0:
         return None
-    # 按列分段（中间空一两列也算同一个字），从右往左。
+    # Group inked columns into pieces (bridging 1-3 px gaps), scanning right-to-left.
     pieces: list[tuple[int, int]] = []
     for column in columns[::-1]:
         column = int(column)
@@ -99,7 +99,7 @@ def _letter_at(ink: np.ndarray, y: float, gap: float) -> tuple[np.ndarray, int] 
             pieces.append((column, column))
     alter = 0
     start, end = pieces[0]
-    # 升降号的竖笔比字母高、伸到窗口最上面两行，字母碰不到：从这根竖笔切开（字母的衬线可能和它连成一段）。
+    # An accidental's vertical stem rises higher than letters and touches the top two rows of the window: split at this stem (letter serifs may touch it).
     tall = [column for column in range(start, end + 1) if window[:2, column].any()]
     if tall and tall[0] > start + 0.4 * (end - start):
         sign = _accidental(window[:, tall[0] : end + 1], tall[0] - start)
@@ -121,8 +121,8 @@ def _letter_at(ink: np.ndarray, y: float, gap: float) -> tuple[np.ndarray, int] 
 
 
 def _accidental(piece: np.ndarray, letter_width: int) -> int:
-    """字母右边的一块是不是升降号：比字母窄得多、竖笔从窗口顶上伸下来（字母不会碰到窗口上沿）。
-    调弦几乎都是往下调，按降号（-1）算；只有两道几乎贯穿整个窗口的竖笔才是升号（+1）。不是升降号返回 0。"""
+    """Check whether a piece to the right of a letter is an accidental: much narrower than the letter with a stem reaching the top edge (letters never reach the top).
+    Detunings are almost always flat (-1); treat as sharp (+1) only when two vertical strokes span nearly the full window height. Returns 0 if not an accidental."""
     height, width = piece.shape
     if width > 0.6 * letter_width or not piece[:2].any():
         return 0
@@ -132,8 +132,8 @@ def _accidental(piece: np.ndarray, letter_width: int) -> int:
 
 
 def read_tempo(image: np.ndarray, staff_top: float, spacing: float, bars: tuple[int, int], reach: float = 6.5) -> int | None:
-    """第一小节上方的"♩ = 数字"。找等号：两道一样长的短横上下叠着；读它右边、同一高度的几位数字。
-    reach：往谱表上方看几个线距（有的谱面速度印得高，在谱表上方 6 个线距左右）。"""
+    """Read "♩ = <BPM>" above measure 1 by finding the equals sign (two stacked short horizontal bars) and reading the digits at the same height to its right.
+    reach: how many staff spaces above the staff to search (some scores print tempo ~6 staff spaces up)."""
     y0 = max(0, int(staff_top - reach * spacing))
     y1 = max(y0, int(staff_top - 0.3 * spacing))
     region = (image[y0:y1, bars[0] : bars[1]] < 128).astype(np.uint8)
@@ -168,8 +168,8 @@ def read_tempo(image: np.ndarray, staff_top: float, spacing: float, bars: tuple[
         digits.append((x, x + w, index))
     if not digits:
         return None
-    # 一个数字断成两块（9 的圈和尾巴）：横向重叠的块并成一个字。粗衬线体的 0 上下两头的笔画极细，断成左右两条：
-    # 各不到半个字高宽、浅一些的门槛下连着、合起来不超过一个字宽的也并。
+    # A digit can split into two components (e.g., loop and tail of '9'): merge horizontally overlapping blobs. Bold serif '0' has hairline top/bottom strokes and splits left/right:
+    # also merge narrow halves (<0.5 height each, combined <=0.85 height) that connect at a lighter threshold.
     faint = cv2.connectedComponents((image[y0:y1, bars[0] : bars[1]] < 200).astype(np.uint8), connectivity=8)[1]
 
     def halves(left: list[int], x: int, end: int, index: int) -> bool:
@@ -185,11 +185,11 @@ def read_tempo(image: np.ndarray, staff_top: float, spacing: float, bars: tuple[
             merged[-1].append(index)
         else:
             merged.append([x, end, index])
-    # 几位数字一样高：矮一截的是断了笔的（5 上面那一横和下半截之间的细竖笔太淡），把这一格里同一高度的碎块都并回来；
-    # 并完还矮的认不准，不猜。
+    # Digits share a uniform height: a shorter piece means a broken stroke (e.g. faint vertical stroke in '5'); merge any fragments in the same slot within [top, bottom].
+    # Reject if still too short after merging rather than guessing.
     top = min(int(stats[index][cv2.CC_STAT_TOP]) for _x, _end, *indices in merged for index in indices)
     bottom = max(int(stats[index][cv2.CC_STAT_TOP] + stats[index][cv2.CC_STAT_HEIGHT]) for _x, _end, *indices in merged for index in indices)
-    # 等号对着数字的中间（实测 0.41～0.56）；偏到上面去的（0.31～0.37），是数字的上半截被图的边沿切掉了。
+    # The equals sign aligns with the vertical center of the digits (observed 0.41-0.56); if it sits near the top (0.31-0.37), the top half of the digits was clipped by the image edge.
     if middle - top < 0.39 * (bottom - top):
         return None
     pieces = []
@@ -212,8 +212,8 @@ def read_tempo(image: np.ndarray, staff_top: float, spacing: float, bars: tuple[
 
 
 def _after_circa(stats: np.ndarray, right: int, middle: float, spacing: float) -> int:
-    """等号和数字之间印着"约"（c. 或 ca.）的，返回句点的右端，从那里往后读数字；没印的原样返回 right。
-    认句点：和右边的数字落在同一条底线上的小点；它左边到等号之间全是矮一截的小写字母，才不是小数点。"""
+    """If "c." or "ca." appears between '=' and the digits, return the right edge of the period so digit reading starts after it; otherwise return `right`.
+    Detect the period as a small dot on the same baseline as the following digit, preceded exclusively by shorter lowercase letters back to '=' (distinguishing it from a decimal point)."""
     line = sorted((int(x), int(y), int(w), int(h)) for x, y, w, h, _area in stats if right <= x <= right + 5.0 * spacing and abs(y + h / 2 - middle) <= 1.2 * spacing)
     for index, (x, y, w, h) in enumerate(line[:4]):
         if index == 0 or index + 1 == len(line) or max(w, h) > 0.5 * spacing:
@@ -226,19 +226,18 @@ def _after_circa(stats: np.ndarray, right: int, middle: float, spacing: float) -
 
 
 def read_repeat_times(left: np.ndarray, right: np.ndarray, tops: tuple[float, float], spacing: float, bars: tuple[int, int]) -> tuple[int, bool] | None:
-    """反复线正上方印的“3x”“17x”：几位粗体数字后面跟一个矮一截、差不多方的 x。返回（遍数，有没有把握），没印返回 None，
-    像是印了却读不出遍数是 0。最左边的数字正好从切口开始，多半被光标盖掉了一截，没把握。
+    """Read repeat counts like "3x" or "17x" printed above a repeat barline (bold digits followed by a shorter, roughly square 'x').
+    Returns (count, confident), None if nothing is printed, or count=0 if a mark appears present but unreadable. If the leftmost digit starts right at the seam, it was likely clipped by the cursor (low confidence).
 
-    字骑在反复线上，被两格小节图从中间切开：left 是带这道反复线的那一格（线在 bars[0] 列），right 是下一格（左小节线在
-    bars[1] 列），各按自己的五线谱顶线 tops 取谱线上方那一条，在线处拼起来再读。两格的图都多截了小节线外面几列，
-    重叠的这几列取深的那份：播放光标常年停在反复线跟前，left 上这几列常被一起抹掉。
+    Because the label straddles the repeat barline and gets split across two measure crops, `left` (barline at `bars[0]`) and `right` (next measure, left barline at `bars[1]`)
+    are stitched at the barline aligned by their staff tops (`tops`). Both crops include a few margin columns beyond the barline; taking the darker pixel across the overlap recovers ink erased by a cursor parked at the barline.
     """
     reach = int(round(4 * spacing))
     y0, y1 = int(round(-4.5 * spacing)), int(round(-0.3 * spacing))
     region = np.full((y1 - y0, 2 * reach), 255, np.uint8)
     for image, top, bar in ((left, tops[0], bars[0]), (right, tops[1], bars[1])):
         upper = int(round(top))
-        # 开头那格可能很窄，够不到 4 个线距：有多少拼多少。
+        # The opening measure may be narrower than 4 staff spaces; stitch whatever width is available.
         x0, x1 = max(0, bar - reach), min(image.shape[1], bar + reach)
         if upper + y0 < 0 or upper + y1 > image.shape[0] or x1 <= x0:
             return None
@@ -250,10 +249,10 @@ def read_repeat_times(left: np.ndarray, right: np.ndarray, tops: tuple[float, fl
         np.minimum(part, image[upper + y0 : upper + y1, x0:x1], out=part)
     region = (region < 128).astype(np.uint8)
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(region, connectivity=8)
-    pieces: list[list] = []  # [左, 右, 上, 下, 连通块号]
+    pieces: list[list] = []  # [left, right, top, bottom, component_ids]
     for x, y, w, h, index in sorted((int(x), int(y), int(w), int(h), index) for index, (x, y, w, h, area) in enumerate(stats) if index and area >= 3):
         last = pieces[-1] if pieces else None
-        # 同一位断成上下两块的（上面一块被光标盖掉了边）并起来。
+        # Merge a single digit split vertically into two pieces (e.g., top piece partially obscured by the cursor).
         if last and x < last[1] - 0.5 * min(w, last[1] - last[0]) and max(y, last[2]) - min(y + h, last[3]) <= 0.3 * spacing:
             last[:4] = [last[0], max(last[1], x + w), min(last[2], y), max(last[3], y + h)]
             last[4].append(index)
@@ -262,7 +261,7 @@ def read_repeat_times(left: np.ndarray, right: np.ndarray, tops: tuple[float, fl
     pieces = [(x, x_end, bottom, bottom - upper, parts) for x, x_end, upper, bottom, parts in pieces if 0.4 * spacing <= bottom - upper <= 2.2 * spacing]
     if not pieces:
         return None
-    # 以最高的那块（粗体数字）为准：底边对齐、彼此挨着的几块是一个记号。小节号字小、贴着谱线，底边对不上。
+    # Anchor on the tallest piece (bold digit): adjacent pieces sharing its baseline form the label; measure numbers are smaller and sit near the staff line, so their baselines don't match.
     tallest = max(pieces, key=lambda piece: piece[3])
     row = sorted(piece for piece in pieces if abs(piece[2] - tallest[2]) <= 0.3 * spacing)
     start = row.index(tallest)
@@ -286,17 +285,17 @@ def read_repeat_times(left: np.ndarray, right: np.ndarray, tops: tuple[float, fl
 
 
 def _digit_text(pieces: list[np.ndarray]) -> str | None:
-    """从左到右的单个数字字形读成字符串；有一个没把握就返回 None。"""
-    # TAB 数字（无衬线）和小节号数字（有衬线）两套字形一起比：有的视频速度用衬线体，8 和 2 只靠无衬线模板分不开。
+    """Decode a left-to-right list of single-digit glyphs into a string; return None if any digit has low confidence."""
+    # Compare against both sans-serif TAB digits and serif measure-number digits: some videos use serif tempo markings where sans-serif templates alone confuse 8 and 2.
     from video2score.numbers import _DIGIT_BANKS
 
     bank = [(label, template) for label, template in tab_bank() if label.isdigit()] + [(str(digit), template) for digit, template in _DIGIT_BANKS]
     text = ""
     for piece in pieces:
         canvas = _fit_glyph(piece)
-        # 有圈的先按圈数挑候选：8 两个圈，0、4、6、9 一个（8 和 2 的相关值常常差不多）。圈可能没封口，没圈的不限。
+        # Filter candidates by enclosed hole count when present: 8 has 2 holes, 0/4/6/9 have 1 (8 and 2 often correlate closely); 0 holes imposes no filter in case a loop broke open.
         allowed = _HOLES.get(_holes(piece), "0123456789")
-        # 4 总比半个高宽，这么窄又没有圈的是 1（带字头的 1 和 4 的相关值常常一样）。
+        # '4' is always wider than half its height; a narrow glyph with no holes is '1' (serifed '1' and '4' often tie in correlation).
         if 2 * piece.shape[1] < piece.shape[0]:
             allowed = allowed.replace("4", "")
         label, score = max(
@@ -308,5 +307,5 @@ def _digit_text(pieces: list[np.ndarray]) -> str | None:
     return text or None
 
 
-# 相邻两格的小节图在小节线两边各多截的列数（measures._MARGIN）。
+# Margin columns captured beyond the barline on each side of adjacent measure crops (measures._MARGIN).
 _OVERLAP = 3

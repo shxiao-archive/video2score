@@ -1,14 +1,14 @@
-"""读纯 TAB（Guitar Pro 那种）的节奏：记号都画在 TAB 下面。
+"""Read rhythm for TAB-only scores (Guitar Pro style), where rhythmic notation sits below the TAB.
 
-GP 的写法：
-- 每个音从数字下方拉一根符干，所有符干的下端收在 TAB 下面同一条基线上。
-- 符杠、符尾画在基线那头：0 道是四分，1 道八分，2 道十六分。
-- 二分音符的符干短（从 TAB 下面一个半线距处才开始），全音符没有符干。
-- 附点是基线上方、符干右边的小圆点。
-- 延音的后半个音不写数字，只有一根从 TAB 下沿开始的符干。
-- 休止符画在 TAB 里面：八分、十六分休止像带圆头的 7，四分休止是竖着的锯齿。
-- 连音：基线下方一道括号，中间写 3（或 5、6），括号底下的音按比例缩短。
-- 拍号：小节开头上下叠着的两个粗体数字。
+Guitar Pro conventions:
+- Each note drops a stem from below its fret digit down to a common baseline beneath the TAB.
+- Beams and flags sit at the baseline end: 0 = quarter, 1 = eighth, 2 = sixteenth.
+- Half notes have shortened stems (starting ~1.5 spacings below the TAB); whole notes have no stem.
+- Augmentation dots sit above the baseline to the right of the stem.
+- Tied continuation notes omit the fret number and keep only a stem starting at the bottom of the TAB.
+- Rests are printed inside the TAB: eighth/sixteenth rests look like round-headed '7's; quarter rests are vertical zigzags.
+- Tuplets: a bracket below the baseline broken by '3' (or 5, 6), scaling the notes beneath it.
+- Time signature: two stacked bold digits at the start of the measure.
 """
 
 from __future__ import annotations
@@ -25,15 +25,15 @@ from video2score.ocr import _FONT_DIRS
 from video2score.rhythm import BASE, Event, _runs
 from video2score.tab import Bank, Onset, TabStaff, _render, classify, tab_bank
 
-# 常见的拍号：分子一位数（两位数的只认 12/8），分母 2、4、8。别的读数多半是背景干扰。
+# Common time signatures: single-digit numerators (only 12/8 for two-digit), denominators 2, 4, 8; other readings are usually background noise.
 _NUMERATORS = (2, 3, 4, 5, 6, 7, 9)
 _DENOMINATORS = (2, 4, 8)
-# 拍号的数字相关值低于这个算读得勉强：清楚的都在 0.6 以上。
+# Time-signature digit correlation below this is considered weak (clean digits score >0.6).
 _SURE_NUMBER = 0.5
 
 
 class Meter(Fraction):
-    """拍号：值、比较、加减都和分数一样，另外记着印出来的分子分母（6/8 不约成 3/4）。"""
+    """Time signature: behaves like a `Fraction` for value, comparison, and arithmetic while preserving printed beats and beat_type (e.g. 6/8 stays 6/8, not 3/4)."""
 
     def __new__(cls, beats: int, beat_type: int) -> "Meter":
         self = super().__new__(cls, beats, beat_type)
@@ -43,7 +43,7 @@ class Meter(Fraction):
     def __reduce__(self):
         return (Meter, (self.beats, self.beat_type))
 
-    # Fraction 的 copy/deepcopy 会拿约分后的分子分母重建（4/4 变成 1/1）：拍号和分数一样不可变，直接给自己。
+    # `Fraction`'s copy/deepcopy reconstructs from reduced numerator/denominator (turning 4/4 into 1/1); Meter is immutable like Fraction, so return self.
     def __copy__(self) -> "Meter":
         return self
 
@@ -57,7 +57,7 @@ class Meter(Fraction):
 @dataclass
 class TabRhythm:
     events: list[Event]
-    # 小节开头印的拍号（没有就是 None）。印了但没读出来时 signature_seen 为真。
+    # Printed time signature at measure start (None if absent); `signature_seen` is True if detected even when unreadable.
     meter: Fraction | None = None
     signature_seen: bool = False
     issues: list[str] = field(default_factory=list)
@@ -76,20 +76,21 @@ def read_tab_rhythm(
     bars: tuple[int, int],
     groups: list[Onset],
 ) -> TabRhythm:
-    """一小节纯 TAB：符干配上 TAB 的发声组，数符杠定时值，再加上休止符和连音。
+    """Read one TAB-only measure: pair stems with TAB onsets, count beams/flags for durations, and add rests and tuplets.
 
-    image 是白底黑字的灰度小节图。返回的音符事件 notes 是那一组的品位；
-    notes 为空、又不是休止的事件是延音的后半个音（接前一个音）。
+    `image` is a grayscale black-on-white measure image. Returned note events hold that onset's
+    frets in `notes`; non-rest events with empty `notes` represent tied continuations.
     """
     spacing = staff.spacing
     ink = ((255 - image) >= 110).astype(np.uint8)
     issues: list[str] = []
     meter, signature = time_signature(ink, staff, bars)
     if signature is not None:
-        # 拍号的两个粗体数字会被当成品位读出来，去掉。
+        # Drop the two bold time-signature digits that get misread as fret numbers.
         groups = [group for group in groups if not signature[0] - 0.3 * spacing <= group.x <= signature[1] + 0.3 * spacing]
     stems = _stems(ink, staff, bars)
-    # 四分休止（竖着的锯齿，跨三根弦）会被抹线切成几截，各自认成 1、11。先不看数字找它，和它重叠的"数字"去掉。
+    # Quarter rests (vertical zigzags spanning 3 strings) get split by string erasure into fragments misread as '1' or '11';
+    # detect them first without fret masking and discard overlapping false digits.
     for rest in _rests(ink, staff, bars, [], stems, signature):
         if rest.duration == Fraction(1, 4):
             groups = [group for group in groups if abs(group.x - rest.x) > 0.6 * spacing]
@@ -108,18 +109,18 @@ def read_tab_rhythm(
         if beams:
             base = BASE[min(beams, 3)]
         else:
-            # 二分音符的符干短：从 TAB 下面一个多线距处才开始。
+            # Half notes have shortened stems starting >1.15 spacings below the bottom TAB line.
             base = Fraction(1, 2) if stem.top > staff.bottom + 1.15 * spacing else Fraction(1, 4)
         dots = _dots(ink, horizontal, stem, spacing)
         duration = base * (Fraction(3, 2) if dots == 1 else Fraction(7, 4) if dots >= 2 else 1)
         notes = list(match.notes) if match is not None else []
         if match is None and stem.top < staff.bottom - 0.3 * spacing:
-            # 符干从 TAB 里面伸出来，上面应该有数字，只是没读出来。
+            # Stem extends out of the TAB interior, so a fret digit should be present but went unread.
             issues.append(f"x={stem.x} 有符干、TAB 数字没读到")
         events.append(Event(x=float(stem.x), duration=duration, dots=dots, beams=beams, notes=notes))
     for group in remaining:
         if not stems:
-            # 没有符干的音：全音符。
+            # Unstemmed onset: whole note.
             events.append(Event(x=group.x, duration=Fraction(1, 1), notes=list(group.notes)))
             continue
         issues.append(f"x={group.x:.0f} TAB 有音、没找到符干：" + "+".join(f"{n.string}弦{n.fret}品" for n in group.notes))
@@ -131,7 +132,7 @@ def read_tab_rhythm(
 
 
 def _stems(ink: np.ndarray, staff: TabStaff, bars: tuple[int, int]) -> list[_Stem]:
-    """TAB 下面的竖线，下端收在同一条基线上。"""
+    """Detect vertical stems below the TAB whose bottom ends align on a common baseline."""
     spacing = staff.spacing
     tall = max(5, int(round(0.6 * spacing)))
     vertical = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, tall)))
@@ -144,7 +145,7 @@ def _stems(ink: np.ndarray, staff: TabStaff, bars: tuple[int, int]) -> list[_Ste
         centre = x + width // 2
         if any(abs(centre - bar) < 0.6 * spacing for bar in bars):
             continue
-        # 下端要在 TAB 下面一个线距以外：圈起来的数字、括号的竖边在 TAB 里面。
+        # Bottom end must extend >1 spacing below the TAB (circled digits and parentheses stay inside the TAB).
         if y + height < staff.bottom + 1.0 * spacing:
             continue
         candidates.append(_Stem(centre, y, y + height))
@@ -152,7 +153,7 @@ def _stems(ink: np.ndarray, staff: TabStaff, bars: tuple[int, int]) -> list[_Ste
         return []
     baseline = float(np.median([stem.bottom for stem in candidates]))
     stems = [stem for stem in candidates if abs(stem.bottom - baseline) <= 0.45 * spacing]
-    # 符尾会贴着符干画出一小截竖线：挨得很近的两根只留长的。
+    # Flags can leave a short vertical stub close to the stem; keep only the taller of very close pairs.
     stems.sort(key=lambda stem: stem.x)
     kept: list[_Stem] = []
     for stem in stems:
@@ -165,9 +166,9 @@ def _stems(ink: np.ndarray, staff: TabStaff, bars: tuple[int, int]) -> list[_Ste
 
 
 def _count_beams(horizontal: np.ndarray, stem: _Stem, spacing: float) -> int:
-    """符干下端附近、左右两侧各看一列，数有几道横向的符杠。
+    """Count horizontal beams near the bottom of `stem` by probing one column on each side.
 
-    一道符杠约 0.32 个线距厚，两道之间空 0.15 个线距；两道连在一起时按长度拆开。
+    Each beam is ~0.32 spacings thick with ~0.15 spacing gaps; merged beams are split by run length.
     """
     rows = slice(max(0, stem.bottom - int(round(1.6 * spacing))), min(horizontal.shape[0], stem.bottom + 2))
     offset = max(3, int(round(0.25 * spacing)))
@@ -187,15 +188,15 @@ def _count_beams(horizontal: np.ndarray, stem: _Stem, spacing: float) -> int:
 
 
 def _count_flags(ink: np.ndarray, horizontal: np.ndarray, stem: _Stem, spacing: float) -> int:
-    """单独一个音的符尾：从符干下端斜着往右上翘的几道短笔画，和符干连在一起。
+    """Count flags on an unbeamed note: short strokes curving up-right from the bottom of the stem and connected to it.
 
-    符干右边的附点不连着符干，不算。
+    Detached augmentation dots to the right of the stem are excluded.
     """
     reach = int(round(1.2 * spacing))
     y0, y1 = max(0, stem.bottom - int(round(1.6 * spacing))), min(ink.shape[0], stem.bottom + 2)
     x0, x1 = max(0, stem.x - 1), min(ink.shape[1], stem.x + reach)
     window = (ink[y0:y1, x0:x1] & ~horizontal[y0:y1, x0:x1]).astype(np.uint8)
-    # 符干那一列也要算进来，符尾是从它长出来的。
+    # Include the stem column itself so flags remain connected to it.
     window[:, : min(3, window.shape[1])] |= ink[y0:y1, x0 : x0 + min(3, window.shape[1])]
     count, labels, _stats, _centroids = cv2.connectedComponentsWithStats(window, connectivity=8)
     stem_labels = set(np.unique(labels[:, 1 : min(3, window.shape[1])])) - {0}
@@ -208,7 +209,7 @@ def _count_flags(ink: np.ndarray, horizontal: np.ndarray, stem: _Stem, spacing: 
 
 
 def _dots(ink: np.ndarray, horizontal: np.ndarray, stem: _Stem, spacing: float) -> int:
-    """符干右边、基线上方的小圆点。"""
+    """Count augmentation dots to the right of `stem` above the baseline."""
     x0 = stem.x + max(2, int(round(0.15 * spacing)))
     x1 = stem.x + int(round(1.0 * spacing))
     y0 = stem.bottom - int(round(1.6 * spacing))
@@ -237,12 +238,12 @@ def _rests(
     stems: list[_Stem],
     signature: tuple[int, int] | None,
 ) -> list[Event]:
-    """TAB 里面、不挨着数字和符干的块，按大小认成休止符。"""
+    """Detect rests inside the TAB away from fret digits and stems, classifying by component geometry."""
     spacing = staff.spacing
     y0 = max(0, int(staff.top - 0.6 * spacing))
     y1 = min(ink.shape[0], int(staff.bottom + 0.6 * spacing) + 1)
     region = ink[y0:y1].copy()
-    # 抹掉弦线：只抹线那几行里的长横线。休止符被切成几截，下面按横向重叠拼回去。
+    # Erase horizontal string lines only inside string bands; split rest fragments are rejoined by horizontal overlap below.
     length = max(9, int(round(1.2 * spacing)))
     long_runs = cv2.morphologyEx(region, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (length, 1)))
     band = np.zeros_like(region)
@@ -258,7 +259,7 @@ def _rests(
         if area < 3:
             continue
         boxes.append([x, y, x + width, y + height, index])
-    # 被弦线切开的碎块拼回去：左右重叠、上下只隔着弦线那几行。
+    # Rejoin fragments split by string erasure when they overlap horizontally across a string-band gap.
     boxes.sort(key=lambda box: box[1])
     clusters: list[list[list[int]]] = [[box] for box in boxes]
     merged = True
@@ -289,7 +290,7 @@ def _rests(
         bottom = max(item[3] for item in cluster)
         width, height = x1 - x0, bottom - top
         centre = (x0 + x1) / 2.0
-        # TAB 谱号的三个字母贴着左边小节线。
+        # Skip the three stacked TAB clef letters hugging the left barline.
         if centre <= left_bar + 1.2 * spacing or centre >= right_bar - 0.5 * spacing:
             continue
         if any(a <= centre <= b for a, b in taken):
@@ -302,12 +303,12 @@ def _rests(
             )
         fill = float(mask.mean())
         duration: Fraction | None = None
-        # 四分休止：高 2~3 个线距的粗锯齿，比带细杆的十六分休止（高 1.8、填充约 0.32）填得满。
+        # Quarter rest: thick zigzag 2–3 spacings tall, denser than a thin-stemmed 16th rest (~1.8 spacings, fill ~0.32).
         tall_zigzag = 1.7 * spacing <= height and fill >= 0.39 and width <= 0.8 * spacing
         if (2.2 * spacing <= height <= 3.6 * spacing or tall_zigzag) and 0.3 * spacing <= width <= 1.2 * spacing:
             duration = Fraction(1, 4)
         elif 0.85 * spacing <= height < 2.2 * spacing and 0.45 * spacing <= width <= 1.2 * spacing and fill < 0.6:
-            # 八分休止高约 1.1 个线距，十六分 1.4~1.8（下面的杆被弦线切出一截）。
+            # Eighth rest is ~1.1 spacings tall; sixteenth rest is 1.4–1.8 (stem slightly clipped by string lines).
             duration = BASE[1] if height < 1.35 * spacing else BASE[2]
         if duration is not None:
             dots = _rest_dots(ink, x1, top + y0, spacing, taken)
@@ -315,7 +316,7 @@ def _rests(
             rests.append(Event(x=centre, duration=duration, rest=True, dots=dots))
             continue
         if 0.5 * spacing <= width <= 1.1 * spacing and 0.2 * spacing <= height <= 0.55 * spacing and fill >= 0.75:
-            # 实心小方块：二分或全休止。挂在线下是全休止，坐在线上是二分休止。
+            # Solid small rectangle: whole rest hangs below a line, half rest sits on a line.
             below_line = any(0 <= top + y0 - line <= 0.2 * spacing for line in staff.lines)
             rests.append(Event(x=centre, duration=Fraction(1, 1) if below_line else Fraction(1, 2), rest=True))
     return rests
@@ -333,7 +334,7 @@ def _touching(a: list[list[int]], b: list[list[int]], gap: int) -> bool:
 
 
 def _rest_dots(ink: np.ndarray, right: int, top: int, spacing: float, taken: list[tuple[float, float]]) -> int:
-    """休止符右上方的小圆点：附点休止。"""
+    """Detect an augmentation dot to the upper-right of a rest."""
     x0, x1 = right, right + int(round(0.8 * spacing))
     y0, y1 = max(0, top - int(round(0.3 * spacing))), top + int(round(0.9 * spacing))
     patch = ink[y0:y1, x0:x1]
@@ -359,12 +360,13 @@ def time_signature(
     tall: float = 0.4,
     start: int | None = None,
 ) -> tuple[Fraction | None, tuple[int, int] | None]:
-    """小节开头上下叠着的两个粗体数字。返回 (拍号, 横向范围)。TAB 和五线谱都能用（staff 有 lines、spacing）。
+    """Detect two stacked bold time-signature digits near the measure start; returns `(meter, x_span)`. Works on both TAB and standard staves.
 
-    粗体笔画有四五个像素厚，腐蚀掉两三个像素以后谱线、符干和普通数字都没了，只剩它们、实心符头、符杠和谱号的粗段。
-    按横向位置分簇，上下两半各有一段够高的粗笔画、又不比一个数字宽的那一簇才是拍号。
-    tall 是每半边粗笔画至少要有的高度（线距）：五线谱上有实心符头混进来，要设高一些。
-    start 是行首谱号、调号结束的地方（从那里往后找，四个升号后面的拍号也够得着）。
+    Bold strokes are 4–5 px thick, so a 2–3 px erosion wipes out staff lines, stems, and ordinary digits,
+    leaving time signatures, solid noteheads, beams, and thick clef strokes. Cluster horizontally and pick
+    a cluster with tall bold ink in both upper and lower halves within one-digit width.
+    `tall`: minimum height per half in spacings (set higher on standard staves to reject solid noteheads).
+    `start`: x after leading clef/key signature (so signatures after 4 sharps stay within reach).
     """
     spacing = staff.spacing
     left_bar = bars[0] if start is None else max(bars[0], start)
@@ -383,18 +385,18 @@ def time_signature(
     def upright() -> np.ndarray:
         return cv2.morphologyEx(eroded, cv2.MORPH_OPEN, np.ones((size, 1), np.uint8))
 
-    # 腐蚀只留下最粗的竖笔，细的斜笔（4 的左半边）没了：读数字时左右放宽，下面每半边只取最大的一块。
+    # Erosion keeps only the thickest verticals, losing thin diagonals (left half of '4'); widen left/right when reading digits and take the largest blob per half.
     widen = (int(round(1.0 * spacing)), int(round(0.8 * spacing)))
     if found is None:
-        # 前一小节的连线又粗又平地穿过拍号（括号里的提示拍号常这样），腐蚀后还在，把括号、数字和小节线粘成一整块：
-        # 竖着开运算去掉这种扁的横笔画再找一次。只在第一遍没找到时用，数字自己的横笔画不受影响。
-        # 这时两边紧挨着括号，读数字只放宽腐蚀掉的那一圈，不把括号读进来。
+        # A thick flat tie from the previous measure crossing a cautionary (parenthesized) time signature survives erosion
+        # and fuses parentheses, digits, and barline: retry after vertical opening to strip flat horizontals (first pass stays untouched).
+        # Because parentheses hug both sides here, only expand by the erosion radius so parentheses are not read in.
         found = _signature_span(upright(), staff, y0, middle, size, tall, parens=True)
         widen = (size, size)
 
     def halves(left: int, right: int) -> tuple[np.ndarray, np.ndarray]:
         columns = region[:, max(0, left - widen[0]) : min(region.shape[1], right + widen[1])].astype(bool)
-        # 弦线：只去掉上下都不连着笔画的那几个像素，数字的笔画穿过弦线的地方留着。
+        # Staff/string lines: erase only line pixels with no ink above or below, preserving crossing digit strokes.
         cleaned = columns.copy()
         reach = max(2, int(round(0.12 * spacing)))
         for line in staff.lines:
@@ -408,7 +410,7 @@ def time_signature(
     def span(left: int, right: int) -> tuple[int, int]:
         return x0 + max(0, left - size), x0 + min(region.shape[1], right + size)
 
-    # 视野（reach）的右边正好切在数字中间：剩下半边会认成别的数（12/8 切成 4/4），当没看到，调用方会放远一些再读。
+    # If the right edge of `reach` slices through the digit, the half-digit would be misread (e.g. 12/8 cut into 4/4); return None so callers can widen `reach`.
     if found is not None and found[1] >= region.shape[1] - 1 and x1 < ink.shape[1]:
         return None, None
     if found is not None:
@@ -417,7 +419,8 @@ def time_signature(
             return None, None
         beats, beat_type = _scored_number(upper, _NUMERATORS), _scored_number(lower, _DENOMINATORS)
         if widen != (size, size) and (beats is None or beat_type is None or min(beats[1], beat_type[1]) < _SURE_NUMBER):
-            # 延音线从前一小节伸过来、横穿分子：找得到数字的位置，却读不出或读得很勉强（2 像 4）。去掉扁的横笔画、收窄了再读，读得更准才换。
+            # A tie from the previous measure crossing the numerator can keep the span detectable while making OCR fail or score weakly ('2' -> '4'):
+            # retry after stripping flat horizontals with a tighter crop and accept only if both digits read clearly.
             again = _signature_span(upright(), staff, y0, middle, size, tall, parens=True)
             if again is not None:
                 widen = (size, size)
@@ -430,25 +433,28 @@ def time_signature(
     twelve = _signature_span(eroded, staff, y0, middle, size, tall, wide=True)
     if twelve is not None:
         upper, lower = halves(*twelve)
-        # 分子比分母宽，它的底脚会沾在下半边最上面几行：让开再认分母。
+        # The wider numerator's bottom foot can bleed into the top rows of the lower half; skip `size` rows when reading the denominator.
         if _is_twelve(upper[max(0, int(staff.lines[0]) - y0) :]) and _read_number(lower[size:], _DENOMINATORS) == 8:
             return Meter(12, 8), span(*twelve)
     return None, span(*found) if found is not None else None
 
 
 def _signature_span(bold: np.ndarray, staff, y0: int, middle: float, size: int, tall: float, parens: bool = False, wide: bool = False) -> tuple[int, int] | None:
-    """腐蚀后的图里找拍号那一簇，返回它在图里的横向范围。parens：拍号两边可能有括号（第二遍），括号那一簇不要。
-    wide：只找分子是两位数的，比一位数的宽。"""
+    """Locate the time-signature cluster in the eroded image and return its horizontal span.
+
+    `parens`: second-pass mode where parentheses may flank the signature (reject parenthesis clusters).
+    `wide`: search only for wider two-digit numerators (e.g. 12/8).
+    """
     spacing = staff.spacing
     bold = bold.copy()
-    # 分子、分母在中线处切开：紧挨着粗的双小节线时，两个数字会和它粘成一整块。
+    # Split numerator and denominator along the staff midline so digits touching a thick double barline do not fuse into one blob.
     row = int(round(middle))
     bold[max(0, row - 1) : row + 2] = 0
     count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(bold, connectivity=8)
     pieces = sorted(
         (int(x), int(y), int(x + w), int(y + h))
         for x, y, w, h, area in stats[1:]
-        # 小节线（又高又细）不算。
+        # Exclude tall narrow barlines.
         if area >= 3 and x > 1 and not (w <= 0.4 * spacing and h >= 1.6 * spacing)
     )
     clusters: list[list[tuple[int, int, int, int]]] = []
@@ -462,19 +468,19 @@ def _signature_span(bold: np.ndarray, staff, y0: int, middle: float, size: int, 
         right = max(item[2] for item in cluster)
         upper = [item for item in cluster if (item[1] + item[3]) / 2.0 < middle]
         lower = [item for item in cluster if (item[1] + item[3]) / 2.0 >= middle]
-        # 太窄的是断成几截的小节线（腐蚀后只剩一两列），拍号数字没这么细。
+        # Reject ultra-narrow clusters (fragmented barlines left 1–2 px wide after erosion).
         narrowest, widest = (1.2, 3.4) if wide else (0.3, 2.2)
         if not upper or not lower or not narrowest * spacing <= right - left <= widest * spacing:
             continue
         height = min(
             max(item[3] for item in half) - min(item[1] for item in half) for half in (upper, lower)
         )
-        # 拍号的分母撑满下半个谱表，一直到最下面那条线；小节线后面紧挨着的八分音符（粗的符尾头在上、符头在下）够不着。
+        # The denominator fills the lower half down to the bottom staff line; an eighth note right after the barline (flag above, notehead below) falls short.
         reaches = max(item[3] for item in lower) >= staff.lines[-1] - y0 - 0.5 * spacing
-        # 分子、分母上下对齐；八分音符的符尾在符头右上方，偏出半个线距以上。
+        # Numerator and denominator align vertically; an eighth note's flag sits >0.5 spacings right of its notehead.
         centre = [(min(item[0] for item in half) + max(item[2] for item in half)) / 2.0 for half in (upper, lower)]
         aligned = abs(centre[0] - centre[1]) <= 0.35 * spacing
-        # 括号很细：分母那半边窄过 0.6 个线距的是括号，不是数字。TAB 上的拍号腐蚀后也只剩竖笔，所以只在第二遍用。
+        # Parentheses are thin (<0.6 spacings wide in the lower half); only check on the second pass because eroded TAB signatures can also leave thin stems.
         narrow = parens and max(item[2] for item in lower) - min(item[0] for item in lower) < 0.6 * spacing
         if height >= tall * spacing and reaches and aligned and not narrow:
             return left, right
@@ -482,15 +488,16 @@ def _signature_span(bold: np.ndarray, staff, y0: int, middle: float, size: int, 
 
 
 def multirest_digits(image: np.ndarray, top: float, spacing: float, bars: tuple[int, int]) -> list[np.ndarray]:
-    """合并休止印在谱表上方的粗体小节数，一位一个字形（清洗后的小节图，白底黑字；top 是第一条谱线的 y）。"""
+    """Extract normalized glyph canvases for each bold digit of a multi-measure rest count above the staff (`top` = top staff line y)."""
     return [_fit_glyph(mask) for mask in _rest_digit_masks(image, top, spacing, bars)]
 
 
 def _rest_digit_masks(image: np.ndarray, top: float, spacing: float, bars: tuple[int, int]) -> list[np.ndarray]:
-    """粗体小节数每一位的墨（裁到字的边）。
+    """Extract tightly cropped ink masks for each digit of a bold multirest count above the staff.
 
-    谱表上方 0.3~6 个线距里，够高、不太宽、腐蚀掉细笔画后还剩三成以上墨的块是数字（细的小节号、速度记号剩不下）。
-    花体的 2、3 会断成两块（圆头和身子之间的细笔画没了）：左右叠着的块是同一个数字。
+    In the band 0.3–6.0 spacings above `top`, components tall enough, not too wide, and retaining >=30%
+    ink after eroding thin strokes are bold numerals (filtering thin measure numbers and tempo text).
+    Ornamental '2'/'3' glyphs whose thin bridges break into two blobs are merged by horizontal overlap.
     """
     y0 = max(0, int(top - 6.0 * spacing))
     y1 = max(y0, int(top - 0.3 * spacing))
@@ -521,8 +528,10 @@ def _rest_digit_masks(image: np.ndarray, top: float, spacing: float, bars: tuple
 
 
 def rest_digits_cut(clean: np.ndarray, images: list[np.ndarray], top: float, spacing: float, bars: tuple[int, int]) -> bool:
-    """粗体小节数的上半截是不是被谱面框的上沿切掉了：清洗图上的字不到 2.3 个线距高（完整的约 2.5），而且过半的帧原图
-    （框外是纯白的）里，头一行有东西的行就已经是一段黑墨（没切的数字头一行是淡的）。"""
+    """Check whether the top of bold multirest digits was clipped by the score frame border:
+    cleaned-image digits are <2.3 spacings tall (complete digits are ~2.5) and in over half of the raw
+    frames (pure white outside the frame), the first non-white row already starts with a solid dark run
+    (unclipped digits start softly anti-aliased)."""
     if max((mask.shape[0] for mask in _rest_digit_masks(clean, top, spacing, bars)), default=9 * spacing) >= 2.3 * spacing:
         return False
     y1 = max(0, int(top - 0.3 * spacing))
@@ -536,7 +545,7 @@ def rest_digits_cut(clean: np.ndarray, images: list[np.ndarray], top: float, spa
 
 @lru_cache(maxsize=1)
 def _cut_bank() -> Bank:
-    """粗体数字的模板各切掉上面 0~35%。"""
+    """Bold digit templates cropped by 0–35% from the top for matching top-clipped multirest numerals."""
     bank = []
     for label, template in _signature_bank():
         rows, columns = np.flatnonzero((template > 0).any(axis=1)), np.flatnonzero((template > 0).any(axis=0))
@@ -546,13 +555,16 @@ def _cut_bank() -> Bank:
 
 
 def read_multirest(canvases: list[np.ndarray], learned: dict[str, np.ndarray] | None = None, cut: bool = False) -> int | None:
-    """按字形读出合并休止的小节数。learned 是这首曲子里已知小节数的合并休止学来的字形（按数字取平均），优先用。
-    cut：数字的上半截被切掉了，圈数不作数，和同样切过的模板比。"""
+    """Read the measure count of a multi-measure rest from digit canvases.
+
+    `learned`: per-digit averaged glyphs learned from known multirests in this piece (tried first).
+    `cut`: top of digits was clipped, so hole counts are unreliable — match against `_cut_bank()` instead.
+    """
     if not canvases:
         return None
     text = ""
     for canvas in canvases:
-        # 学来的字形只有这首曲子里出现过的几个数字：够像才用，不然别的数字会被硬认成它们。
+        # Learned glyphs only cover digits already seen in this piece; require a high score so unseen digits are not forced onto them.
         label, score = _best(canvas, list((learned or {}).items()))
         if score < 0.8:
             allowed = _by_holes(canvas)
@@ -565,8 +577,8 @@ def read_multirest(canvases: list[np.ndarray], learned: dict[str, np.ndarray] | 
 
 
 def _by_holes(canvas: np.ndarray) -> str:
-    """粗体数字按圈的个数和位置先挑候选：花体的 6、0、8、9 和模板的相关值只差一点，常认混，圈却分得很开。
-    两个圈是 8；一个圈：撑满大半高的是 0，在下半截是 6，在上半截是 9，在中间是 4；没有圈的不会是 0、6、8。"""
+    """Pre-filter bold digit candidates by hole count and vertical position (ornamental 6/0/8/9 have close template correlations but distinct holes):
+    2 holes -> 8; 1 tall hole -> 0, lower -> 6, upper -> 9, middle -> 4; 0 holes -> excludes 0, 6, 8."""
     padded = np.pad(~(canvas[1:19] > 0), 1, constant_values=True).astype(np.uint8)
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(padded, connectivity=4)
     holes = [stats[index] for index in range(1, count) if index != labels[0, 0] and stats[index][cv2.CC_STAT_AREA] >= 10]
@@ -587,15 +599,15 @@ def _best(canvas: np.ndarray, bank: list[tuple[str, np.ndarray]]) -> tuple[str, 
 
 
 def _stem_half(mask: np.ndarray, spacing: float) -> bool:
-    """拍号的半边其实是符干：连着 1.2 个线距以上，每行都只有一段细墨（不到 0.3 个线距宽）。
-    中线上的八分音符底下（上面）再有个跳音点时，符干连符头像分子、跳音点像分母。粗体数字没有这么长的单独一道细笔。"""
+    """True if half of a candidate time signature is actually a stem: >=1.2 spacings of consecutive rows each containing one thin run (<=0.3 spacings).
+    An eighth note on the middle line with a staccato dot mimics a stacked numerator/denominator, whereas bold digits have no long isolated thin stroke."""
     thin = [np.count_nonzero(np.diff(np.concatenate(([0], row.astype(np.int8), [0]))) == 1) == 1 and row.sum() <= 0.3 * spacing for row in mask]
     return max(_runs(np.array(thin)), default=0) >= 1.2 * spacing
 
 
 def _stem_through(ink: np.ndarray, middle: float) -> bool:
-    """有一列墨从正中一直连到这一条带的上沿或下沿（谱表外 0.8 个线距）：是符干，两半是它的符头、跳音点和符尾。
-    拍号的两个数字各占谱表的半边，不伸出去。"""
+    """True if a column of ink runs continuously from the midline to the top or bottom border (0.8 spacings outside the staff):
+    indicates a stem with notehead/dot/flag, whereas time-signature digits stay inside the staff halves."""
     row = int(round(middle))
     return bool(ink[row:].all(axis=0).any() or ink[: row + 1].all(axis=0).any())
 
@@ -606,9 +618,9 @@ def _read_number(mask: np.ndarray, allowed) -> int | None:
 
 
 def _scored_number(mask: np.ndarray, allowed) -> tuple[int, float] | None:
-    """一个粗体数字（拍号只用一位数：2、3、4、6、8……）和它的相关值，只在允许的数里挑。"""
-    # 数字是最大的一块；弦线残段、旁边的字母碎块不要。抹线留下的一两行空隙先竖着补上再找。
-    # 6 右上角的钩会和身子断开：再试一次"最大的一块加上和它差不多大的块"，取更像的那个。
+    """Recognize one bold time-signature digit (single-digit values in `allowed`) and return `(value, correlation)`."""
+    # The digit is the largest component (ignoring string stubs and stray letters); bridge 1–2 px erased line gaps vertically first.
+    # Because the upper-right hook of '6' can detach from its body, also test the largest component plus comparably sized pieces and take the higher score.
     joined = cv2.dilate(mask.astype(np.uint8), np.ones((3, 1), np.uint8))
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(joined, connectivity=8)
     if count < 2:
@@ -631,11 +643,14 @@ def _scored_number(mask: np.ndarray, allowed) -> tuple[int, float] | None:
 
 
 def _is_twelve(mask: np.ndarray) -> bool:
-    """分子那半边（从第一条谱线往下）是并排的粗体 1 和 2。按列分开再认：2 顶上的细笔画和谱线重合，抹线后会断成几块。
-    两位数的分子实际只有 10、11、12、13、15，第二位在这几个数字里挑。"""
+    """Check if the numerator half (from the top staff line down) is a side-by-side bold '1' and '2'.
+
+    Splits by columns because the thin top stroke of '2' overlaps the staff line and breaks after line erasure.
+    Two-digit numerators in practice are 10, 11, 12, 13, 15, so restrict the second digit to "01235".
+    """
     columns = mask.sum(axis=0) > 1
     edges = np.flatnonzero(np.diff(np.concatenate(([0], columns.astype(np.int8), [0]))))
-    # 一个数字的墨至少占半高，更少的是谱线残段、旁边的碎块。
+    # A real digit spans at least half the height; shorter spans are staff-line stubs or stray fragments.
     spans = [(a, b) for a, b in zip(edges[::2], edges[1::2]) if mask[:, a:b].any(axis=1).sum() >= 0.5 * mask.shape[0]]
     if len(spans) != 2:
         return False
@@ -649,7 +664,7 @@ def _best_digit(mask: np.ndarray, bank) -> tuple[str, float] | None:
     cols = np.flatnonzero(mask.any(axis=0))
     if rows.size == 0 or not bank:
         return None
-    # 只在几个允许的数里挑，直接取相关值最高的（倒角裁决是为细字体的 3、8 准备的，粗体字上反而帮倒忙）。
+    # Picking among a few allowed digits, take peak correlation directly (chamfer tie-breaking is tuned for thin '3'/'8' and hurts bold serif digits).
     canvas = _fit_glyph(mask[rows[0] : rows[-1] + 1, cols[0] : cols[-1] + 1])
     scores: dict[str, float] = {}
     for label, template in bank:
@@ -659,7 +674,7 @@ def _best_digit(mask: np.ndarray, bank) -> tuple[str, float] | None:
 
 @lru_cache(maxsize=1)
 def _signature_bank() -> Bank:
-    """拍号用粗体衬线字：普通模板加上几种粗体字体。用冻结的（resources/glyphs.npz），没有才用本机字体现画。"""
+    """Bold serif digit bank for time signatures (base digit bank plus bold serif fonts): load frozen `resources/glyphs.npz` when present, else render locally."""
     from video2score.glyphs import frozen_bank
 
     return frozen_bank("signature") or _signature_bank_from_fonts()
@@ -679,7 +694,7 @@ def _signature_bank_from_fonts() -> Bank:
 
 
 def _apply_tuplets(ink: np.ndarray, events: list[Event], baseline: int, bars: tuple[int, int], spacing: float) -> None:
-    """基线下方的连音括号：一道细横线，中间断开写着数字。括号下面的音按比例缩短。"""
+    """Detect tuplet brackets below the stem baseline (two aligned horizontal segments broken by a numeral) and scale enclosed events."""
     y0 = baseline + int(round(0.3 * spacing))
     y1 = min(ink.shape[0], baseline + int(round(2.6 * spacing)))
     if y1 <= y0:
@@ -712,7 +727,7 @@ def _apply_tuplets(ink: np.ndarray, events: list[Event], baseline: int, bars: tu
 
 
 def _tuplet_number(region: np.ndarray, x0: int, x1: int, y: int, spacing: float) -> int | None:
-    """括号断口里的数字，认不出就当 3。断口里没有像数字的墨，就不是连音括号。"""
+    """Read the numeral inside a tuplet bracket gap (defaults to 3 if unreadable); returns None if no digit-tall ink sits in the gap."""
     top = max(0, y - int(round(0.8 * spacing)))
     bottom = min(region.shape[0], y + int(round(0.8 * spacing)))
     patch = region[top:bottom, x0:x1].astype(bool)
@@ -729,7 +744,7 @@ def _tuplet_number(region: np.ndarray, x0: int, x1: int, y: int, spacing: float)
 
 
 def _scale(events: list[Event], x0: float, x1: float, number: int) -> None:
-    """n 连音占 m 个正常音的时间，m 是小于 n 的最大的 2 的幂（3 连音占 2 个，5、6 连音占 4 个）。"""
+    """Scale events inside `[x0, x1]` for an n-tuplet occupying `m` normal notes, where `m` is the largest power of 2 less than `n` (3->2, 5/6->4)."""
     normal = 1
     while normal * 2 < number:
         normal *= 2

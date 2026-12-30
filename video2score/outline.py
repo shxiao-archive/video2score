@@ -1,11 +1,11 @@
-"""音乐符号画成轮廓（填充路径）的矢量谱：拿 Bravura 字形的轮廓逐个比形状，认回 SMuFL 字形。
+"""Vector scores whose music symbols were converted to outlined (filled) paths: match each path shape against Bravura glyph outlines to recover SMuFL glyphs.
 
-有的打印、转存会把音乐字体转成路径，文字（品位、小节号）照旧是文字。读谱（reference.py）只认文字形式的字形，
-所以先在这里把路径认成字形，补进字形表，再把认出的路径从线条里去掉（免得被当成符杠、小节线、弧线）。
+Some PDF printers/exporters convert music fonts to vector outlines while keeping regular text (frets, measure numbers) as text. Because reference.py only reads music glyphs from text spans,
+this module recognizes outlined paths back into glyphs, adds them to the glyph table, and removes those paths from vector drawings so they are not mistaken for beams, barlines, or slurs.
 
-做法：每个候选路径和每个模板各自按外框缩放到同一张小格子上填色，比重合度（交集 / 并集）。
-外框按控制点算，模板和候选一样算，两者之间只差缩放和平移，所以字号和原点能从外框反推出来。
-字号按缩放后的谱面（五线谱线距 4.25 点）算：SMuFL 字体 1 em 等于 4 个线距。
+Method: rasterize each candidate path and template into a shared bounding-box grid and compare IoU (intersection / union).
+Bounding boxes are computed identically from control points for both templates and candidates, differing only by scale and translation, so font size and origin can be inverted directly from the box.
+Font size is evaluated against the normalized score scale (4.25 pt staff space): 1 em equals 4 staff spaces in SMuFL.
 """
 
 from __future__ import annotations
@@ -19,30 +19,30 @@ import numpy as np
 from video2score import reference as ref
 
 _GRID = 32
-_MATCH = 0.8  # 重合度至少这么多才算认出
-_EM = 4 * ref._GP_GAP  # 正常字号：1 em = 4 个线距
+_MATCH = 0.8  # Minimum IoU required for a match
+_EM = 4 * ref._GP_GAP  # Standard font size: 1 em = 4 staff spaces
 _CODES = sorted(
     {
         *ref._HEADS, *ref._RESTS, *ref._FLAGS, ref._DOT, *ref._TIME_DIGITS, *ref._CLEFS, *ref._TAB_CLEFS,
         ref._FLAT, ref._NATURAL, ref._SHARP, *ref._ARTICULATIONS, ref._REPEAT_DOT, *ref._VIBRATO, ref._BEND_ARROW,
         *ref._TEMPO_NOTES, *range(ref._STRING_1, ref._STRING_1 + 7),
-        # 读谱用不上、但谱上常见的也认出来（拍号的括号和加号、文字里的音符、变音记号、力度、指法），免得被当成形状相近的别的字形。
+        # Also recognize common non-essential symbols (time-sig parens/plus, inline notes, accidentals, dynamics, fingerings) so they are not misclassified as similar shapes.
         *range(0xE080, 0xE0A0), *range(0xE1D0, 0xE1F0), *range(0xE260, 0xE280), *range(0xE520, 0xE550), *range(0xED10, 0xED30),
     }
 )
-# 形状一样、只能按位置分的：全休止挂在线下、二分休止坐在线上；附点、跳音、反复点都是圆点。
+# Identical shapes distinguished only by position: whole rest hangs below a line, half rest sits on a line; dot, staccato, and repeat dot are all circles.
 _WHOLE_REST, _HALF_REST = 0xE4E3, 0xE4E4
 _STACCATO = 0xE4A2
 _ROUND = (ref._DOT, ref._REPEAT_DOT, _STACCATO, 0xE4A3)
 
 
 def outline_glyphs(drawings: list[dict]) -> tuple[list, list[dict]]:
-    """从填充路径里认出音乐符号。返回 (认出的字形, 去掉这些路径后剩下的线条)。没有字体文件时什么都不认。"""
+    """Recognize music symbols from filled paths. Returns (recognized glyphs, remaining drawings). Returns nothing if the font file is missing."""
     templates = _templates()
     if not templates:
         return [], drawings
     lines = ref._rows(drawings)
-    found, rest = [], []  # found: (码位, 外框)
+    found, rest = [], []  # found: (codepoint, bounding box)
     for drawing in drawings:
         hit = _match(drawing, templates) if "f" in drawing["type"] else None
         if hit is not None and hit[0] in (_WHOLE_REST, _HALF_REST):
@@ -58,8 +58,8 @@ def outline_glyphs(drawings: list[dict]) -> tuple[list, list[dict]]:
 
 
 def _bar_rest(box, lines, tbox):
-    """实心小方块：正常字号（宽、高都对得上）、上沿贴着谱线的是全休止（挂在线下），下沿贴着的是二分休止（坐在线上）。
-    别的是短符杠之类：符杠也会正好坐在谱线上，但比休止符薄。"""
+    """Solid small rectangle: at normal font size (matching width and height), top edge on a staff line is a whole rest (hanging below), bottom edge on a staff line is a half rest (sitting on top).
+    Otherwise it is something like a short beam (beams can also sit on a staff line, but are thinner than rests)."""
     sizes = ((box[2] - box[0]) / (tbox[2] - tbox[0]), (box[3] - box[1]) / (tbox[3] - tbox[1]))
     if any(abs(math.log(size / _EM)) > 0.06 for size in sizes):
         return None
@@ -68,9 +68,9 @@ def _bar_rest(box, lines, tbox):
 
 
 def _round_code(box, bodies, rounds) -> int:
-    """圆点：正对一个符头上方或下方的是跳音；在符头、休止符右边差不多高的是附点；同一竖线上隔一到两个线距（TAB 线距更宽）成对的是反复点；其余是跳音。"""
+    """Circular dots: directly above/below a notehead is staccato; to the right of a notehead/rest at similar height is an augmentation dot; vertically paired 1-2 staff spaces apart (wider on TAB) are repeat dots; otherwise staccato."""
     cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
-    # 先看跳音：后一个音的跳音点可能正好落在前一个音符头右边、差不多高的地方。
+    # Check staccato first: the next note's staccato dot can sit just to the right of the previous notehead at a similar height.
     if any(abs((b[0] + b[2]) / 2 - cx) < (b[2] - b[0]) / 2 and 0 < max(b[1] - cy, cy - b[3]) < 2 * ref._GP_GAP for b in bodies):
         return _STACCATO
     if any(b[2] - 0.5 < box[0] < b[2] + 8 and b[1] - 2 < cy < b[3] + 2 for b in bodies):
@@ -81,7 +81,7 @@ def _round_code(box, bodies, rounds) -> int:
 
 
 def _glyph(code: int, box, templates):
-    """按模板外框把候选外框换回字号和原点；字形的框和 GP 导出的文字一样：左边是原点，宽是字宽，高是一个字号。"""
+    """Invert font size and origin from the candidate and template boxes; produce a glyph box matching GP text output (left=origin, width=advance, height=size)."""
     tbox, _, advance = templates[code]
     width, height = box[2] - box[0], box[3] - box[1]
     size = (width / (tbox[2] - tbox[0]) + height / (tbox[3] - tbox[1])) / 2
@@ -90,7 +90,7 @@ def _glyph(code: int, box, templates):
 
 
 def _match(drawing: dict, templates):
-    """路径像哪个字形：返回 (码位, 控制点外框)，都不像返回 None。"""
+    """Identify which glyph a path resembles: return (codepoint, control-point box), or None if no match."""
     points = [p for item in drawing["items"] for p in _points(item)]
     if not points:
         return None
@@ -114,7 +114,7 @@ def _match(drawing: dict, templates):
     best = max((score for score, *_ in scored), default=0.0)
     if best < _MATCH:
         return None
-    # 形状差不多的几个，取字号最接近正常字号的（比如跳音点比附点小一号，按附点算字号就偏小）。
+    # Among near-tied shapes, prefer the one whose implied size is closest to standard _EM (e.g., staccato is smaller than a dot, so treating it as a dot implies an undersized font).
     _, _, code = min((entry for entry in scored if entry[0] >= best - 0.03), key=lambda entry: abs(math.log(entry[1] / _EM)))
     return code, box
 
@@ -131,7 +131,7 @@ def _points(item) -> list[tuple[float, float]]:
 
 
 def _polygons(items) -> list[list[tuple[float, float]]]:
-    """路径拆成闭合的折线（曲线按 8 段取点）：前一段的终点不是这一段的起点，就是新的一圈。"""
+    """Convert path items into closed polylines (sampling curves into 8 segments): a gap between consecutive endpoints starts a new contour."""
     out: list[list[tuple[float, float]]] = []
     current: list[tuple[float, float]] = []
     for item in items:
@@ -173,7 +173,7 @@ def _bezier(p0, c1, c2, p3) -> list[tuple[float, float]]:
 
 
 def _mask(polygons, box) -> np.ndarray:
-    """按外框缩放到 32×32 的格子上填色（奇偶规则：空心符头的洞留空）。"""
+    """Scale polygons by box onto a 32x32 grid and rasterize with even-odd fill (leaving hollow notehead interiors empty)."""
     import cv2
 
     x0, y0, x1, y1 = box
@@ -187,7 +187,7 @@ def _mask(polygons, box) -> np.ndarray:
 
 @functools.cache
 def _templates() -> dict[int, tuple[tuple[float, float, float, float], np.ndarray, float]]:
-    """Bravura 里要认的字形：码位 → (控制点外框（em，y 朝下，原点是字形原点）, 填色格子, 字宽 em)。"""
+    """Bravura glyph templates: codepoint -> (control-point box in em with y-down from glyph origin, raster mask, advance width in em)."""
     import pymupdf
 
     from video2score import paths
@@ -200,7 +200,7 @@ def _templates() -> dict[int, tuple[tuple[float, float, float, float], np.ndarra
     with pymupdf.open() as document:
         page = document.new_page(width=10 * sum(font.glyph_advance(code) for code in codes) + 40, height=200)
         page.insert_font(fontname="bravura", fontfile=str(font_file))
-        # 一次写完：每次 insert_text 都要把整套字体的字宽算一遍
+        # Insert all glyphs in one call: each insert_text recomputes widths for the entire font.
         page.insert_text((20, 100), "".join(chr(code) for code in codes), fontsize=10, fontname="bravura")
         svg = page.get_svg_image(text_as_path=True)
     paths_by_id = dict(re.findall(r'<path id="([^"]+)" d="([^"]*)"', svg))
@@ -213,13 +213,13 @@ def _templates() -> dict[int, tuple[tuple[float, float, float, float], np.ndarra
         code = int(code_hex, 16)
         mask = _mask(polygons, box)
         if mask.mean() > 0.95 and code not in (_WHOLE_REST, _HALF_REST):
-            continue  # 光是个实心长方形的（比如拍号的横杠）和符杠分不开，不认
+            continue  # Pure solid rectangles (e.g. time-sig slashes/bars) are indistinguishable from beams; skip.
         out[code] = (box, mask, font.glyph_advance(code))
     return out
 
 
 def _svg_path(d: str) -> tuple[list[list[tuple[float, float]]], list[tuple[float, float]]]:
-    """MuPDF 写出的字形路径（M、L、H、V、C、Z，绝对坐标，y 朝上）→ (折线, 全部控制点)，y 翻成朝下。"""
+    """Parse MuPDF SVG glyph path (M, L, H, V, C, Z; absolute coords, y-up) into (polylines, all control points) with y flipped downward."""
     tokens = re.findall(r"[A-Za-z]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", d)
     polygons: list[list[tuple[float, float]]] = []
     points: list[tuple[float, float]] = []
@@ -247,7 +247,7 @@ def _svg_path(d: str) -> tuple[list[list[tuple[float, float]]], list[tuple[float
             if current:
                 polygons.append(current)
             current = [take()]
-            command = "L"  # M 后面接着的坐标按 L 算
+            command = "L"  # Subsequent coordinate pairs after M are implicit L commands.
         elif command == "L":
             current.append(take())
         elif command == "C":

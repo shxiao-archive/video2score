@@ -1,6 +1,6 @@
-"""行首的谱号、调号（TAB 谱号的三个字母）：从第一小节切下来，排版时放到每一行开头。
+"""System-opening clef and key signature (or the three letters of a TAB clef): extracted from measure 1 and prepended to every row during layout.
 
-视频里本来就在行首的小节自带这一段，认出来以后排版时切掉，免得一行里出现两次。
+Measures that originally opened a system in the video already contain this header; detecting and trimming it prevents duplicate headers in a row.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from video2score.tidy import geometry
 
 @dataclass
 class Header:
-    """行首那一段图（白底黑字，和它所在小节同一线距），以及它在原小节里的宽度。"""
+    """System-header crop (black-on-white at its source measure's staff spacing) and its staff-top reference."""
 
     image: np.ndarray
     spacing: float
@@ -24,12 +24,12 @@ class Header:
 
 
 def extract_header(measures: list[CleanMeasure]) -> Header | None:
-    """从最前面几个小节里找第一个带谱号的，切出谱号 + 调号（到拍号之前）。"""
+    """Find the first measure among the opening 3 that carries a clef and extract the clef + key signature (stopping before the time signature)."""
     for measure in measures[:3]:
         end = _header_end(measure)
         if end is not None:
             image = measure.image[:, measure.left_bar : end].copy()
-            # 只留每组谱线上下 1.5 个线距以内：上面的小节号、速度记号不要。
+            # Keep only within +-1.5 staff spaces of each staff group, excluding measure numbers and tempo markings above.
             geo = geometry(measure.staff_top, measure.lines, measure.layout, measure.kind, measure.spacing, measure.left_bar, measure.right_bar)
             keep = np.zeros(image.shape[0], bool)
             for ys, _is_tab in geo.groups:
@@ -40,7 +40,7 @@ def extract_header(measures: list[CleanMeasure]) -> Header | None:
 
 
 def content_start(measure: CleanMeasure, header: Header) -> int | None:
-    """这一小节左端要是和行首那一段一样（视频里的行首小节），返回切掉它以后内容开始的列。"""
+    """If the left end of this measure matches `header` (an original system-start measure), return the column where measure content begins after trimming it."""
     if abs(measure.spacing - header.spacing) > 0.08 * header.spacing:
         return None
     width = header.image.shape[1]
@@ -52,14 +52,14 @@ def content_start(measure: CleanMeasure, header: Header) -> int | None:
         return None
     left = max(0, measure.left_bar - 3)
     ink = (measure.image[:, left : measure.left_bar + 3 + width] < 128).astype(np.uint8)
-    # 抹横线只和左右截在哪有关、抹竖线只和上下截在哪有关：7 种左右错位、5 种上下错位各抹一次就够，不用 35 种各抹两遍。
+    # Horizontal line removal depends only on x-shift and vertical bar removal only on y-shift: run 7 horizontal + 5 vertical passes instead of 35 pairs.
     unlined = {}
     for shift in range(-3, 4):
         x0 = measure.left_bar + shift
         if x0 >= 0 and x0 + width <= measure.image.shape[1]:
             patch = ink[:, x0 - left : x0 - left + width]
             unlined[x0 - left] = cv2.subtract(patch, _long_lines(patch, header.spacing))
-    # 各行谱的线距、谱表位置取整后会差一两个像素，图也会矮一两行：上下也各挪两行对一遍，图外的行当白的。
+    # Staff spacing and vertical position can differ by 1-2 px after rounding across systems, and crop heights may vary slightly: search +-2 px vertically, treating out-of-bounds rows as white.
     for down in range(-2, 3):
         y0 = offset + down
         rows = slice(max(0, -y0), min(height, measure.image.shape[0] - y0))
@@ -76,10 +76,10 @@ def content_start(measure: CleanMeasure, header: Header) -> int | None:
 
 
 def key_fifths(measures: list[CleanMeasure]) -> int | None:
-    """调号：升号数为正、降号数为负。从最前面几个带谱号的小节里，数谱号后面的升降号。
+    """Key signature in fifths (positive for sharps, negative for flats), counted from the accidentals following the clef in the first few measures.
 
-    谱号是第一段符号（和 _header_end 一样按列分段）；它后面到调号结束，只留又高又细的竖笔（谱线是横的，不碍事）：
-    升号的两根竖笔挨得很近（不到 0.6 个线距），降号只有一根。纯 TAB 谱没有调号，返回 None。
+    The clef is the first column-projected segment (as in _header_end); between the clef and header end, keep only tall thin vertical strokes (staff lines are horizontal and ignored):
+    sharps have closely paired verticals (< 0.6 staff spaces apart), flats have a single vertical. Returns None for TAB-only scores.
     """
     for measure in measures[:3]:
         end = _header_end(measure)
@@ -100,7 +100,7 @@ def key_fifths(measures: list[CleanMeasure]) -> int | None:
         if not segments:
             return 0
         clef_end = start + segments[0][1]
-        # 竖笔只有一两像素宽，有的被抗锯齿压淡：数竖笔用浅一些的阈值。
+        # Vertical accidental strokes are 1-2 px wide and can soften under anti-aliasing; use a lighter threshold.
         faint = (measure.image[y0:y1, clef_end:end] < 200).astype(np.uint8)
         strokes = cv2.morphologyEx(faint, cv2.MORPH_OPEN, np.ones((max(5, int(round(1.2 * spacing))), 1), np.uint8))
         count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(strokes, connectivity=8)
@@ -109,7 +109,7 @@ def key_fifths(measures: list[CleanMeasure]) -> int | None:
             return 0
         gaps = [b - a for a, b in zip(xs, xs[1:])]
         paired = sum(1 for gap in gaps if gap < 0.6 * spacing)
-        # 升号：竖笔两两成对。
+        # Sharps: vertical strokes appear in tight pairs.
         if paired and paired * 2 >= len(xs) - 1:
             return (len(xs) + 1) // 2
         return -len(xs)
@@ -117,8 +117,8 @@ def key_fifths(measures: list[CleanMeasure]) -> int | None:
 
 
 def erase_label_after_header(measure: CleanMeasure, start: int) -> None:
-    """行首小节的号，视频里印在谱号、调号、拍号后面，超出了 tidy 抹号的范围：
-    在行首结束处左 1 右 4.5 个线距（号可能在拍号后面）、谱表上方 3 个线距以内，抹掉数字大小的块（速度记号的音符有符干，更高）。"""
+    """Erase measure numbers on system-start measures printed after the clef/key/time signature (outside tidy's barline-adjacent window):
+    within [-1, +4.5] staff spaces of header end and 3 staff spaces above the staff, erase digit-sized blobs (tempo note icons have stems and are taller)."""
     spacing = measure.spacing
     image = measure.image
     y0 = max(0, int(measure.staff_top - 3.0 * spacing))
@@ -137,7 +137,7 @@ def erase_label_after_header(measure: CleanMeasure, start: int) -> None:
 
 
 def _symbols(image: np.ndarray, spacing: float) -> np.ndarray:
-    """墨迹里去掉谱线（长横线）和小节线（长竖线），只剩谱号、调号这些符号。每小节都有的谱线不能拿来比像不像。"""
+    """Strip staff lines (long horizontals) and barlines (long verticals) so only clef/key symbols remain for template comparison."""
     ink = (image < 128).astype(np.uint8)
     return cv2.subtract(cv2.subtract(ink, _long_lines(ink, spacing)), _long_bars(ink, spacing)).astype(np.float32)
 
@@ -151,10 +151,10 @@ def _long_bars(ink: np.ndarray, spacing: float) -> np.ndarray:
 
 
 def _header_end(measure: CleanMeasure) -> int | None:
-    """谱号 + 调号的右端（小节图里的列）。第一组谱线（五线谱或纯 TAB）里按列找符号段：
+    """Return the right column of clef + key signature inside the measure image, segmenting symbols along columns of the first staff group (standard or TAB-only).
 
-    第一段贴着左边小节线、够高，是谱号；后面挨得很近的窄段是调号；遇到拍号、或者空出一个线距以上就停。
-    逐帧切小节时 measures 里有一份按列找谱头的同类写法，改规则时两边一起看。
+    The first tall segment near the left barline is the clef; tightly following narrow segments are the key signature; stop at a time signature or a gap > 1.2 staff spaces.
+    Note: `measures` has a parallel column-based header finder for per-frame slicing — keep rules in sync when updating either.
     """
     geo = geometry(measure.staff_top, measure.lines, measure.layout, measure.kind, measure.spacing, measure.left_bar, measure.right_bar)
     spacing = measure.spacing
@@ -162,7 +162,7 @@ def _header_end(measure: CleanMeasure) -> int | None:
     y0 = max(0, int(ys[0] - 1.0 * spacing))
     y1 = min(measure.image.shape[0], int(ys[-1] + 1.0 * spacing) + 1)
     ink = (measure.image[y0:y1] < 128).astype(np.uint8)
-    # 抹掉谱线（长横线）和小节线附近，只留符号。
+    # Remove horizontal staff lines and margin near the barline to isolate symbols.
     lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, max(5, int(round(1.5 * spacing)))), np.uint8))
     symbols = cv2.subtract(ink, lines)
     start = measure.left_bar + max(2, int(round(0.25 * spacing)))
@@ -172,19 +172,19 @@ def _header_end(measure: CleanMeasure) -> int | None:
         return None
     first = segments[0]
     heights = [_height(symbols[:, start + a : start + b]) for a, b in segments]
-    # 谱号：离左边小节线不到 1.5 个线距、高过 2 个线距（TAB 的三个字母叠起来也有这么高）。
+    # Clef: within 1.5 staff spaces of the left barline and taller than 2 staff spaces (stacked T-A-B letters meet this too).
     if first[0] > 1.5 * spacing or heights[0] < 2.0 * spacing:
         return None
     end = first[1]
     if is_tab:
-        # TAB 谱号的三个字母后面常紧挨着拍号，连成一段：在第一段里碰到粗体的列（拍号）就切开。
+        # Stacked TAB clef letters often sit right next to a time signature and merge into one segment; split where bold time-signature columns begin.
         size = max(2, int(round(0.2 * spacing)))
         bold_columns = cv2.erode(symbols, np.ones((size, size), np.uint8))[:, start + first[0] : start + first[1]].any(axis=0)
         columns_hit = np.flatnonzero(bold_columns)
         lo = int(round(0.3 * spacing))
-        # 第一段比 lo 还窄时 counts[lo:hi] 是空的，argmin 会报错：不切。
+        # Guard against empty counts[lo:hi] when the first segment is narrower than `lo`.
         if columns_hit.size and first[1] - first[0] > lo:
-            # 在字母和拍号之间墨最少的那一列切开（拍号数字左边的细笔画不算粗体，不能只按粗体切）。
+            # Split at the sparsest column between TAB letters and time signature (thin left strokes of digits don't survive erosion).
             counts = symbols[:, start + first[0] : start + first[1]].sum(axis=0)
             hi = max(lo + 1, int(columns_hit[0]))
             end = first[0] + lo + int(np.argmin(counts[lo:hi]))
@@ -192,8 +192,7 @@ def _header_end(measure: CleanMeasure) -> int | None:
     for (a, b), height in zip(segments[1:], heights[1:]):
         if a - end > 1.2 * spacing or b - a > 8.0 * spacing:
             break
-        # 拍号是粗体数字，腐蚀掉细笔画后还剩一大半；升降号笔画细，剩得很少。碰到拍号就停。
-        # 有的视频升号的横杠画得很粗，也剩不少：拍号是上下两个数字、占满整个谱表（4 个线距），升降号没这么高。
+        # Time signatures are bold digits (surviving erosion well) spanning the full staff height (~4 staff spaces), whereas accidentals are thinner/shorter; stop at time signature.
         if _bold(symbols[:, start + a : start + b], spacing) > 0.3 and height >= 3.3 * spacing:
             break
         end = b
@@ -201,17 +200,16 @@ def _header_end(measure: CleanMeasure) -> int | None:
     after = segments[1] if len(segments) > 1 else None
     meter_next = after is not None and _bold(symbols[:, start + after[0] : start + after[1]], spacing) > 0.3 and heights[1] >= 3.3 * spacing
     if end == first[1] and not is_tab and not meter_next:
-        # 谱号和调号之间空得比上面的门槛宽：按调号的位置规则再认一次（谱号定不了高低音，两套都试）。
-        # 谱号后面紧跟着拍号就不认：拍号数字的竖笔会被另一套谱号的规则当成降号。
+        # When the gap between clef and key signature exceeds 1.2 staff spaces, re-detect using key_signature pitch-slot rules (try both bass and treble clefs).
+        # Skip if a time signature follows immediately, lest its vertical strokes be mistaken for flats under the other clef.
         keys = [key_signature(measure.image, list(ys), spacing, measure.left_bar, measure.right_bar, bass) for bass in (True, False)]
         tail = max([tail] + [key[1] + max(2, int(round(0.3 * spacing))) for key in keys if key is not None])
     return tail
 
 
 def _past_bar(segments: list[tuple[int, int]], symbols: np.ndarray, ys, spacing: float) -> list[tuple[int, int]]:
-    """去掉最前面的小节线残段：双小节线的第二根常抹不干净，剩几列竖着贯穿整组谱线的细条，不能当谱号。
-    整根留下的双小节线、终止线（细线加粗线，比半个线距宽）也去掉；它右边粘着的谱线残段、连线尾巴这类碎墨一起去掉，
-    粘着的是够高的符号（升降号）就只切掉小节线那几列。"""
+    """Skip leading barline remnants (e.g., second line of a double or final barline spanning the staff height) so they are not mistaken for a clef.
+    Also discard trailing debris (staff-line stubs, tie tails) attached to the barline, while trimming only the barline columns if a tall symbol (e.g., accidental) follows."""
     span = float(ys[-1] - ys[0])
     segments = list(segments)
     while segments:
@@ -234,9 +232,8 @@ def _past_bar(segments: list[tuple[int, int]], symbols: np.ndarray, ys, spacing:
 
 
 def _bar_columns(patch: np.ndarray, span: float, spacing: float) -> int:
-    """段开头有几列是小节线（一根或细粗两根）：每列补上抹谱线留下的两三像素缺口后，最长一段贯穿 0.9 倍谱线跨度。
-    紧挨着竖线的一列抗锯齿毛边算进去，两根线之间的空白不超过 0.6 个线距；一根线比 0.6 个线距宽的是谱号的粗块，不算。
-    开头不是小节线返回 0。"""
+    """Return how many leading columns belong to barlines (single or thin+thick pair): after bridging 2-3 px staff-line gaps vertically, runs span >= 0.9 of the staff height.
+    Includes 1 column of anti-aliased fringe and gaps <= 0.6 staff spaces between paired lines; bars wider than 0.6 staff spaces are thick clef bodies, not barlines. Returns 0 if no leading barline."""
     if patch.shape[1] == 0:
         return 0
     closed = cv2.morphologyEx((patch > 0).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 1), np.uint8))
@@ -253,7 +250,7 @@ def _bar_columns(patch: np.ndarray, span: float, spacing: float) -> int:
             return 0
         cut = index
         if index < len(solid) and inked[index] and not solid[index]:
-            cut = index + 1  # 右边的毛边
+            cut = index + 1  # Right-side anti-aliased fringe
             index += 1
         gap = index
         while index < len(solid) and not inked[index] and index - gap <= 0.6 * spacing:
@@ -262,7 +259,7 @@ def _bar_columns(patch: np.ndarray, span: float, spacing: float) -> int:
 
 
 def _debris(patch: np.ndarray, spacing: float) -> bool:
-    """只剩碎墨：每块都不到一个线距高（谱线残段、连线的尾巴；升降号、谱号都比这高）。"""
+    """Check whether only tiny debris remains (every component shorter than 1 staff space: staff-line stubs, tie tails; clefs and accidentals are taller)."""
     count, _labels, stats, _centroids = cv2.connectedComponentsWithStats((patch > 0).astype(np.uint8), connectivity=8)
     return all(stats[index][cv2.CC_STAT_HEIGHT] < 1.0 * spacing for index in range(1, count))
 
@@ -274,7 +271,7 @@ def _longest_run(column: np.ndarray) -> int:
 
 
 def _bold(patch: np.ndarray, spacing: float) -> float:
-    """腐蚀掉 0.2 个线距以后还剩多少墨（比例）。"""
+    """Fraction of ink surviving erosion by 0.2 staff spaces."""
     total = int(patch.sum())
     if total == 0:
         return 0.0
@@ -298,26 +295,25 @@ def _height(patch: np.ndarray) -> int:
     return int(rows[-1] - rows[0] + 1) if rows.size else 0
 
 
-# 调号里升降号依次落在谱表上的位置（从第一线往下数几个线距，半格是间）。低音谱号、高音谱号各一套。
+# Canonical vertical positions of key-signature sharps and flats (in staff spaces below line 1; half-integers are spaces), keyed by bass=True / treble=False.
 _SHARP_STEPS = {True: (1.0, 2.5, 0.5, 2.0, 3.5, 1.5, 3.0), False: (0.0, 1.5, -0.5, 1.0, 2.5, 0.5, 2.0)}
 _FLAT_STEPS = {True: (3.0, 1.5, 3.5, 2.0, 4.0, 2.5, 4.5), False: (2.0, 0.5, 2.5, 1.0, 3.0, 1.5, 3.5)}
-# 盖掉谱线上方的字时，从第一线往上留几个线距（key_signature 的 bare）。
+# Margin (in staff spaces) retained above line 1 when masking out above-staff text (key_signature `bare` retry).
 _BARE = 0.3
 
 
 def key_signature(
     image: np.ndarray, lines: list[float], spacing: float, x0: int, x1: int, bass: bool = True, bare: bool = False
 ) -> tuple[int, int] | None:
-    """小节开头（x0 是左小节线）印的调号：(升号数为正、降号数为负, 调号右端的列)；没有调号或认不准返回 None。
+    """Detect a key signature at the start of a measure (left barline at `x0`): returns (fifths, right_column) or None if absent/uncertain.
 
-    行中转调时 GP 在小节线后面直接印新调号（横向滚动的谱没有行首）。行首带谱号的先跳过谱号。
-    只认按调号次序、落在规定高度上的一串升号或降号：
-    - 升号是两道挨着（不到 0.6 个线距）、上端差不多齐的竖笔，上下两端的中点是它的位置；还原号的两道竖笔一高一低，不算；
-    - 降号是一道竖笔，下端往上 0.8 个线距是它的位置（圆肚的中间），右下方要有圆肚；
-    - 一串还原号是取消旧调号，返回 0 个升降号；后面又跟着新调号的不认；
-    - 最后一个后面空出半个线距以上（小节里临时升降号后面紧挨着音符）；谱线残留的一两行墨不算。
-    同一道竖笔被谱线断成上下两截的，先接回一根。照这样认不出的，再按粗体的大降号认一遍（_tall_flats）。
-    还认不出的，可能是谱号上方的乐器名贴着谱线印，和升号的上端粘在一起：盖掉谱线上方再认一遍（bare），两个以上才算。
+    Handles both system-opening key signatures (skipping the clef) and mid-system key changes printed directly after a barline (scrolling bands have no system headers).
+    Matches only sequences of sharps or flats in standard key-signature order and vertical positions:
+    - Sharp: two closely spaced vertical strokes (< 0.6 staff spaces apart) with aligned tops; vertical midpoint gives staff position (naturals have staggered strokes and are excluded).
+    - Flat: single vertical stroke with bowl on its lower right; position is 0.8 staff spaces above the bottom tip.
+    - Chain of naturals cancels the prior key signature and returns 0 fifths (not recognized if followed by a new key signature).
+    - Requires >= 0.5 staff spaces of clear space after the last accidental (unlike in-bar accidentals hugging a notehead), ignoring 1-2 rows of residual staff line.
+    Rejoins vertical strokes split by staff-line erasure; falls back to `_tall_flats` for bold handwritten flats, and to a `bare` retry (masking text above line 1 that may touch sharp tops, requiring >= 2 accidentals).
     """
     top = int(max(0, lines[0] - 2.0 * spacing))
     bottom = int(min(image.shape[0], lines[-1] + 2.0 * spacing))
@@ -332,13 +328,13 @@ def key_signature(
     for index in sorted(range(1, count), key=lambda item: stats[item, cv2.CC_STAT_LEFT]):
         x, y, w, h = (int(value) for value in stats[index, :4])
         if h > 3.4 * spacing or w > 0.35 * spacing:
-            # 小节线、谱号：调号从它们后面开始。
+            # Barline or clef: key signature starts after it.
             if x - start <= 2.5 * spacing or not found:
                 start = max(start, float(x + w))
             continue
         found.append((x, (y + top - lines[0]) / spacing, (y + h + top - lines[0]) / spacing))
-    # 同一道竖笔在谱线处断成上下两截（谱线抹掉留下的缺口）：接回一根，不然升号的两道竖笔配对会错位。
-    # 只按横坐标排序，下半截偏左一像素时会排在前面：上下两截哪个在前都要接。
+    # Rejoin a single vertical stroke split by staff-line erasure so sharp stroke pairs stay aligned;
+    # handle either vertical half appearing first when x-sorted (a lower half shifted 1 px left sorts earlier).
     merged: list[tuple[int, float, float]] = []
     for item in found:
         prev = merged[-1] if merged else None
@@ -350,7 +346,7 @@ def key_signature(
     clef = printed_clef = _clef_end(image, lines, spacing, x0, x1)
     ink_full = image[top:bottom, x0:x1] < 200
     if clef is not None and found and found[0][0] - start <= 1.5 * spacing:
-        # 小节线后面（或者谱号被裁在画面外时画面边上）的一串升降号、还原号挨得近，会连成又宽又高的一块，看着像谱号。
+        # Tightly packed accidentals or naturals right after a barline (or frame edge when the clef is cropped off) can merge into a wide tall blob resembling a clef.
         chain = _chain(found, spacing)
         accidentals = (_sharps(chain, spacing, bass), _flats(chain, ink_full=ink_full, top=top, lines=lines, spacing=spacing, bass=bass))
         if _naturals(chain, spacing, bass) is not None or any(item and item[0] >= 2 for item in accidentals):
@@ -363,11 +359,11 @@ def key_signature(
     ink = symbols[int(lines[0]) - top : int(lines[-1]) + 1 - top]
 
     def clear_after(right: int) -> bool:
-        # 谱线抹不干净会留一两行残墨；后面紧挨着的音符是竖着好几行的墨。
+        # Imperfect staff-line erasure may leave 1-2 rows of ink, whereas an immediately following note occupies many rows.
         window = ink[:, right + 2 : right + 2 + int(round(0.5 * spacing))]
         return window.size > 0 and window.any(axis=1).sum() <= 2
 
-    # 谱号后面第一个升降号可以离得远些（有的谱空出近两个线距）；小节线后面紧挨着的才算，免得把音符当调号。
+    # Allow a wider gap after a clef (up to ~2 staff spaces), but require tight proximity after a bare barline so notes are not mistaken for a key signature.
     chain = _chain(found, spacing) if found and found[0][0] - start <= (2.5 if clef is not None else 1.5) * spacing else []
     sharps = _sharps(chain, spacing, bass, bare)
     if sharps:
@@ -377,7 +373,7 @@ def key_signature(
     flats = _flats(chain, ink_full=ink_full, top=top, lines=lines, spacing=spacing, bass=bass)
     if flats:
         count_flats, right = flats
-        # 有的字体圆肚宽到 1.2 个线距：接着还有墨的列算到圆肚里。只看竖笔下端那一截：上端右边宽出来的是符干朝下的音符的符头。
+        # Some fonts have wide flat bowls (up to 1.2 staff spaces): advance `right` through inked bowl columns near the bottom tip (avoiding downward-stem noteheads higher up).
         last = chain[count_flats - 1]
         foot = int(lines[0] + last[2] * spacing) - top
         bowl = symbols[max(0, foot - int(1.3 * spacing)) : foot]
@@ -401,9 +397,9 @@ def key_signature(
 
 
 def _tall_flats(strokes: list[tuple[int, int, int, int]], ink: np.ndarray, start: int, first: float, spacing: float, bass: bool) -> tuple[int, int] | None:
-    """粗体手写风格的一串大降号：竖笔高近三个半线距（一般的降号两个半，再高的是小节线），圆肚也大，右边粗得像另一道竖笔。
-    位置看圆肚的上下正中，不按竖笔下端推。两个以上才认：单独一道这么高的竖笔是音符的符干。
-    strokes 是各道竖笔 (x, y, 宽, 高)，start 是谱号右端，第一条谱线在 ink 的第 first 行。返回 (个数, 右端)。"""
+    """Detect bold handwritten-style tall flats: vertical stems ~3.5 staff spaces tall (normal flats ~2.5; taller is a barline) with large bowls whose right edge looks like a second stem.
+    Measures pitch position from the bowl's vertical midpoint rather than stem tip; requires >= 2 flats so a single tall note stem is not misread.
+    `strokes` are (x, y, w, h) verticals, `start` is clef right edge, `first` is top staff line row in `ink`. Returns (count, right_column)."""
     steps = _FLAT_STEPS[bass]
     count = right = 0
     last = start
@@ -412,7 +408,7 @@ def _tall_flats(strokes: list[tuple[int, int, int, int]], ink: np.ndarray, start
             continue
         if x - last > (1.4 if count else 2.5) * spacing or count >= len(steps):
             break
-        # 圆肚：竖笔下面大半截右边的墨，从上到下连着。
+        # Bowl: continuous vertical ink to the right of the lower portion of the stem.
         low = y + h - int(round(2.4 * spacing))
         rows = np.flatnonzero(ink[max(0, low) : y + h, x + w + 1 : x + w + 1 + int(round(0.4 * spacing))].sum(axis=1) >= 2)
         if rows.size < 1.2 * spacing:
@@ -425,8 +421,8 @@ def _tall_flats(strokes: list[tuple[int, int, int, int]], ink: np.ndarray, start
 
 
 def _chain(found: list[tuple[int, float, float]], spacing: float) -> list[tuple[int, float, float]]:
-    """从第一道竖笔起，一道挨一道（不超过 1.3 个线距）的那一串。降号排得松的字体，两道竖笔隔 1.2 个线距；
-    后面跟着的音符落进来也不要紧：_sharps、_flats、_naturals 还要核对每一道的高低。"""
+    """Collect consecutive vertical strokes spaced <= 1.3 staff spaces apart starting from the first (loose flat fonts space stems ~1.2 staff spaces apart;
+    any trailing note stems included here are filtered out by vertical-position checks in _sharps/_flats/_naturals)."""
     chain = [found[0]]
     for item in found[1:]:
         if item[0] - chain[-1][0] > 1.3 * spacing:
@@ -436,7 +432,7 @@ def _chain(found: list[tuple[int, float, float]], spacing: float) -> list[tuple[
 
 
 def _sharps(chain: list[tuple[int, float, float]], spacing: float, bass: bool, bare: bool = False) -> tuple[int, int] | None:
-    """bare：谱线上方盖掉了，伸到上面去的竖笔只剩下半截，位置按下端和升号的高度（两个半多的线距）推。"""
+    """Match a chain of sharps. Under `bare=True`, strokes extending above line 1 were clipped, so infer their top from the bottom tip and standard sharp height (~2.8 staff spaces)."""
     steps = _SHARP_STEPS[bass]
     count = 0
     right = 0
@@ -461,19 +457,19 @@ def _flats(chain: list[tuple[int, float, float]], ink_full: np.ndarray, top: int
     for x, stroke_top, stroke_bottom in chain:
         if count >= len(steps) or abs(stroke_bottom - 0.8 - steps[count]) > 0.3:
             break
-        # 圆肚：竖笔下半截右边 0.6 个线距以内有墨。
+        # Bowl: ink within 0.6 staff spaces to the right of the lower stem.
         y_bottom = int(lines[0] + stroke_bottom * spacing) - top
         bowl = ink_full[max(0, y_bottom - int(0.8 * spacing)) : y_bottom, x + 2 : x + 2 + int(round(0.6 * spacing))]
         if bowl.size == 0 or bowl.any(axis=0).sum() < 0.3 * spacing:
             break
         count += 1
-        right = x + int(round(0.9 * spacing))  # 圆肚宽到 0.85 个线距（放大后的画面边缘发虚）
+        right = x + int(round(0.9 * spacing))  # Flat bowl can reach 0.85 staff spaces wide (soft edges when upscaled).
     return (count, right) if count else None
 
 
 def _naturals(chain: list[tuple[int, float, float]], spacing: float, bass: bool) -> int | None:
-    """一串还原号（按原来升号或降号的次序排）的右端：取消旧调号，改成没有升降号。左竖笔高、右竖笔低大半个线距。
-    只有一个的可能是音符的临时还原号，不算。"""
+    """Return the right column of a cancelling chain of naturals (in sharp or flat key order, resetting key to 0); left stem is ~0.5+ staff space higher than right stem.
+    Requires >= 2 naturals so a single in-bar accidental is ignored."""
     for steps in (_SHARP_STEPS[bass], _FLAT_STEPS[bass]):
         count = 0
         right = 0
@@ -490,15 +486,15 @@ def _naturals(chain: list[tuple[int, float, float]], spacing: float, bass: bool)
 
 
 def _clef_end(image: np.ndarray, lines: list[float], spacing: float, x0: int, x1: int) -> int | None:
-    """左小节线后面 1.5 个线距以内的谱号（连同右边的两个点）右端；没有谱号返回 None。
+    """Return the right column of a clef (including bass-clef dots) within 1.5 staff spaces after `x0`, or None if absent.
 
-    抹掉谱线后谱号断成好几块，按列分段（和 _header_end 一样）：第一段又宽又高才是谱号。
-    左边先有连着五线谱和 TAB 的粗括号（0.3 个线距以上）、再有行首竖线的，从最后那条竖线量起。
+    Erasing staff lines splits a clef into pieces, so segment by columns (as in _header_end) and require the first segment to be wide and tall.
+    When a thick system bracket (>= 0.3 staff spaces) precedes the initial barline linking standard staff and TAB, measure from the rightmost vertical bar.
     """
     top = int(max(0, lines[0] - 1.0 * spacing))
     bottom = int(min(image.shape[0], lines[-1] + 1.0 * spacing))
     ink = (image[top:bottom, x0 : min(x1, x0 + int(6 * spacing))] < 128).astype(np.uint8)
-    # 往下伸出五线谱的才是（音符的符干不会从第一线一直伸到谱表下面）。抹谱线会把竖线切断，要在抹以前量。
+    # Require vertical bars extending below the staff (note stems do not span from line 1 past the bottom); measure before erasing staff lines breaks them.
     bars = np.flatnonzero(ink[int(lines[0]) - top :].mean(axis=0) >= 0.9)
     origin = 0
     if _longest_run(np.isin(np.arange(int(1.5 * spacing)), bars)) >= 0.3 * spacing:
@@ -509,7 +505,7 @@ def _clef_end(image: np.ndarray, lines: list[float], spacing: float, x0: int, x1
     ink = cv2.subtract(ink, cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, max(5, int(round(1.5 * spacing)))), np.uint8)))
     ink = cv2.subtract(ink, cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((int(round(3.5 * spacing)), 1), np.uint8)))
     segments = _segments(ink.sum(axis=0) > 0, max(1, int(round(0.3 * spacing))))
-    # 小节线抹不干净时会剩一两列细条，不算。
+    # Discard 1-2 px vertical slivers left behind by imperfect barline erasure.
     segments = [(a, b) for a, b in segments if b - a >= 0.3 * spacing]
     if not segments:
         return None

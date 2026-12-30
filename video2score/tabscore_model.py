@@ -1,6 +1,6 @@
-"""合谱用的数据结构和常量：调弦、时值单位、音符/小节/全曲标记，以及几处共用的小工具（音名、拍号、整小节休止、各小节调号）。
+"""Data structures and constants for score assembly: tunings, duration units, note/measure/score-level marks, and shared helpers (pitch spelling, time signatures, whole-measure rests, and per-measure key signatures).
 
-tabscore 的其他子模块都从这里取；由 tabscore 再导出。
+Imported by the other tabscore submodules and re-exported by tabscore.
 """
 
 from __future__ import annotations
@@ -10,16 +10,16 @@ from fractions import Fraction
 from video2score.tab import FretNote
 
 
-# 空弦音高（MIDI），第 1 弦（最细、音最高）在前。
+# Open-string MIDI pitches, with string 1 (thinnest, highest pitch) first.
 TUNINGS = {
-    4: (43, 38, 33, 28),  # 贝斯 G D A E
-    5: (43, 38, 33, 28, 23),  # 五弦贝斯 G D A E B
-    6: (64, 59, 55, 50, 45, 40),  # 吉他 E B G D A E
+    4: (43, 38, 33, 28),  # 4-string bass: G D A E
+    5: (43, 38, 33, 28, 23),  # 5-string bass: G D A E B
+    6: (64, 59, 55, 50, 45, 40),  # 6-string guitar: E B G D A E
     7: (64, 59, 55, 50, 45, 40, 35),
 }
-# 六弦贝斯 C G D A E B：和六弦吉他一样是 6 条线，只能靠用户选的乐器分开。
+# 6-string bass (C G D A E B): shares 6 lines with 6-string guitar, so it can only be distinguished by the user-selected instrument.
 BASS_6 = (48, 43, 38, 33, 28, 23)
-# 一个四分音符分成 480 份：三连音、五连音、六十四分音符都能用整数表示。
+# Divisions per quarter note (480): allows exact integer representation for triplets, quintuplets, and 64th notes.
 DIVISIONS = 480
 _STEPS = ("C", "C", "D", "D", "E", "F", "F", "G", "G", "A", "A", "B")
 _ALTERS = (0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0)
@@ -34,27 +34,27 @@ class ScoreNote:
     kind: str = "quarter"
     tie_from_previous: bool = False
     tie_to_next: bool = False
-    # 连音：实际时值和正常时值之比（三连音是 2/3），以及括号的头尾。
+    # Tuplet: ratio of actual duration to normal duration (e.g., 2/3 for a triplet), plus bracket start/stop markers.
     tuplet: Fraction | None = None
     tuplet_mark: str | None = None
-    # 五线谱上符头的高度（从第一线往下数几个线距）。延音前后两个音高度一样。
+    # Vertical notehead position on the staff (in staff spaces below the top line). Tied notes share the same height.
     staff_y: float | None = None
-    # 演奏技巧：slide-start / slide-stop（两音之间的滑音）、scoop（从下滑入）、plop（从上滑入）、
-    # doit（向上滑出）、falloff（向下滑出）、hammer、pull、staccato。
+    # Playing techniques: slide-start / slide-stop (between two notes), scoop (slide-in from below), plop (slide-in from above),
+    # doit (slide-out upward), falloff (slide-out downward), hammer, pull, staccato.
     marks: set[str] = field(default_factory=set)
-    # 装饰音：不占时值，写在后面那个音前面。
+    # Grace note: zero rhythmic duration, written before the following principal note.
     grace: bool = False
-    # 五线谱上的符干方向（"up" / "down"，不知道是 None）和与后一个音之间有没有符杠（不知道是 None）。
+    # Staff stem direction ("up" / "down", or None if unknown) and whether beamed to the next note (None if unknown).
     stem: str | None = None
     beam_next: bool | None = None
-    # 五线谱上有音、TAB 上没数字、又接不上前一个音的延音：先用休止占位（多认的符头常是这种）。
+    # Staff notehead with no TAB digit and unable to tie from the previous note: held by a placeholder rest (often a false-positive notehead).
     placeholder: bool = False
-    # 小节图里的横坐标；两音之间那道斜线归谁（"out" 前一个音滑出、"in" 后一个音滑入，按五线谱上斜笔的高度定）。
+    # Horizontal coordinate in the measure image; owner of a slash between two notes ("out" = slide-out from previous, "in" = slide-in to next, decided by staff slash height).
     x: float | None = None
     slide_owner: str | None = None
-    # 和前一个音之间，五线谱上有没有延音弧线（同一小节里才看；看不了是 None）。
+    # Whether a tie arc is visible on the staff between this note and the previous one (intra-measure only; None if indeterminate).
     tie_arc: bool | None = None
-    # 闷音的 X 左边印着临时升降号。
+    # Dead note (X) with an accidental printed to its left.
     altered: bool = False
 
 
@@ -66,42 +66,42 @@ class ScoreMeasure:
     strings: int
     rests_after: int = 0
     issues: list[str] = field(default_factory=list)
-    # 小节开头印着拍号：读出来的拍号；印了但没读出来时 signature 是 None、new_meter 为真。
+    # Time signature printed at the start of the measure: parsed value; if seen but unreadable, signature is None and new_meter is True.
     signature: Fraction | None = None
     new_meter: bool = False
-    # 小节开头印着调号时读出的升降号数（升为正）；没印或没读出是 None，沿用前面的调号。
+    # Key signature fifths read at the start of the measure (sharps positive); None if absent or unreadable (inherits previous key).
     fifths: int | None = None
-    # 这一格里的推弦箭头：(横坐标, 半音数, TAB 线距)。归哪个音要看前面的小节，由 _link_bends 定。
+    # Bend arrows in this cell: (x-coordinate, semitones, TAB staff space). Ownership may refer to an earlier measure and is resolved by _link_bends.
     bends: list = field(default_factory=list)
-    # 这一格第一次出现在画面上的时间（秒）和出现的帧数，估速度用。
+    # First appearance timestamp (seconds) and frame count in the video, used for tempo estimation.
     seconds: float | None = None
     seen: int = 0
-    # 小节库里这一格的干净图（相对作业目录），界面上列有问题的小节时显示。
+    # Cleaned measure image path in the measure library (relative to job_dir), shown when listing flagged measures in the UI.
     image: str | None = None
-    # 同一格的原图（截下来没清洗的），核对时和干净图对照。
+    # Raw (uncleaned) image for the same cell, for side-by-side verification against the cleaned image.
     raw: str | None = None
-    # 反复记号（和 reference.RefMeasure 一样）：左边是正向反复线；右边是反向反复线时这一段一共演几遍（0 是没有）。
+    # Repeat barlines (same convention as reference.RefMeasure): forward repeat on the left; total play count on a backward repeat on the right (0 = none).
     repeat_start: bool = False
     repeat_times: int = 0
 
 
 @dataclass
 class Marks:
-    """全曲的谱面记号：调弦（第 1 弦在前的 MIDI 音高）、调号（升号数为正）、速度（每分钟四分音符数）。读不出的是 None。"""
+    """Score-wide markings: tuning (MIDI pitches, string 1 first), key signature (sharps positive), and tempo (quarter notes per minute). Unreadable fields are None."""
 
     tuning: tuple[int, ...] | None = None
     key: int | None = None
     tempo: int | None = None
-    # 速度是按视频时间估出来的（画面里没印速度）。
+    # Tempo was estimated from video timing (not printed on screen).
     tempo_estimated: bool = False
-    # 用户选的乐器：True 贝斯、False 吉他、None 没选（按调弦猜）。
+    # User-selected instrument: True for bass, False for guitar, None if unspecified (inferred from tuning/strings).
     bass: bool | None = None
-    # 调号是数竖笔估的（前缀图里没有谱号）：第一小节按调号位置规则认出来的更可信，read_job 会换掉它。
+    # Key signature was estimated by counting vertical strokes (no clef in prefix image); a positional reading from measure 1 is more reliable and replaces it in read_job.
     key_guessed: bool = False
 
 
 def standard_tuning(strings: int, bass: bool | None = None) -> tuple[int, ...] | None:
-    """标准调弦。没选乐器时按线数：4、5 条是贝斯，6、7 条是吉他。"""
+    """Return standard tuning. When instrument is unspecified, infer from line count: 4-5 lines = bass, 6-7 lines = guitar."""
     if bass and strings == 6:
         return BASS_6
     return TUNINGS.get(strings)
@@ -119,7 +119,7 @@ def _kind(duration: Fraction) -> str:
 
 
 def _time(meter: Fraction) -> tuple[int, int]:
-    """拍号的写法：读到的拍号照印出来的写（6/8 不写成 3/4），推出来的按四分音符写，不整的按八分音符。"""
+    """Format a time signature: preserve printed numerator/denominator when read (so 6/8 stays 6/8 rather than 3/4); otherwise express inferred meters in quarter notes (or eighth notes if non-integer)."""
     if getattr(meter, "beats", None):
         return meter.beats, meter.beat_type
     quarters = meter * 4
@@ -143,7 +143,7 @@ _REST_PIECES = (
 
 
 def _rest_notes(meter: Fraction) -> list[ScoreNote]:
-    """整小节休止拆成带类型的几个休止（5/4 是全休止加四分休止，3/4 是附点二分休止）。"""
+    """Decompose a whole-measure rest into typed rest values (e.g., 5/4 -> whole + quarter rest; 3/4 -> dotted half rest)."""
     notes: list[ScoreNote] = []
     left = Fraction(meter)
     for value, kind, dots in _REST_PIECES:
@@ -154,7 +154,7 @@ def _rest_notes(meter: Fraction) -> list[ScoreNote]:
 
 
 def _measure_keys(measures: list[ScoreMeasure], start: int) -> list[int]:
-    """每小节用的调号：开头用全曲调号，小节开头印了新调号就从那里换。"""
+    """Resolve the active key signature for each measure: start from the opening key and switch whenever a measure prints a new key signature."""
     keys: list[int] = []
     current = start
     for measure in measures:

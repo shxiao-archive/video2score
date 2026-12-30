@@ -1,13 +1,14 @@
-"""直接对照两个 MusicXML 的原文：逐小节、逐谱表（五线谱 / TAB）、逐个音比写出来的每一项。
+"""Direct element-level diff between two MusicXML files: compares every measure, staff (standard notation / TAB), and note feature.
 
-refxml + compare_xml 先把两边都读成"时值、弦品、技巧"再比，双谱表、符杠、符干、闷音、拍号的写法这些
-对 Guitar Pro 显示有影响的差别都被抹平了。这里不做解释，按元素比：
+`refxml` + `compare_xml` normalize both sides into durations, frets, and techniques, masking XML
+differences that affect Guitar Pro rendering (dual staves, beams, stems, mutes, time signatures).
+This module compares XML elements directly without interpretation:
 
-- 每小节：拍号（沿用前面的）、调号、每行谱的时值总和和拍号对不对得上；
-- 每个音（按起拍位置配对，同一时刻的和弦音按弦或音高配）：有没有、音高、时值、类型、附点、连音、
-  延音、符头、符干、符杠、装饰音、弦、品、击勾弦、滑音、连线、演奏法记号、静音（mute / dynamics）、
-  推弦幅度、揉弦、延长记号、拍弦勾弦（GP 写在处理指令里）。
-  连着的休止先合成一段（拆成几个还是一个都对），只比多长。
+- Per measure: active time signature, key signature, and whether each staff's total duration matches the meter;
+- Per note (paired by onset, chords matched by string or pitch): presence, pitch, duration, type, dots,
+  tuplet, tie, notehead, stem, beam, grace notes, string, fret, hammer-on/pull-off, slide, slur,
+  articulations, mute (`play/mute` and `dynamics="0"`), bend amount, vibrato, fermata, and slap/pop
+  (stored in GP processing instructions). Consecutive rests are merged first and compared by total duration.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ from pathlib import Path
 from video2score.refxml import bend_amount, expands_like, gp_attack, parse_musicxml, played_measures
 
 _STEPS = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
-# 每个音比哪几项；五线谱和 TAB 各比各的。
+# Per-note feature keys compared independently for standard notation and TAB staves.
 _NOTATION_KEYS = ("rest", "pitch", "duration", "type", "dots", "tuplet", "tie", "notehead", "stem", "beam", "slide", "slur", "articulations", "mute", "bend", "vibrato", "fermata", "attack")
 _TAB_KEYS = ("rest", "pitch", "duration", "type", "dots", "tuplet", "tie", "notehead", "string", "fret", "technical", "slide", "slur", "articulations", "mute", "silent", "bend", "vibrato", "fermata", "attack")
 _NAMES = {
@@ -65,25 +66,25 @@ class _Measure:
     time: tuple[int, int] | None = None
     key: int | None = None
     staves: dict[str, list[_Note]] = field(default_factory=dict)
-    # 每行谱的时值总和（四分音符为 1/4 的分数，和拍号比）。
+    # Total duration per staff as a fraction of a whole note (quarter = 1/4), compared against meter.
     totals: dict[str, Fraction] = field(default_factory=dict)
 
 
 @dataclass
 class XmlDiff:
     measures: int = 0
-    # 每行谱、每一项：比了几个、不一样几个。
+    # Per staff and feature key: [compared_count, mismatch_count].
     counts: dict[str, dict[str, list[int]]] = field(default_factory=dict)
-    # 时值总和和拍号对不上的小节（答案、我们各自）。
+    # Measures whose total duration disagrees with the time signature (separately for ours and reference).
     overfull: dict[str, list[str]] = field(default_factory=dict)
     meters: list[int] = field(default_factory=lambda: [0, 0])
     keys: list[int] = field(default_factory=lambda: [0, 0])
     lines: list[str] = field(default_factory=list)
     roles: dict[str, tuple[bool, bool]] = field(default_factory=dict)
-    # 有差别的小节号（逐个列出，不只报总数），以及答案有、我们整小节没有的。
+    # Measure numbers with differences (listed individually) and reference measures absent from ours.
     differing: list[str] = field(default_factory=list)
     absent: list[str] = field(default_factory=list)
-    # TAB 调弦的写法（音名、升降、八度，最低的弦在前）：(我们, 答案)。
+    # TAB tuning spelling (step, accidental, octave, lowest string first): (ours, answer).
     tuning: tuple[list[str], list[str]] = field(default_factory=lambda: ([], []))
 
     def summary(self) -> str:
@@ -114,7 +115,7 @@ class XmlDiff:
 
 
 def diff_musicxml(ours_path: Path, answer_path: Path) -> XmlDiff:
-    # 我们的号是视频上印的号，不展开；答案照视频的画法决定展开不展开。
+    # Our measure numbers follow the video without repeat expansion; expand the answer only if the video unfolds repeats.
     ours, answer = _read(ours_path, False), _read(answer_path, expands_like(ours_path, answer_path))
     result = XmlDiff()
     result.tuning = (_tuning(ours_path), _tuning(answer_path))
@@ -155,7 +156,7 @@ def diff_musicxml(ours_path: Path, answer_path: Path) -> XmlDiff:
 
 
 def _tuning(path: Path) -> list[str]:
-    """第一处 staff-tuning 的写法，按 line 从低到高："Eb1" 这样（不用 ♭ 字符，GBK 控制台打不出）。"""
+    """Read the first `staff-tuning` block from lowest line to highest as ASCII strings like `"Eb1"` (avoiding Unicode flat symbols that fail on GBK consoles)."""
     names = []
     for details in parse_musicxml(path).iter("staff-details"):
         lines = sorted(details.findall("staff-tuning"), key=lambda item: int(item.get("line", "0")))
@@ -169,7 +170,7 @@ def _tuning(path: Path) -> list[str]:
 
 
 def _merge_rests(notes: list[_Note]) -> list[_Note]:
-    """连着的休止合成一段：同一段空拍，拆成几个休止（5/4 写成全休止加四分休止）还是一个，都是对的。"""
+    """Merge adjacent rests into a single span so equivalent rest subdivisions (e.g., whole + quarter in 5/4) compare equal."""
     merged: list[_Note] = []
     for note in sorted(notes, key=lambda item: (item.onset, item.grace)):
         last = merged[-1] if merged else None
@@ -186,7 +187,7 @@ def _merge_rests(notes: list[_Note]) -> list[_Note]:
         merged.append(note)
     for note in merged:
         if note.features.get("rest"):
-            # 休止只比有没有、多长：写成什么类型、带不带附点不算。
+            # Compare rests only by presence and total duration; ignore note type and dot spelling.
             note.features = {**note.features, "type": None, "dots": 0}
     return merged
 
@@ -317,7 +318,7 @@ def _features(note: ET.Element, divisions: int) -> dict[str, object]:
         "dots": len(note.findall("dot")),
         "tuplet": (modification.findtext("actual-notes"), modification.findtext("normal-notes")) if modification is not None else None,
         "tie": tuple(sorted(item.get("type", "") for item in note.findall("tie"))),
-        # GP 自己导出时每个音都写 <notehead>normal</notehead>，和不写一样。
+        # GP exports <notehead>normal</notehead> explicitly on every note, which is equivalent to omitting it.
         "notehead": None if note.findtext("notehead") == "normal" else note.findtext("notehead"),
         "stem": note.findtext("stem"),
         "beam": tuple((item.get("number", "1"), item.text) for item in note.findall("beam")),
@@ -333,7 +334,7 @@ def _features(note: ET.Element, divisions: int) -> dict[str, object]:
         "vibrato": types("ornaments/wavy-line"),
         "fermata": notations is not None and notations.find("fermata") is not None,
         "attack": gp_attack(notations),
-        # 成对的起止（check_musicxml 用，不参与对照）：(元素名, type, number)。
+        # Paired span start/stop tags used by check_musicxml (excluded from element diff): (tag, type, number).
         "spans": tuple(
             sorted((item.tag, item.get("type", ""), item.get("number", "1")) for path in _SPAN_PATHS for item in notations.findall(path))
         )
@@ -347,10 +348,14 @@ _SPAN_NAMES = {"slide": "滑音", "slur": "连线", "tuplet": "连音括号", "w
 
 
 def check_musicxml(path: Path) -> list[tuple[str, str]]:
-    """不看答案的自检，返回 (小节号, 问题)；全对是空列表。查这几样：
-    每行谱时值总和等于拍号；五线谱和 TAB 一个音对一个音、音高差固定、TAB 音高等于空弦加品；
-    x 符头配 <mute>straight</mute>、品在 0~24；TAB 的音都 dynamics="0"；
-    延音两头相邻、同弦同品同音高；击勾弦两头同弦；滑音、连线、击勾弦、揉弦、连音括号的起止成对（连音不跨小节）。"""
+    """Reference-free MusicXML self-check returning `(measure_number, message)` pairs (empty when clean).
+
+    Checks: each staff's total duration matches the meter; standard staff and TAB notes match 1-to-1 with a
+    constant octave offset; TAB pitches equal open-string pitch + fret; x-noteheads pair with `<mute>straight</mute>`
+    and frets are in 0..24; all TAB notes carry `dynamics="0"`; ties connect adjacent notes on the same string,
+    fret, and pitch; hammer-ons/pull-offs stay on the same string; slides, slurs, HOPOs, vibrato, and tuplets
+    have balanced start/stop tags (with tuplets closing within the same measure).
+    """
     measures = _read(path, False)
     strings = _open_strings(path)
     problems: list[tuple[str, str]] = []
@@ -402,7 +407,7 @@ def check_musicxml(path: Path) -> list[tuple[str, str]]:
                 open_ties.update({_tie_key(note, role): number for note in sounding if "start" in note.features["tie"]})
                 played = {note.features["string"] for note in sounding if note.features["string"] is not None}
                 marks = [item for note in event for item in note.features["spans"]]
-                # 同一个音上：连音括号先起后收（单音连音），其他记号先收旧的再起新的。
+                # On the same note: process tuplet start before stop (single-note tuplet), and other spans stop before start.
                 for tag, kind, span in sorted(marks, key=lambda item: item[1] != ("start" if item[0] == "tuplet" else "stop")):
                     key = (tag, span)
                     if kind == "stop":
@@ -439,10 +444,10 @@ def check_musicxml(path: Path) -> list[tuple[str, str]]:
     for role, open_spans in spans.items():
         for (tag, _span), (where, _strings) in open_spans.items():
             if tag == "wavy-line":
-                continue  # 全曲最后一个音的揉弦只写起点
+                continue  # Vibrato on the final note of the piece only emits a start tag
             problems.append((where, f"{label[role]}{_SPAN_NAMES[tag]}起点没有收尾"))
     if gaps:
-        # 五线谱比 TAB 高几个八度看写法（贝斯、吉他记谱高八度）；整首应当一样。
+        # Octave transposition between standard staff and TAB depends on instrument notation (bass/guitar read 8vb) and must stay constant across the piece.
         usual = gaps.most_common(1)[0][0]
         problems += [(number, f"五线谱音高 {x} 和 TAB {y} 对不上") for number, x, y in pairs if x - y != usual]
     return problems
@@ -458,7 +463,7 @@ def _key_text(key: tuple) -> str:
 
 
 def _open_strings(path: Path) -> dict[int, int]:
-    """TAB 每根弦（1 是最高的弦）的空弦 MIDI 音高，按第一处 staff-tuning；没写返回空。"""
+    """Return open-string MIDI pitches per TAB string (1 = highest) from the first `staff-tuning` block, or empty dict if absent."""
     for details in parse_musicxml(path).iter("staff-details"):
         lines = details.findall("staff-tuning")
         if lines:

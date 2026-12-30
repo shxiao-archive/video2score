@@ -32,7 +32,7 @@
 }
 
 * { box-sizing: border-box; }
-[hidden] { display: none !important; }  /* .row 之类的 display: flex 会盖掉 hidden */
+[hidden] { display: none !important; }  /* Rules like .row { display: flex } would otherwise override [hidden] */
 body {
   margin: 0;
   background: var(--bg);

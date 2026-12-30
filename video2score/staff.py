@@ -1,4 +1,4 @@
-"""找谱行：等距长横线、谱类、横向起止和小节线。"""
+"""Detect score systems: evenly spaced horizontal staff lines, notation kind, horizontal extent, and barlines."""
 
 from __future__ import annotations
 
@@ -8,19 +8,19 @@ import cv2
 import numpy as np
 
 
-# 五线谱最下一条线到它下面 TAB（线距更大的那组）最上一条线，最远这么多个五线谱线距：横向滚动谱常把 TAB 放得很远。
+# Max gap (in standard staff spaces) from the bottom line of a standard staff to the top line of its paired TAB (which has wider spacing): horizontal scrolling scores often place the TAB far below.
 _TAB_APART = 12.0
 
 
 @dataclass(frozen=True)
 class Staff:
-    """一组等距谱线。lines 是每条线的 y，按从上到下。"""
+    """A group of evenly spaced staff lines. `lines` holds each line's y-coordinate from top to bottom."""
 
     lines: tuple[float, ...]
     spacing: float
     left: int
     right: int
-    # 五弦贝斯的 TAB 也是 5 条线：和五线谱配成一行时由 find_systems 标出来。
+    # A 5-string bass TAB also has 5 lines; find_systems marks it when paired with a standard staff.
     tab_hint: bool = False
 
     @property
@@ -37,19 +37,19 @@ class Staff:
 
     @property
     def kind(self) -> str:
-        """五条线是五线谱（五弦 TAB 另外标出），四条、六条、七条是 TAB。"""
+        """Five lines represent a standard staff (5-string TAB is flagged separately); 4, 6, or 7 lines represent TAB."""
         return "staff" if self.count == 5 and not self.tab_hint else "tab"
 
 
 @dataclass(frozen=True)
 class System:
-    """一行谱。五线谱和紧贴着的 TAB 算同一行，小节线按 TAB 那组切。"""
+    """A single score system. A standard staff and its adjacent TAB belong to the same system, and barlines are sliced using the TAB."""
 
     staves: tuple[Staff, ...]
     bars: tuple[int, ...]
-    # 当边界用的谱面框右沿（谱行在框外接着）。贴着它的那一格是截断的，见 _with_line_ends。
+    # Right edge of the score box used as a boundary when the system continues beyond the box; the measure touching it is truncated (see _with_line_ends).
     edge: int | None = None
-    # 画面下沿只露出这一行的上半截：staves 是按完整的行补齐的，下面几条线在画面外（measures._cut_row）。
+    # Only the upper portion of this system is visible at the bottom edge of the frame: staves are completed from a full system, with lower lines lying outside the frame (measures._cut_row).
     clipped: bool = False
 
     @property
@@ -74,13 +74,13 @@ class System:
 
     @property
     def kind(self) -> str:
-        """staff、tab 或 staff+tab。"""
+        """'staff', 'tab', or 'staff+tab'."""
         kinds = sorted({staff.kind for staff in self.staves}, key=("staff", "tab").index)
         return "+".join(kinds)
 
     @property
     def layout(self) -> tuple[tuple[int, float], ...]:
-        """每组谱线的线数和相对第一条线的偏移（按线距计）。同一首谱的行都一样。"""
+        """Line count, offset relative to the top line (in staff spaces), and kind for each staff group. Consistent across systems in the same score."""
         base = self.top
         spacing = self.spacing
         return tuple(
@@ -89,14 +89,14 @@ class System:
 
 
 def find_staves(gray: np.ndarray, cover: float = 0.40) -> list[Staff]:
-    """先收六条，再收五条、四条等距长线。cover 见 line_centers。"""
+    """Collect evenly spaced long horizontal lines in order of 6, then 5, then 4 lines. See `line_centers` for `cover`."""
     height, width = gray.shape
-    # line_centers 也要这张图：算一次传进去。太小的图 line_centers 直接返回空，不用算。
+    # line_centers also needs this mask, so compute it once and pass it in. Too-small images return empty immediately in line_centers.
     thin = _thin_dark(gray) if width >= 16 and height >= 16 else None
     centers = line_centers(gray, cover, thin)
     if len(centers) < 4:
         return []
-    # 每条线这一行（上下各多看一行）里细横线占多少、最长的一段有多长。
+    # Coverage fraction and longest continuous run of thin horizontal strokes along each candidate line (checking ±1 row).
     extents = [_row_extent(thin, y) for y in centers]
     kept = [index for index in range(len(centers)) if not _wedged(centers, extents, index)]
     centers, extents = [centers[index] for index in kept], [extents[index] for index in kept]
@@ -115,10 +115,11 @@ def find_staves(gray: np.ndarray, cover: float = 0.40) -> list[Staff]:
                 continue
             if max(abs(gap - median) for gap in gaps) > max(2.0, median * 0.30):
                 continue
-            # 一头是一排加线的：六条的不要（会把五线谱吃掉，当成六弦 TAB），五条、四条的排到后面，
-            # 让错开一条、不带这排加线的那组先挑（真的弦线被品位数字截得很碎时，没有别的组和它抢，照样收）。
-            # 门槛放低时（整页视图），五线谱上下一排高度一样的符杠也能凑成一"条线"，刚好离它一个线距，
-            # 比别的线稀得多（不到中间几条的四成）：同样处理，不然和真的五条一样匀，平手时会选错开一条的。
+            # Reject 6-line groups whose outer line looks like a row of ledger lines (which would swallow a 5-line staff as a 6-string TAB);
+            # for 5- or 4-line groups, deprioritize them so the shifted group without ledger lines is chosen first
+            # (genuine TAB strings heavily broken by fret numbers still get accepted when no competing group exists).
+            # At lower cover thresholds (page view), a row of level beams above/below a staff can also form a fake line
+            # one staff space away with much sparser coverage (< 40% of the inner lines); deprioritize it the same way to avoid ties.
             group_extents = extents[start : start + count]
             middle = float(np.median([fraction for fraction, _longest in group_extents[1:-1]]))
             doubtful = _ledger_end(group_extents, median) or min(group_extents[0][0], group_extents[-1][0]) < 0.4 * middle
@@ -137,8 +138,9 @@ def find_staves(gray: np.ndarray, cover: float = 0.40) -> list[Staff]:
     accept(6)
     accept(5)
     accept(4)
-    # 五线谱中间一条线被一排密集的符头、符杠压住，细线不够 cover，只剩四条、中间空出两个线距：
-    # 放低门槛在空当正中找到这条线，就补成五条。只补夹在中间的，不补两头（那是加线的位置）。
+    # If an inner line of a 5-line staff is heavily occluded by dense noteheads/beams and drops below `cover`,
+    # leaving 4 lines with a 2-space gap in the middle, search that midpoint at a lower threshold and restore it.
+    # Only interior lines are restored, never outer lines (which are ledger-line positions).
     faint: list[float] | None = None
     for start in range(len(centers) - 3):
         if any(used[start : start + 4]):
@@ -170,8 +172,9 @@ def find_staves(gray: np.ndarray, cover: float = 0.40) -> list[Staff]:
         spacing = (upper[-1] - upper[0]) / (len(upper) - 1)
         if len(upper) != 4 or lower[0] - upper[-1] > _TAB_APART * spacing or (lower[-1] - lower[0]) / (len(lower) - 1) < 1.15 * spacing:
             continue
-        # 下面紧挨着线距更大的 TAB，上面只能是五线谱：最上或最下那条被延音弧、音符压得稍低于 cover（横向滚动谱滚到结尾，
-        # 谱线只剩画面宽的四成时常见），放低门槛在两头找回来。加线比真谱线稀得多，不算。
+        # Paired directly above a wider-spaced TAB, this group must be a 5-line standard staff: if its top or bottom line
+        # was obscured by ties/notes slightly below `cover` (common near the end of horizontal scrolling scores where lines
+        # span only ~40% of frame width), recover it at a lower threshold. Ledger lines are much sparser and excluded.
         if faint is None:
             faint = line_centers(gray, cover * 0.75, thin)
         dense = 0.75 * float(np.median([_row_extent(thin, y)[0] for y in upper]))
@@ -181,14 +184,14 @@ def find_staves(gray: np.ndarray, cover: float = 0.40) -> list[Staff]:
 
         ends = [(_row_extent(thin, y)[0], y) for y in faint if at_end(y) and _row_extent(thin, y)[0] >= dense]
         if not ends:
-            # 满屏一样的密集音，符杠一路压在最下（最上）那条线上，细线只露出两三成：这一行不是细线就是符杠的黑墨，几乎没有空白。
-            # 加线那一行中间全是空白，不会混进来。
+            # In a full screen of dense beamed notes, beams can run along the top/bottom staff line leaving only 20-30% thin-line visibility,
+            # so the row is nearly solid with thin lines and beam ink. Ledger-line rows have plenty of whitespace and won't match.
             ends = [(filled, y) for y in line_centers(gray, cover * 0.5, thin) if at_end(y) and (filled := _row_filled(gray, thin, y)) >= 0.9]
         if ends:
             found[index] = tuple(sorted(upper + (max(ends)[1],)))
     for index, (upper, lower) in enumerate(zip(found, found[1:])):
-        # 下面紧挨着一组线距明显更大的（TAB，尺度同 _mark_five_string_tab），上面这组只能是五线谱：
-        # 六条里有一头是离它正好一个线距的一排符杠，去掉稀的那一头。
+        # Paired directly above a noticeably wider-spaced group (TAB, same ratio as _mark_five_string_tab), this upper group
+        # must be a 5-line standard staff: one outer line of the 6 is a row of beams one staff space away; drop the sparser outer line.
         spacing = (upper[-1] - upper[0]) / (len(upper) - 1)
         if len(upper) == 6 and lower[0] - upper[-1] <= _TAB_APART * spacing and (lower[-1] - lower[0]) / (len(lower) - 1) >= 1.15 * spacing:
             found[index] = upper[1:] if _row_extent(thin, upper[0])[0] < _row_extent(thin, upper[-1])[0] else upper[:-1]
@@ -201,7 +204,7 @@ def find_staves(gray: np.ndarray, cover: float = 0.40) -> list[Staff]:
 
 
 def _row_extent(thin: np.ndarray, y: float) -> tuple[float, int]:
-    """这一行细横线占的比例，和最长的一段（隔一两个像素的缺口不算断）。"""
+    """Return the fraction of row `y` covered by thin horizontal strokes and the longest contiguous run (ignoring 1-2 px gaps)."""
     row = int(round(y))
     line = thin[max(0, row - 1) : row + 2].any(axis=0).astype(np.uint8)
     line = cv2.morphologyEx(line[None, :], cv2.MORPH_CLOSE, np.ones((1, 3), np.uint8))[0]
@@ -211,14 +214,14 @@ def _row_extent(thin: np.ndarray, y: float) -> tuple[float, int]:
 
 
 def _row_filled(gray: np.ndarray, thin: np.ndarray, y: float) -> float:
-    """这一行里细横线和黑墨（符杠）一共占多少。"""
+    """Fraction of row `y` occupied by either thin horizontal strokes or dark ink (e.g., beams)."""
     rows = slice(max(0, int(round(y)) - 1), int(round(y)) + 2)
     return float((thin[rows].any(axis=0) | (gray[rows].min(axis=0) < 110)).mean())
 
 
 def _wedged(centers: list[float], extents: list[tuple[float, int]], index: int) -> bool:
-    """夹在两条谱线之间的假线（一排同高的符杠）：比上下两条都稀，而且不算它时，跨过它前后至少四条线等距。
-    留着它，等距的一组就被隔断，五线谱只剩四条。"""
+    """Detect a spurious line wedged between two staff lines (e.g., a row of level beams): sparser than both neighbors,
+    while skipping it yields at least 4 evenly spaced lines. Keeping it would split the staff and leave only 4 lines."""
     if not 0 < index < len(centers) - 1 or extents[index][0] >= min(extents[index - 1][0], extents[index + 1][0]):
         return False
     gap = centers[index + 1] - centers[index - 1]
@@ -232,9 +235,9 @@ def _wedged(centers: list[float], extents: list[tuple[float, int]], index: int) 
 
 
 def _ledger_end(cover: list[tuple[float, int]], spacing: float) -> bool:
-    """最上或最下那条"线"像一排加线：低音区密集的音，每个符头底下一小段加线，连起来也能占一行的四成多。
-    加线一段只有符头那么宽（两个线距上下），这一行也比中间几条线稀。真的弦线被一排品位数字截断时也稀、段也可能短，
-    所以这只是个嫌疑，由 find_staves 决定怎么用。"""
+    """Return True if the top or bottom line resembles a row of ledger lines: dense low notes each add a short ledger
+    segment (~2 Sp wide) under the notehead that together can exceed 40% coverage, though sparser than interior lines.
+    Genuine TAB strings heavily broken by fret numbers can also be sparse and short, so this is only a hint used by find_staves."""
     middle = float(np.median([fraction for fraction, _longest in cover[1:-1]]))
     return any(fraction < 0.75 * middle and longest < 2.5 * spacing for fraction, longest in (cover[0], cover[-1]))
 
@@ -246,20 +249,20 @@ def find_systems(
     color: np.ndarray | None = None,
     open_end: bool = False,
 ) -> list[System]:
-    """把谱线组配成谱行，并找每行的小节线。cover 见 line_centers。
-    gray、color：调用方已经算好的这张图的灰度和 chroma（不给就自己算）。
-    open_end：谱线一直延到图的右边时，右沿也当边界（截断的一格），见 _with_line_ends。"""
+    """Group detected staves into systems and locate each system's barlines. See `line_centers` for `cover`.
+    `gray` and `color` accept precomputed grayscale and chroma arrays (computed on demand if omitted).
+    `open_end`: when staff lines extend all the way to the right image edge, treat the right edge as a truncated boundary (see `_with_line_ends`)."""
     if gray is None:
         gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     staves = _mark_five_string_tab(find_staves(gray, cover))
     if not staves:
         return []
-    # 细竖线图：小节线墨迹、虚线小节线、光标判断都用它，整张只算一次。
+    # Thin vertical stroke mask: reused by barline ink, dashed barline detection, and playhead filtering; compute once per image.
     columns3 = _thin_dark(gray, axis=1)
     ink = bar_ink(rgb, gray, staves, columns3, color)
 
     def staff_bars(staff: Staff) -> tuple[list[int], list[int]]:
-        """贯穿八成半和贯穿一半的两份候选。深浅、色调是一根一根线单独判断的，两份的并集判断一次再分开。"""
+        """Return 85%-span and 50%-span barline candidates. Darkness and hue are evaluated per line, so filter their union once before splitting."""
         full = strong_bars(ink, staff.top, staff.bottom, 0.85)
         part = strong_bars(ink, staff.top, staff.bottom, 0.5)
         kept = set(_line_coloured(rgb, gray, staff, _dark_bars(gray, staff, sorted(set(full) | set(part)))))
@@ -267,23 +270,24 @@ def find_systems(
 
     found_bars = [staff_bars(staff) for staff in staves]
     bars = [full for full, _part in found_bars]
-    # 配对那一组上已经有整根的线时，别的组上贯穿一半就够：画面角上固定的半透明水印会盖掉五线谱上的一截小节线。
+    # When the paired staff has a full barline, 50% coverage on the other staff suffices (a fixed corner watermark can occlude part of a barline).
     partial = [part for _full, part in found_bars]
     systems: list[System] = []
     for members in _system_groups(staves, bars):
         chosen = [staves[index] for index in members]
         tab = [index for index in members if staves[index].kind == "tab"]
         bar_index = tab[0] if tab else members[0]
-        # 五线谱和 TAB 之间的空当里，小节线可以断开。每组谱线上都有线才算。
-        # 只穿过五线谱的符干、只穿过 TAB 的符干都不算。
-        # 候选不只看 TAB：水印盖掉 TAB 顶上一两格时 TAB 上没有整根的线，这时靠别的组上整根的线，TAB 上贯穿一半就够。
+        # Barlines may break in the gap between standard staff and TAB, but must appear on every staff in the system
+        # (excluding stems that only cross the standard staff or only the TAB).
+        # Don't rely on TAB alone: if a watermark occludes the top 1-2 TAB strings, a full barline on the paired staff plus 50% on TAB is accepted.
         def crosses_all(x: int, lines: list[list[int]]) -> bool:
             return all(any(abs(x - other) <= 5 for other in lines[index]) for index in members)
 
         loose = [full + part for full, part in zip(bars, partial)]
         found = [x for x in bars[bar_index] if crosses_all(x, loose)]
         if len(members) >= 2:
-            # 水印盖掉 TAB 顶上一两格：别的组上整根都在，TAB 上下面六成连着。谱渐隐成实拍画面时，线是东断一截西断一截，不算。
+            # Watermark occluding top 1-2 TAB strings: full barline on the other staff(s) and continuous across the lower 60% of TAB
+            # (fading into live footage breaks lines sporadically and won't pass).
             base = staves[bar_index]
             lower = strong_bars(ink, base.bottom - 0.6 * (base.bottom - base.top), base.bottom, 0.95)
             others = [index for index in members if index != bar_index]
@@ -294,7 +298,7 @@ def find_systems(
                 and any(abs(x - other) <= 5 for other in lower)
                 and all(any(abs(x - other) <= 5 for other in bars[index]) for index in others)
             ]
-            # 粗细几条线的反复线、终止线在线距大的 TAB 上隔得开，没并成一条，哪条都对不上五线谱上并好的那条：取正中再对一次。
+            # Multi-line repeat/final barlines may stay separate on wider-spaced TAB and miss the merged center on the standard staff: test their midpoint.
             found += [
                 (a + b) // 2
                 for a, b in zip(bars[bar_index], bars[bar_index][1:])
@@ -305,10 +309,10 @@ def find_systems(
             ]
             found.sort()
         if len(members) >= 2:
-            # 虚线小节线（GP 的自由节拍段落）：五线谱和 TAB 上都在同一列才算，符干不会伸进 TAB。
-            # 播放光标是一道彩色细竖线，压在背景上看着也是断断续续的：和实线小节线一样按色调筛掉。
+            # Dashed barlines (GP free-time sections): require matching columns on both standard staff and TAB (stems don't cross into TAB).
+            # A colored playhead cursor over a background can also appear broken, so filter by hue like solid barlines.
             dashed = [_line_coloured(rgb, gray, staves[index], _dashed_bars(gray, staves[index], columns3)) for index in members]
-            # 五线谱和 TAB 中间那段空当里也有这道细线的，是从上到下贯穿谱带的播放光标，不是虚线小节线。
+            # A thin vertical line continuing through the gap between standard staff and TAB is a full-band playhead cursor, not a dashed barline.
             ordered = sorted((staves[index] for index in members), key=lambda staff: staff.top)
             gap_top = int(ordered[0].bottom + ordered[0].spacing)
             gap_bottom = int(ordered[-1].top - ordered[0].spacing)
@@ -322,7 +326,7 @@ def find_systems(
             found.sort()
         if found:
             found = [_beside_outline(ink, chosen, x) for x in found]
-            # 播放光标从上到下贯穿整条谱带，小节线只画在谱线之间：最上面一条线往上、最下面一条线往下都还连着的是光标。
+            # Playhead cursors span the entire band top-to-bottom whereas barlines stay within the staves: drop lines extending above and below.
             found = [x for x in found if not _through_band(columns3, gray, chosen, x)]
             found = [bar for x in found if (bar := _beside_box(rgb, gray, chosen, x)) is not None]
         system = System(staves=tuple(chosen), bars=tuple(found))
@@ -331,12 +335,13 @@ def find_systems(
 
 
 def _through_band(thin: np.ndarray, gray: np.ndarray, staves: list[Staff], x: int) -> bool:
-    """x 处的竖线伸出谱线组上下各两个线距（上面是小节号那一带，下面是符干那一带）。
-    被画面边切掉一截的只看露出来的，露不到 0.9 个线距的不下结论。
-    谱带下沿离谱线不到两个线距时，光标到带边就停：上面伸足了的，下面从谱线起连着伸出 0.9 个线距就算。
-    伸出去的那段被符头、加线盖住几行的照样算连着，但至少三成的行要看得见细线本身。
-    谱线之间那段比伸在外面的黑得多：光标正压在小节线上，小节线还在；双小节线合并后 x 在两条线中间，所以看到左右 7 像素。
-    左右两边底色差得多的是谱面框、纸的边，不是光标。"""
+    """Return True if the vertical line at `x` extends ~2 Sp both above (measure-number zone) and below (stem zone) the staves.
+    If cropped by frame edges, check only the visible part and stay inconclusive below 0.9 Sp.
+    When the band bottom is < 2 Sp below the staves, the cursor stops at the band edge: if the top extension is full,
+    a continuous 0.9 Sp extension from the bottom staff line downward suffices.
+    Rows occluded by noteheads/ledger lines still count as connected, provided >= 30% show the thin line itself.
+    If the segment inside the staves is much darker than outside, a cursor is overlapping a real barline (keep it; check ±7 px
+    for merged double barlines). Large background luminance differences across `x` indicate a box/page edge rather than a cursor."""
     first = min(staves, key=lambda staff: staff.top)
     last = max(staves, key=lambda staff: staff.bottom)
     spans = (
@@ -354,14 +359,14 @@ def _through_band(thin: np.ndarray, gray: np.ndarray, staves: list[Staff], x: in
         if line.mean() < 0.3 or (line | covered).mean() < 0.8:
             if not below:
                 return False
-            # 从最下面一条线下面 3 行（躲开线本身）数到第一处断开。
+            # Count downward from 3 rows below the bottom staff line (clearing the line itself) until the first break.
             y0 = int(round(last.bottom)) + 3
             line = thin[y0:y1, max(0, x - 2) : x + 3].any(axis=1)
             y1 = y0 + (len(line) if line.all() else int(np.argmin(line)))
             if y1 - y0 < 0.9 * first.spacing:
                 return False
             line = line[: y1 - y0]
-        # 只看露出细线的那几行：符头盖住的几行两边、线上都是符头的墨。
+        # Inspect only rows where the thin line is visible (rows covered by noteheads have ink on both sides).
         shown = gray[y0:y1][line]
         left, right = shown[:, max(0, x - 12) : max(1, x - 5)], shown[:, x + 6 : x + 13]
         if right.size and abs(float(np.median(left)) - float(np.median(right))) > 40:
@@ -372,9 +377,10 @@ def _through_band(thin: np.ndarray, gray: np.ndarray, staves: list[Staff], x: in
 
 
 def _beside_outline(ink: np.ndarray, staves: list[Staff], x: int) -> int:
-    """x 处并成一条的几道竖线里去掉播放位置的描边框（框住正在弹的那一小节），返回小节线的位置。
-    小节线只画在谱线之间；框边上下都伸出谱线，紧贴在小节线里侧。两条取了中间，框每走一格小节就挪几像素，
-    画面没动也像换了一页。没有伸出去的、或者全都伸出去的（光标正压在小节线上），x 不变。"""
+    """Exclude the playback measure outline box from merged vertical lines around `x` and return the barline column.
+    Barlines stay within the staves whereas outline borders extend above and below right inside the barlines;
+    averaging the two would shift measures by a few pixels on every step, mimicking a page turn.
+    If none or all lines extend beyond the staves (e.g., playhead overlapping a barline), return `x` unchanged."""
     first, last = min(staves, key=lambda staff: staff.top), max(staves, key=lambda staff: staff.bottom)
     x0 = max(0, x - 14)
     window = ink[:, x0 : x + 15] > 0
@@ -390,9 +396,9 @@ def _beside_outline(ink: np.ndarray, staves: list[Staff], x: int) -> int:
 
 
 def _beside_box(rgb: np.ndarray, gray: np.ndarray, staves: list[Staff], x: int) -> int | None:
-    """x 处的竖线去掉播放位置的半透明色框（罩住正在弹的那个音）的描边以后，小节线在哪；只是描边就返回 None。
-    描边：竖线一侧染了色、另一侧没有，竖线本身比谱线浅得多。罩住整小节的高亮，边上就是小节线，和染了色的那一侧的谱线一样黑。
-    描边紧挨着小节线时，两条会当成双小节线并在一起、取了中间：留下黑的那条。每组谱线上都是描边才算。"""
+    """Remove the border of a semi-transparent active-beat highlight box around `x`, returning the barline column or None if only a box border.
+    A box border separates a tinted side from an untinted side and is much lighter than staff lines (full-measure highlights end on a true barline
+    as dark as the tinted staff lines). If a border merged with an adjacent barline, keep the dark line. Must look like a border on all staves to reject."""
     if x < 9 or x + 9 > gray.shape[1]:
         return x
     for staff in staves:
@@ -408,14 +414,15 @@ def _beside_box(rgb: np.ndarray, gray: np.ndarray, staves: list[Staff], x: int) 
         line = float(np.median([gray[y - 1 : y + 2, tinted].min(axis=0) for y in lines]))
         dark = np.flatnonzero(np.median(gray[rows, x - 8 : x + 9], axis=0) < line + 30)
         if dark.size:
-            # x 自己就是黑线的不挪：旁边挨着的光标也可能够黑。
+            # Keep x unchanged if it is already dark (an adjacent cursor can also be dark).
             return x if np.abs(dark - 8).min() <= 1 else x - 8 + int(round((dark[0] + dark[-1]) / 2))
     return None
 
 
 def _dashed_bars(gray: np.ndarray, staff: Staff, columns3: np.ndarray | None = None) -> list[int]:
-    """贯穿这组谱线的细虚线：只看谱线之间的那些行（谱线行左右都是黑的，量不出竖线），
-    墨占两成半到八成、断成三段以上（实线的小节线、符干都是一整段）。columns3：整张的 _thin_dark(gray, axis=1)，给了就不重算。"""
+    """Detect thin dashed vertical barlines crossing `staff`: inspect only rows between staff lines (staff-line rows are dark horizontally),
+    requiring 25-80% ink coverage broken into >= 3 runs (solid barlines and stems form a single run).
+    `columns3`: precomputed `_thin_dark(gray, axis=1)` to avoid recomputation."""
     top, bottom = int(round(staff.top)), int(round(staff.bottom))
     if bottom - top < 8:
         return []
@@ -434,7 +441,7 @@ def _dashed_bars(gray: np.ndarray, staff: Staff, columns3: np.ndarray | None = N
             groups[-1].append(column)
         else:
             groups.append([column])
-    # 每个间里各量一遍：虚线在每个间里都是断断续续的；符干、TAB 上的 1 在它占的那一两个间里是满的、别的间里没有。
+    # Measure each staff space individually: dashed lines are intermittent in every space, whereas stems and TAB '1's fill 1-2 spaces and leave others empty.
     spaces = [
         [index for index, row in enumerate(rows) if upper < row < lower]
         for upper, lower in zip(staff.lines, staff.lines[1:])
@@ -447,10 +454,10 @@ def _dashed_bars(gray: np.ndarray, staff: Staff, columns3: np.ndarray | None = N
         partial = sum(1 for space in spaces if space and 0.15 <= float(column[space].mean()) <= 0.85)
         if partial * 3 < 2 * len([space for space in spaces if space]):
             continue
-        # 虚线贯穿每个间：哪个间整个是满的（带符尾的符干）或一点没有（TAB 上的 1 只占一两个间）都不是。
+        # A dashed barline spans every space: reject if any space is completely full (flagged stem) or completely empty (TAB '1').
         if any(space and not 0.05 < float(column[space].mean()) < 0.95 for space in spaces):
             continue
-        # 虚线小节线是孤零零的一道细线：左右隔几个像素就是空的。谱号、TAB 谱号字母（T、A、B 的竖笔）旁边都有墨。
+        # A dashed barline is an isolated thin line with empty flanks a few pixels away (unlike clefs or vertical strokes of 'T'/'A'/'B').
         side = [column for offset in range(3, 7) for column in (group[0] - offset, group[-1] + offset) if 0 <= column < band.shape[1]]
         if side and float(band[:, side].mean()) > 0.08:
             continue
@@ -459,7 +466,7 @@ def _dashed_bars(gray: np.ndarray, staff: Staff, columns3: np.ndarray | None = N
 
 
 def _mark_five_string_tab(staves: list[Staff]) -> list[Staff]:
-    """上下紧挨着两组 5 条线、下面那组线距明显更大：下面那组是五弦贝斯的 TAB（GP 的 TAB 线距比五线谱大一半）。"""
+    """When two 5-line staves are stacked closely and the lower one has noticeably wider spacing, mark the lower one as a 5-string bass TAB (GP TAB spacing is ~1.5x standard staff)."""
     from dataclasses import replace
 
     marked = list(staves)
@@ -475,7 +482,7 @@ def _mark_five_string_tab(staves: list[Staff]) -> list[Staff]:
 
 
 def _dark_bars(gray: np.ndarray, staff: Staff, bars: list[int]) -> list[int]:
-    """小节线和谱线一样黑。播放光标、插画描边虽然也细，但明显更浅。"""
+    """Keep barline candidates that are as dark as the staff lines; playheads and artwork outlines are thin but noticeably lighter."""
     if not bars:
         return bars
     y0 = int(round(staff.top))
@@ -487,14 +494,14 @@ def _dark_bars(gray: np.ndarray, staff: Staff, bars: list[int]) -> list[int]:
     between = [row for row in range(y0, y1) if all(abs(row - line) > 2 for line in line_rows)]
     if not between:
         return bars
-    # 双小节线合并后，中心落在两条线之间的空隙上。取附近最黑的一列。
+    # After merging double barlines, the center falls in the gap between the two lines; take the darkest nearby column.
     darkest = _window_medians(gray, between, bars).min(axis=1)
     return [x for x, level in zip(bars, darkest) if level <= limit]
 
 
 def _window_medians(gray: np.ndarray, between: list[int], bars: list[int]) -> np.ndarray:
-    """每条竖线 x-6..x+6 这 13 列在 between 那些行里的中位灰度，(条数, 13)，画面外的列记 inf。
-    所有竖线一次算：逐条调 np.median 时小调用的开销比算本身还大（每帧每行谱都调）。"""
+    """Median grayscale across `between` rows for columns `x-6..x+6` of each barline, shape (num_bars, 13), with out-of-bounds as inf.
+    Vectorized across all barlines because per-bar np.median call overhead dominates (called every frame per system)."""
     width = gray.shape[1]
     xs = np.asarray(bars)[:, None] + np.arange(-6, 7)
     medians = np.median(gray[np.asarray(between)[:, None, None], np.clip(xs, 0, width - 1)], axis=0)
@@ -503,10 +510,11 @@ def _window_medians(gray: np.ndarray, between: list[int], bars: list[int]) -> np
 
 
 def _line_coloured(rgb: np.ndarray, gray: np.ndarray, staff: Staff, bars: list[int]) -> list[int]:
-    """小节线和谱线一个色调。播放光标（比如压在紫色高亮上的淡绿竖线）色差不大、也够深，但色调不对。
+    """Keep barline candidates matching the hue of the staff lines. A playhead cursor (e.g., light green over a purple highlight)
+    can be low-chroma and dark enough, yet differ in hue.
 
-    和紧挨着它的谱线比：两边在同一层半透明高亮下面，染的色一样。只比色调（减掉三通道平均），
-    不比深浅：GP 的谱线是灰的，小节线是黑的。
+    Compare against immediately adjacent staff lines so both share any semi-transparent highlight tint. Compare hue only
+    (subtracting the 3-channel mean), not lightness: GP staff lines are gray while barlines are black.
     """
     if not bars:
         return bars
@@ -521,12 +529,12 @@ def _line_coloured(rgb: np.ndarray, gray: np.ndarray, staff: Staff, bars: list[i
     width = gray.shape[1]
     medians = _window_medians(gray, between, bars)
     shown = np.isfinite(medians).any(axis=1)
-    # 竖线本身：附近最深的一列（双小节线合并后中心落在两条线之间），谱线之间那些行的中位色。
-    # 只取用到的那几个像素再转浮点：整帧转一次比整个函数都慢（每帧每行谱都调）。
+    # Barline color: median RGB over `between` rows at the darkest nearby column (merged double barlines center on the gap).
+    # Convert only the sampled pixels to float: casting the whole frame is slower than this entire function.
     columns = np.asarray(bars)[shown] - 6 + np.argmin(medians[shown], axis=1)
     bar = np.median(rgb[np.asarray(between)[:, None], columns].astype(np.float32), axis=0)
     matched = np.zeros(len(columns), bool)
-    # 两侧分别比，有一侧对得上就行：行首、行尾的线外面没有谱线。
+    # Check left and right sides separately; either matching is enough since system-start/end barlines have staff lines on only one side.
     for offsets in (np.arange(-12, -7), np.arange(8, 13)):
         sides = columns[:, None] + offsets
         whole = ((sides >= 0) & (sides < width)).all(axis=1)
@@ -535,7 +543,7 @@ def _line_coloured(rgb: np.ndarray, gray: np.ndarray, staff: Staff, bars: list[i
         if whole.any():
             line[whole] = _line_colours(rgb, gray, line_rows, sides[whole])
         for index in np.flatnonzero(~whole):
-            # 贴着画面边的那一侧不到 5 列：逐条算。
+            # Fewer than 5 columns available near frame edges: compute individually.
             part = _line_colour(rgb, gray, line_rows, [int(c) for c in sides[index] if 0 <= c < width])
             if part is not None:
                 line[index], found[index] = part, True
@@ -544,26 +552,26 @@ def _line_coloured(rgb: np.ndarray, gray: np.ndarray, staff: Staff, bars: list[i
 
 
 def _tint(colour: np.ndarray) -> np.ndarray:
-    """色调：三个通道各自减掉平均值。灰色是 0。最后一维是通道，可以一次算好几个颜色。"""
+    """Hue/tint vector: subtract the mean across RGB channels (grays become 0). Operates on the last axis for batched colors."""
     return colour - colour.mean(axis=-1, keepdims=True)
 
 
 def _line_colour(colour: np.ndarray, gray: np.ndarray, line_rows: list[int], columns: list[int]) -> np.ndarray | None:
-    """这几列上谱线的中位色。谱线只有一两像素粗：每条线在上下一像素里取最深的那个点。"""
+    """Median RGB color of staff lines across `columns`. Staff lines are 1-2 px thick, so pick the darkest pixel within ±1 row per line."""
     if not line_rows or not columns:
         return None
     cols = np.asarray(columns)
     samples = []
     for row in line_rows:
         rows = np.asarray([r for r in (row - 1, row, row + 1) if 0 <= r < gray.shape[0]])
-        # 每列在这几行里最深的那一行（一样深取靠上的，和 argmin 一样）。
+        # Darkest row per column in the ±1 band (ties favor the upper row, matching argmin).
         darkest = rows[np.argmin(gray[rows[:, None], cols], axis=0)]
         samples.append(colour[darkest, cols])
     return np.median(np.concatenate(samples).astype(np.float32), axis=0)
 
 
 def _line_colours(colour: np.ndarray, gray: np.ndarray, line_rows: list[int], columns: np.ndarray) -> np.ndarray:
-    """_line_colour 一次算好几组列：columns 是 (组数, 列数)，每组都在画面里，返回 (组数, 3)。"""
+    """Batched `_line_colour`: `columns` has shape (num_groups, num_cols), all in bounds; returns shape (num_groups, 3)."""
     samples = []
     for row in line_rows:
         rows = np.asarray([r for r in (row - 1, row, row + 1) if 0 <= r < gray.shape[0]])
@@ -573,10 +581,10 @@ def _line_colours(colour: np.ndarray, gray: np.ndarray, line_rows: list[int], co
 
 
 def _with_line_ends(system: System, gray: np.ndarray, open_end: bool = False) -> System:
-    """谱线在画面里就结束时，两端就是这一行的边界，和小节线一样用。
-    右端外面的底色和谱面不一样时，那是谱面框的右沿，谱行在框外接着：照样当边界（截出的那一格给追踪当参照），
-    但记在 edge 里，合成小节图时有完整的观测就不用它。
-    open_end：谱线一直延到图的右边（视频结尾，收尾线还在画面外）时，右沿同样当截断的边界。"""
+    """When staff lines terminate inside the frame, use both ends as system boundaries alongside barlines.
+    If background luminance changes outside the right end, it is the score box edge and the system continues past it:
+    still include it as a boundary (so the clipped cell aids tracking), but record it in `edge` so full observations take priority during synthesis.
+    `open_end`: when staff lines run all the way to the right image edge (e.g., final measure cut off before video ends), also mark the right edge as truncated."""
     bars = list(system.bars)
     reach = max(6.0, system.spacing)
     ends = []
@@ -598,7 +606,7 @@ def _with_line_ends(system: System, gray: np.ndarray, open_end: bool = False) ->
     return System(staves=system.staves, bars=tuple(sorted(bars)), edge=edge)
 
 
-# 谱线右端两侧一个线距内、谱线之间的底色，逐行中位数差这么多（灰度）就是谱面框的边，不是谱行的结尾。
+# Grayscale median difference (between rows within 1 Sp inside vs. outside the right line end) indicating a score-box edge rather than the end of the system.
 _EDGE_STEP = 10.0
 
 
@@ -623,41 +631,41 @@ def bar_ink(
     columns3: np.ndarray | None = None,
     color: np.ndarray | None = None,
 ) -> np.ndarray:
-    """可能是小节线的像素：深、不带颜色、左右两侧都更亮。
+    """Mask of candidate barline pixels: dark, uncolored, and brighter on both left and right sides.
 
-    谱带后面灰色插画的竖边只有一侧亮；播放光标和高亮框是彩色的；这些都不算。
-    谱线所在的几行左右也是黑的，量不出竖线，直接当作有墨。
-    columns3、color：调用方算好的 _thin_dark(gray, axis=1) 和 chroma(rgb)，不给就自己算。
+    Vertical edges of gray background artwork are bright on only one side; playheads and highlight boxes are colored;
+    all are excluded. Rows on staff lines are dark horizontally and cannot be measured as thin vertical strokes, so treat dark pixels there as ink.
+    `columns3` and `color` accept precomputed `_thin_dark(gray, axis=1)` and `chroma(rgb)`.
     """
     vertical = (_thin_dark(gray, axis=1) if columns3 is None else columns3) | _thin_dark(gray, 7, axis=1)
-    # 用色差而不是 HSV 饱和度：绿高亮下面的黑线饱和度很高，色差却很小。
-    # 只看比左右多出来的色差：半透明的高亮框把整片（连同里面的小节线）都染了色，线和周围一样；
-    # 光标是一道细的彩色竖线，比左右两侧色重得多。
+    # Use chroma instead of HSV saturation: black lines under a green highlight have high saturation but low chroma.
+    # Measure excess chroma over the horizontal neighborhood: a semi-transparent highlight tints the entire region (including barlines),
+    # whereas a playhead cursor is a thin colored line with much higher chroma than its flanks.
     color = chroma(rgb) if color is None else color
     around = cv2.morphologyEx(color, cv2.MORPH_OPEN, np.ones((1, 9), np.uint8))
     coloured = (cv2.subtract(color, around) >= 60).astype(np.uint8)
     ink = vertical & (gray < 140) & (coloured == 0)
-    # 视频压缩把颜色抹开，彩色线最边上一列颜色淡、深浅却和线一样。真小节线黑得多，挨着光标也不会去掉。
+    # Video compression smears color into adjacent fringe columns that stay dark; true barlines are much darker (< 100) and survive next to a cursor.
     ink &= (cv2.dilate(coloured, np.ones((1, 3), np.uint8)) == 0) | (gray < 100)
     for staff in staves:
         for y in staff.lines:
             row = int(round(y))
             band = slice(max(0, row - 2), row + 3)
-            # 这几行只看亮度，竖线穿过谱线时一样是黑的。
+            # Check luminance only on staff-line rows, since vertical barlines remain dark where they cross staff lines.
             ink[band] |= gray[band] < 140
     return np.where(ink, np.uint8(255), np.uint8(0))
 
 
 def chroma(rgb: np.ndarray) -> np.ndarray:
-    """最亮通道减最暗通道。黑白灰接近 0，彩色高亮和光标很大。"""
+    """Max RGB channel minus min RGB channel: near 0 for neutrals/grays, high for colored highlights and playheads."""
     red, green, blue = cv2.split(rgb)
     return cv2.subtract(cv2.max(cv2.max(red, green), blue), cv2.min(cv2.min(red, green), blue))
 
 
 def level_steps(strip: np.ndarray, reach: int) -> np.ndarray:
-    """横贯画面的明暗分界在哪几行：第 i 项是第 i 行到下一行。
-    同一行上大多数列都朝同一个方向变亮或变暗，才是横贯的边，不是音符、数字或插画线条；
-    边两侧 reach 行以外深浅还不同，房子记号、边框是一道细线，越过去又回到原来的深浅，不是边。"""
+    """Detect full-width horizontal luminance transitions: entry `i` flags a step between row `i` and row `i+1`.
+    Requires most columns to brighten or darken in the same direction (ruling out notes, digits, and artwork strokes),
+    and requires luminance to remain different `reach` rows away on each side (ruling out thin lines like volta brackets or borders)."""
     strip = strip.astype(np.int16)
     if len(strip) < 2:
         return np.zeros(0, bool)
@@ -670,9 +678,9 @@ def level_steps(strip: np.ndarray, reach: int) -> np.ndarray:
 
 
 def line_centers(gray: np.ndarray, cover: float = 0.40, thin: np.ndarray | None = None) -> list[float]:
-    """两侧都更亮的细横线。色块边缘只有一侧更亮，不收。
+    """Detect thin horizontal lines brighter on both top and bottom (excluding solid-block edges, which are bright on only one side).
 
-    谱线常被音符截成短段，不能要求一整行连续。这一行里细线像素够多（占宽度的 cover）即可。
+    Staff lines are often broken into short segments by notes, so continuity isn't required—reaching `cover` fraction of row width suffices.
     """
     height, width = gray.shape
     if width < 16 or height < 16:
@@ -695,10 +703,10 @@ def line_centers(gray: np.ndarray, cover: float = 0.40, thin: np.ndarray | None 
 
 
 def _thin_dark(gray: np.ndarray, radius: int = 3, axis: int = 0) -> np.ndarray:
-    """上下 radius 行都比它亮 12 以上的像素（细横线）。axis=1：左右 radius 列都比它亮（细竖线），
-    和 _thin_dark(gray.T).T 一样，只是不用转置复制。"""
+    """Pixels at least 12 levels darker than both `radius` rows above and below (thin horizontal lines).
+    With `axis=1`, compares `radius` columns left and right (thin vertical lines), equivalent to `_thin_dark(gray.T).T` without transposing."""
     gray = np.ascontiguousarray(gray)
-    # 核只有两头是 1，腐蚀取到的就是两头里较暗的那个。少建几张整图大小的临时图，时间主要花在那上面。
+    # Kernel has 1s only at its two endpoints, so erosion takes the darker of the two flanks without extra full-size temporaries.
     kernel = np.zeros((1, 2 * radius + 1) if axis == 1 else (2 * radius + 1, 1), np.uint8)
     kernel.flat[[0, -1]] = 1
     surround = cv2.erode(gray, kernel, borderType=cv2.BORDER_REPLICATE)
@@ -706,14 +714,14 @@ def _thin_dark(gray: np.ndarray, radius: int = 3, axis: int = 0) -> np.ndarray:
 
 
 def _line_extent(thin: np.ndarray, lines: tuple[float, ...], spacing: float) -> tuple[int, int]:
-    """谱线在这一行里从哪一列画到哪一列。多数线上都有细线才算。"""
+    """Horizontal column span [left, right) of the staff lines in this system, requiring a majority of lines to be present."""
     width = thin.shape[1]
     votes = np.zeros(width, np.int32)
     for y in lines:
         row = int(round(y))
         votes += thin[max(0, row - 1) : row + 2].any(axis=0).astype(np.int32)
     present = votes >= max(2, int(np.ceil(len(lines) * 0.6)))
-    # 符头、数字会把谱线截断几像素。闭运算补上这些缺口。
+    # Noteheads and digits break staff lines for a few pixels; bridge those gaps with morphological closing.
     gap = max(9, int(round(spacing * 2.5)))
     closed = cv2.morphologyEx(
         present.astype(np.uint8)[None, :],
@@ -723,7 +731,7 @@ def _line_extent(thin: np.ndarray, lines: tuple[float, ...], spacing: float) -> 
     columns = np.flatnonzero(closed)
     if columns.size == 0:
         return 0, width
-    # 取最长的连续一段，避免页边的零星横线把范围拉宽。
+    # Take the longest contiguous segment so stray margin lines do not inflate the span.
     breaks = np.flatnonzero(np.diff(columns) > 1)
     starts = np.concatenate(([0], breaks + 1))
     ends = np.concatenate((breaks, [columns.size - 1]))
@@ -732,7 +740,7 @@ def _line_extent(thin: np.ndarray, lines: tuple[float, ...], spacing: float) -> 
 
 
 def _system_groups(staves: list[Staff], bars: list[list[int]]) -> list[list[int]]:
-    """一根五线谱只配最近的一组 TAB。只剩 TAB 时不互相合并。"""
+    """Pair each standard staff with its nearest TAB. Standalone TAB staves are never merged with each other."""
     partner: dict[int, int] = {}
     for index, staff in enumerate(staves):
         if staff.kind != "staff":
@@ -764,7 +772,7 @@ def _system_groups(staves: list[Staff], bars: list[list[int]]) -> list[list[int]
 
 
 def strong_bars(ink: np.ndarray, top: float, bottom: float, cover: float = 0.85) -> list[int]:
-    """几乎贯穿这一组谱线（占谱高 cover 以上）的细竖线。TAB 上这就是小节线，符干很少能铺满。"""
+    """Detect thin vertical lines spanning at least `cover` of the staff height; on TAB these are barlines, as stems rarely span the full height."""
     y0 = int(round(top))
     y1 = int(round(bottom))
     if y1 - y0 < 8 or ink.shape[1] < 8:
@@ -779,7 +787,7 @@ def strong_bars(ink: np.ndarray, top: float, bottom: float, cover: float = 0.85)
             groups[-1].append(column)
         else:
             groups.append([column])
-    # 实心色块会铺满很多列。粗终止线也不过谱高的四分之一。
+    # Solid filled blocks span many columns; even a thick final barline is narrower than 25% of the staff height.
     widest = max(4, int((y1 - y0) * 0.25))
     centers = [
         int(round(sum(group) / len(group)))
@@ -796,5 +804,5 @@ def strong_bars(ink: np.ndarray, top: float, bottom: float, cover: float = 0.85)
 
 
 def legacy_systems(gray: np.ndarray) -> list[tuple[float, float, float, int]]:
-    """(上线, 下线, 间距, 线数)。小节号读取和裁谱用这个简单形式。"""
+    """Return `(top, bottom, spacing, line_count)` tuples for legacy measure-number OCR and cropping helpers."""
     return [(staff.top, staff.bottom, staff.spacing, staff.count) for staff in find_staves(gray)]

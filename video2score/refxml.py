@@ -1,13 +1,13 @@
-"""读 MusicXML 格式的标准答案（五线谱 + TAB 双谱表），转成和 reference.py 一样的 RefMeasure 列表。
+"""Read MusicXML ground-truth scores (dual standard staff + TAB) into RefMeasure lists matching reference.py.
 
-五线谱那行给时值、休止、附点、连音；TAB 那行（带 <string>/<fret> 的音）给弦和品，按起拍位置配到五线谱的音上。
-只有一行谱时（我们自己导出的纯 TAB），那一行既给时值又给品。
-装饰音不算事件（原谱比对也不算），个数记在它后面那个音的 graces 上，它的技巧也并给那个音。技巧（滑音、击勾弦、跳音、延音线、
-推弦、揉弦、延长记号、拍弦勾弦）两行谱上的合在一起。拍弦勾弦 GP 写成 <notations> 里的处理指令
-<?GP <root><bass-attack type="slap"/></root>?>，所以解析时要保留处理指令。
-合并休止在 MusicXML 里是逐小节写的全休止，照样一小节一格。
-答案里的反复记号（反复线、几房跳跃）按演奏顺序展开、从头连续编号：有的视频里的 GP 画面是展开画的（比如 38~41 演两遍，
-第二遍画成 42~45），展开后才和视频的小节号对得上。也有视频照原样画反复线、小节号和原谱一样，这时不展开（见 expands_like）。
+The standard staff supplies durations, rests, dots, and tuplets; the TAB staff (notes with <string>/<fret>) supplies strings and frets matched by onset.
+For single-staff scores (e.g., our own TAB-only exports), that single staff provides both durations and frets.
+Grace notes are not emitted as standalone events (matching PDF reference comparison): their count is stored on the following note's `graces`, and their techniques merge into that note.
+Techniques (slides, hammer-on/pull-off, staccato, ties, bends, vibrato, fermata, slap/pop) are unioned across both staves. GP encodes slap/pop as processing instructions inside <notations>
+(<?GP <root><bass-attack type="slap"/></root>?>), so the XML parser preserves processing instructions.
+Multi-measure rests are written as per-measure whole rests in MusicXML and kept one measure per bar.
+Repeats (repeat barlines and volta brackets) are expanded in playback order with sequential numbering by default: some video GP renders expand repeats visually (e.g. bars 38-41 played twice
+shown as 42-45), whereas others draw repeat signs with original numbering (in which case do not expand; see expands_like).
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from pathlib import Path
 from video2score.reference import RefEvent, RefFret, RefMeasure
 from video2score.tabrhythm import Meter
 
-# 这些 MusicXML 元素（出现在音的 notations 里）记成对应的技巧名。
+# MusicXML elements under <notations> mapped to canonical technique names.
 _ARTICULATIONS = {
     "scoop": "scoop",
     "doit": "doit",
@@ -43,13 +43,13 @@ class _Note:
 
 
 def parse_musicxml(path: Path) -> ET.Element:
-    """读 MusicXML，保留 <?GP ...?> 处理指令（GP 用它写拍弦、勾弦、揉弦的类型）。"""
+    """Parse MusicXML while preserving <?GP ...?> processing instructions (used by GP for slap, pop, and vibrato types)."""
     parser = ET.XMLParser(target=ET.TreeBuilder(insert_pis=True))
     return ET.parse(path, parser=parser).getroot()
 
 
 def gp_attack(notations: ET.Element | None) -> str | None:
-    """<notations> 里 GP 处理指令写的拍弦（slap）、勾弦（pop）。"""
+    """Extract slap/pop bass-attack from GP processing instructions inside <notations>."""
     if notations is None:
         return None
     for item in notations:
@@ -61,7 +61,7 @@ def gp_attack(notations: ET.Element | None) -> str | None:
 
 
 def bend_amount(text: str | None) -> str:
-    """推弦幅度（bend-alter，半音数）统一写法：0.5、1、1.5。"""
+    """Normalize bend-alter semitone values to canonical strings: "0.5", "1", "1.5"."""
     value = float(text or 0)
     return str(int(value)) if value == int(value) else str(value)
 
@@ -108,7 +108,7 @@ def read_musicxml(path: Path, expand: bool = True) -> list[RefMeasure]:
         measures.append(
             RefMeasure(number=number, page=0, events=events, meter=meter, key=key, tempo=float(tempo) if tempo else None)
         )
-    # 弦数、调弦和 GP PDF 答案一样：调弦记在第一小节，弦数每小节都记。
+    # Match GP PDF reference convention: record tuning on measure 1 and string count on every measure.
     tuning = read_tuning(path)
     if measures and tuning:
         measures[0].tuning = tuning
@@ -118,7 +118,7 @@ def read_musicxml(path: Path, expand: bool = True) -> list[RefMeasure]:
 
 
 def read_tuning(path: Path) -> tuple[int, ...] | None:
-    """TAB 谱表的调弦（MIDI 音高），第 1 弦（音最高）在前。没写就返回 None。"""
+    """Read TAB tuning as MIDI pitches from string 1 (highest) downward; return None if absent."""
     root = ET.parse(path).getroot()
     for details in root.iter("staff-details"):
         lines = []
@@ -130,31 +130,31 @@ def read_tuning(path: Path) -> tuple[int, ...] | None:
             alter = int(float(tuning.findtext("tuning-alter", default="0")))
             lines.append((int(tuning.get("line", "0")), 12 * (int(octave) + 1) + _STEPS[step] + alter))
         if lines:
-            # line 1 是最下面那条线（音最低的弦）。
+            # line 1 is the bottommost line (lowest-pitched string).
             return tuple(midi for _line, midi in sorted(lines, reverse=True))
     return None
 
 
 def expands_like(ours: Path, answer: Path) -> bool:
-    """答案的反复要不要展开，才和我们的小节号（视频上印的号）对得上：看我们最后一个小节号离原样的小节数近，还是离展开后的近。"""
+    """Decide whether to expand repeats in `answer` to match our measure numbers (as printed in the video), comparing our last measure number against written vs. expanded counts."""
     ours_part, answer_part = parse_musicxml(ours).find("part"), parse_musicxml(answer).find("part")
     if ours_part is None or answer_part is None:
         return True
-    # 原样的小节数看末小节号，不数个数：视频中间收起谱时答案会跳号。
+    # Use the final measure number rather than element count for written length, since videos that hide the score mid-song cause measure-number jumps.
     last, written = (max((_number(measure.get("number"), []) for measure in part.findall("measure")), default=0) for part in (ours_part, answer_part))
     played = len(played_measures(answer_part))
     return abs(played - last) <= abs(written - last)
 
 
 def played_measures(part: ET.Element, expand: bool = True) -> list[tuple[str | None, ET.Element]]:
-    """按演奏顺序排好的 (小节号, 小节)。没有反复记号（或 expand=False）时就是原样、原号；有的话展开，从第一小节的号起连续编号。"""
+    """Return (measure_number, element) in playback order. Without repeats (or when expand=False), keep original order and numbers; otherwise expand and renumber sequentially from the first measure."""
     written = part.findall("measure")
     if not expand or not any(barline.find("repeat") is not None for measure in written for barline in measure.findall("barline")):
         return [(measure.get("number"), measure) for measure in written]
     order: list[ET.Element] = []
-    start = 0  # 往回跳到哪一小节（最近的正向反复线，没有就是开头）
-    passes = 1  # 现在是这一段反复的第几遍
-    jumped: dict[int, int] = {}  # 每道反向反复线已经往回跳了几次
+    start = 0  # Target measure index to jump back to (most recent forward repeat, or start of piece)
+    passes = 1  # Current pass number through this repeated section
+    jumped: dict[int, int] = {}  # Jump count already taken at each backward repeat barline
     index = 0
     while index < len(written):
         measure = written[index]
@@ -162,7 +162,7 @@ def played_measures(part: ET.Element, expand: bool = True) -> list[tuple[str | N
             start = index
         ending = _ending(measure, "start")
         if ending is not None and passes not in ending:
-            # 不是这一遍的房子：跳到这个房子结束的那一小节后面。
+            # Volta bracket does not apply to this pass: skip past the measure where this ending closes.
             index = _ending_end(written, index) + 1
             continue
         order.append(measure)
@@ -182,7 +182,7 @@ def played_measures(part: ET.Element, expand: bool = True) -> list[tuple[str | N
 
 
 def repeat_marks(path: Path) -> set[tuple[str, str, int]]:
-    """原样（不展开）的反复线：(小节号, forward/backward, 演几遍)，正向反复线的遍数记 0。"""
+    """Return unexpanded repeat barlines as (measure_number, 'forward'|'backward', times), with times=0 for forward repeats."""
     part = parse_musicxml(path).find("part")
     found = set()
     for measure in part.findall("measure") if part is not None else []:
@@ -202,7 +202,7 @@ def _repeat(measure: ET.Element, direction: str) -> ET.Element | None:
 
 
 def _ending(measure: ET.Element, kind: str) -> set[int] | None:
-    """这一小节上某种房子记号（start、stop、discontinue）管的是第几遍。"""
+    """Return which pass numbers a volta ending mark (`start`, `stop`, `discontinue`) on this measure applies to."""
     for barline in measure.findall("barline"):
         ending = barline.find("ending")
         if ending is not None and ending.get("type") == kind:
@@ -225,7 +225,7 @@ def _number(text: str | None, before: list[RefMeasure]) -> int:
 
 
 def _staff_notes(measure: ET.Element, divisions: int) -> dict[str, list[_Note]]:
-    """按谱表分开的音（起拍位置、事件、品位）。和弦的几个音并成一个事件。"""
+    """Parse notes per staff into (onset, event, frets), merging chord tones into a single event."""
     whole = Fraction(4 * divisions)
     position = Fraction(0)
     last_start = Fraction(0)
@@ -244,7 +244,7 @@ def _staff_notes(measure: ET.Element, divisions: int) -> dict[str, list[_Note]]:
         staff = child.findtext("staff", default="1")
         if child.find("grace") is not None:
             graces[staff] = graces.get(staff, 0) + 1
-            # 装饰音上的击勾弦、滑音算在它后面那个音上。
+            # Attribute hammer-on/pull-off and slide marks on a grace note to the following main note.
             grace_marks.setdefault(staff, set()).update(mark for mark in _marks(child) if not mark.startswith("tie"))
             continue
         duration = Fraction(int(child.findtext("duration", default="0")))
@@ -310,7 +310,7 @@ def _frets(note: ET.Element) -> list[RefFret]:
         return []
     string = int(technical.findtext("string"))
     fret_text = technical.findtext("fret")
-    # 闷音：我们导出的写 x 符头；GP 自己导出的符头照常，只写 <play><mute>straight</mute></play>，品位照留。
+    # Dead note: our export writes an 'x' notehead; GP's export keeps a normal notehead and writes <play><mute>straight</mute></play> while preserving the fret.
     dead = note.findtext("notehead") == "x" or note.findtext("play/mute") == "straight"
     tied = any(tie.get("type") == "stop" for tie in note.findall("tie"))
     fret = None if dead or fret_text is None else int(fret_text)

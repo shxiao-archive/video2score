@@ -1,4 +1,4 @@
-"""后台排队执行：转谱、补导出，一个接一个跑（都很吃 CPU），界面轮询进度。"""
+"""Background task queue: runs transcription and export jobs sequentially (CPU-heavy) while the UI polls progress."""
 
 from __future__ import annotations
 
@@ -15,8 +15,8 @@ from video2score.jobs import Cancelled
 
 log = logging.getLogger("video2score")
 
-# run.run 报的阶段（进度文字开头）和它在整条进度里占的位置，按实测各阶段耗时（不算下载）的中位数分：
-# 逐帧找小节约占六成、清洗两成、读 TAB 一成多。逐帧找小节那段按它报的百分比在 5%~62% 之间走。
+# Progress stages emitted by run.run (message prefixes) mapped to overall progress positions based on measured median durations (excluding download):
+# frame scanning ~60%, cleaning ~20%, TAB reading ~12%. Frame scanning interpolates its percentage between 5% and 62%.
 _STAGES = (
     ("取视频", 0.02),
     ("逐帧找小节", 0.05),
@@ -33,11 +33,11 @@ _COUNT = re.compile(r"(\d+)/(\d+)")
 
 @dataclass
 class Task:
-    kind: str  # convert（转谱）、export（补导出）、reread（重新识别）、relayout（改名后重排 PDF）、update（更新）
-    label: str  # 界面上显示的名字：链接、文件名或作业名
-    work: Callable[["Task"], str | None]  # 真正干活的；返回作业 id
+    kind: str  # convert, export, reread, relayout (re-engrave PDF after rename), or update
+    label: str  # Display label in the UI: URL, filename, or job title
+    work: Callable[["Task"], str | None]  # Actual task body; returns the job ID
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
-    state: str = "queued"  # queued、running、done、failed、cancelled
+    state: str = "queued"  # queued, running, done, failed, cancelled
     stage: str = "排队中"
     progress: float = 0.0
     job: str | None = None
@@ -48,12 +48,12 @@ class Task:
     phase_started_at: float | None = None
     phase_name: str | None = None
     eta_seconds: float | None = None
-    clock: tuple[float, float] | None = None  # 本阶段开始时的时间和进度：剩余时间按本阶段的速度估
-    finish: float | None = None  # 估的完成时刻
+    clock: tuple[float, float] | None = None  # Start (timestamp, progress) of the current stage; ETA extrapolates from current stage speed
+    finish: float | None = None  # Estimated completion timestamp
     cancel: threading.Event = field(default_factory=threading.Event)
 
     def say(self, text: str) -> None:
-        """run.run 的 progress 回调：记下阶段和进度；要取消时在这里打断。"""
+        """Progress callback for run.run: records stage and progress, and interrupts here if cancellation was requested."""
         if self.cancel.is_set():
             raise Cancelled("已取消")
         text = text.strip()
@@ -73,7 +73,7 @@ class Task:
                     if name != "取视频":
                         self.clock = (now, start)
                 self.stage = text.replace("……", " ").strip()
-                # 阶段里带百分比（"取视频…… 35%"）或计数（"清洗 20/102……"）的：在这一段和下一段的起点之间走。
+                # For stages carrying a percentage ("... 35%") or fraction ("... 20/102..."), interpolate between this stage start and the next.
                 percent, count = _PERCENT.search(text), _COUNT.search(text)
                 done = int(percent[1]) / 100 if percent else int(count[1]) / int(count[2]) if count and int(count[2]) else 0.0
                 end = _STAGES[index + 1][1] if index + 1 < len(_STAGES) else 1.0
@@ -82,8 +82,8 @@ class Task:
                 return
 
     def _update_eta(self, now: float) -> None:
-        # 按本阶段的速度估：各首逐帧找小节和清洗的耗时比例差得多，下载快慢只看网速，都不能拿来外推。
-        # 本阶段还没走出进度（刚开始，或不报进度的短阶段）时沿用上一次估的完成时刻。
+        # Extrapolate from current-stage speed: frame scanning vs. cleaning ratios vary widely per song, and download speed depends only on network bandwidth.
+        # Keep the previous finish estimate while the current stage has not yet made measurable progress (just started or short stage without sub-progress).
         if self.clock is not None and self.progress > self.clock[1]:
             began, base = self.clock
             self.finish = now + (now - began) * (1.0 - self.progress) / (self.progress - base)
@@ -106,7 +106,7 @@ class Task:
 
 
 class Worker:
-    """一个后台线程，按提交顺序执行任务。只在内存里记任务；作业本身都在作业目录里。"""
+    """Single background worker thread executing submitted tasks in FIFO order. Keeps task state in memory only; job data lives on disk."""
 
     def __init__(self) -> None:
         self._queue: deque[Task] = deque()
@@ -134,7 +134,7 @@ class Worker:
             return True
 
     def tasks(self) -> list[dict]:
-        """最近的任务（新的在前）：排队的、在跑的，以及一小时内结束的。"""
+        """Recent tasks (newest first): queued, running, or finished within the past hour."""
         now = time.time()
         with self._lock:
             items = [task for task in self._tasks.values() if task.state in ("queued", "running") or now - (task.ended_at or now) < 3600]
@@ -158,6 +158,6 @@ class Worker:
                 task.state, task.stage, task.progress = "done", "完成", 1.0
             except Cancelled:
                 task.state, task.stage, task.ended_at = "cancelled", "已取消", time.time()
-            except Exception as exc:  # 一个任务出错不影响后面的
+            except Exception as exc:  # Failure in one task must not stop subsequent tasks
                 log.exception("任务 %s 出错", task.id)
                 task.state, task.stage, task.error, task.ended_at = "failed", "出错", str(exc), time.time()

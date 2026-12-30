@@ -1,6 +1,6 @@
-"""把小节库里的五线谱节奏和 TAB 品位合在一起，写成带弦、品的 MusicXML。
+"""Combine standard-notation rhythm and TAB frets from the measure library into MusicXML with string and fret markings.
 
-Guitar Pro 8 和 MuseScore 都能导入 MusicXML，再从里面导出 .gp 和 MIDI。
+Guitar Pro 8 and MuseScore can import the resulting MusicXML and export .gp and MIDI files.
 """
 
 from __future__ import annotations
@@ -49,7 +49,7 @@ from video2score.tab_marks import loose_exits
 from video2score.tabrhythm import multirest_digits, read_multirest, read_tab_rhythm, rest_digits_cut, time_signature
 from video2score.tidy import geometry, has_multirest, simile_mark
 
-# 下面这些名字搬到了子模块；这里照样导出，原来的导入路径都还能用。
+# Re-export symbols moved to submodules so existing import paths keep working.
 from video2score.tabscore_model import (  # noqa: F401
     _ALTERS, _REST_PIECES, _STEPS, BASS_6, DIVISIONS, TUNINGS, Marks, ScoreMeasure, ScoreNote,
     _kind, _measure_keys, _rest_notes, _time, standard_tuning,
@@ -75,7 +75,7 @@ from video2score.tabscore_xml import (  # noqa: F401
 
 @dataclass(frozen=True)
 class _LoadedMeasure:
-    """小节库里单小节的加载结果，替掉原来的无名五元组。"""
+    """Loaded per-measure bundle from the measure library, replacing the former unnamed 5-tuple."""
 
     record: dict
     images: list[np.ndarray]
@@ -86,19 +86,19 @@ class _LoadedMeasure:
 
 @dataclass
 class MeasureFacts:
-    """Phase 1（看图）提取出的单小节结构事实，供 Phase 2（assemble_score）使用。"""
+    """Per-measure structural facts extracted during Phase 1 (image reading) for Phase 2 (assemble_score)."""
 
     multirest_digits: list[np.ndarray] = field(default_factory=list)
     multirest_cut: bool = False
     has_multirest: bool = False
     simile: int = 0
     has_tab_ink: bool = False
-    # 行首的谱头固定盖在画面左边，盖住了这一小节的开头。
+    # Sticky system header fixed on the left edge of the screen occludes the start of this measure.
     covered: bool = False
 
 
 def _clean_measure_view(image: np.ndarray, record: dict, left: int | None = None, right: int | None = None):
-    """按 measures.json 的一条记录构造 CleanMeasure 视图（集中一处拼装）。"""
+    """Construct a CleanMeasure view from a measures.json record (centralized adapter)."""
     from video2score.clean import CleanMeasure
 
     return CleanMeasure(
@@ -114,7 +114,7 @@ def _clean_measure_view(image: np.ndarray, record: dict, left: int | None = None
 
 
 def job_bass(job_dir: Path) -> bool | None:
-    """作业 manifest 里记的乐器（run --instrument、界面上选的）。旧作业没记，返回 None。"""
+    """Return the instrument recorded in the job manifest (from `run --instrument` or the UI). Returns None for legacy jobs."""
     path = job_dir / "manifest.json"
     if not path.is_file():
         return None
@@ -123,10 +123,11 @@ def job_bass(job_dir: Path) -> bool | None:
 
 
 def score_marks(job_dir: Path) -> Marks:
-    """读乐谱开头的调弦字母（measures/prefix.png）、第一小节行首的调号、上方的速度。
+    """Read opening score markings: tuning letters (measures/prefix.png), opening key signature, and tempo above the first measure.
 
-    谱号、调号单独一段印在反复线前面时，这一段并在前缀图里（measures._header_only），调号从前缀图读。
-    谱号被裁在画面外、前缀图里只剩调号的，两个以上升降号才认（没有谱号作证，一个可能是乐器名的笔画）。
+    When clef and key signature are printed in a separate segment before a forward repeat barline, that segment is folded
+    into prefix.png (measures._header_only) and the key is read from there. If the clef is cropped off-screen leaving only
+    accidentals in prefix.png, require at least two accidentals (without a clef as witness, a single one could be an instrument-label stroke).
     """
     from video2score.header import _header_end, key_fifths
     from video2score.marks import read_tempo, read_tuning
@@ -144,11 +145,11 @@ def score_marks(job_dir: Path) -> Marks:
     start = _staff_start(prefix, list(staff.lines), float(first["spacing"])) if prefix is not None and staff is not None else None
     head = _clean_measure_view(prefix, first, start, prefix.shape[1]) if start is not None else None
     if head is not None and _header_end(head) is None:
-        head = None  # 前缀图里没有谱号：只有乐器名、调弦字母
+        head = None  # No clef in prefix image: contains only instrument label and tuning letters
     if tab is not None and prefix is not None:
         standard = standard_tuning(len(tab.lines), marks.bass)
         if standard is not None:
-            # 调弦字母在谱号左边。
+            # Tuning letters sit to the left of the clef.
             marks.tuning = read_tuning(prefix[:, : head.left_bar] if head is not None else prefix, list(tab.lines), standard)
     heads = []
     for record in library[:3]:
@@ -163,7 +164,7 @@ def score_marks(job_dir: Path) -> Marks:
     elif heads:
         marks.key = key_fifths(heads)
         marks.key_guessed = marks.key is not None
-    # 清洗图上 "=" 的细横常被多帧投票投掉：几张原图也各读一遍，取最多的。
+    # The thin bars of "=" are sometimes voted away in the cleaned image: read raw frames too and take the mode.
     top = float(first["staff_top"]) + float(first["lines"][0])
     paths = [first["image"], first.get("raw"), *(first.get("raws") or [])]
     images = [read_gray(job_dir / path) for path in paths if path]
@@ -171,13 +172,13 @@ def score_marks(job_dir: Path) -> Marks:
     tempos = [found for image in images if image is not None and (found := read_tempo(image, top, spacing, tuple(first["bars"][:2]))) is not None]
     above_path = job_dir / "measures" / "tempo.png"
     if not tempos and above_path.is_file():
-        # 速度印得高、小节图上沿把它截断了：读横跨上沿另截的那一条（旧作业没有这张图）。条的下沿在小节图上沿往下 ABOVE_OVERLAP 个线距。
+        # Tempo printed high above the staff and clipped by the measure crop: read the dedicated strip spanning the top edge (absent in legacy jobs), whose bottom overlaps the measure crop by ABOVE_OVERLAP Sp.
         above = read_gray(above_path)
         extra = above.shape[0] - round(ABOVE_OVERLAP * spacing) if above is not None else 0
         found = read_tempo(above, top + extra, spacing, tuple(first["bars"][:2]), reach=above.shape[0] / spacing + 6.0) if above is not None else None
         tempos = [found] if found is not None else []
     if not tempos and len(library) > 1:
-        # “Moderate ♩ = 181” 比第一小节宽，伸进了第二小节：两格在小节线处拼起来再读。
+        # Wide markings like "Moderate ♩ = 181" spill past bar 1 into bar 2: stitch the two cells at the barline and retry.
         second = library[1]
         right = [read_gray(job_dir / path) for path in (second["image"], second.get("raw"), *(second.get("raws") or [])) if path]
         shift = round(float(second["staff_top"]) + float(second["lines"][0]) - top)
@@ -193,7 +194,7 @@ def score_marks(job_dir: Path) -> Marks:
 
 
 def _prefix_meter(job_dir: Path, record: dict) -> Fraction | None:
-    """第一小节左边前缀图里印的拍号：谱头单独一段印在反复线前面，或者谱号被裁在画面外。"""
+    """Read a time signature printed inside prefix.png to the left of measure 1 (e.g., system header before a forward repeat barline or clef cropped off-screen)."""
     path = job_dir / "measures" / "prefix.png"
     image, staff = read_gray(path) if path.is_file() else None, staff5(record)
     start = _staff_start(image, list(staff.lines), staff.spacing) if image is not None and staff is not None else None
@@ -203,8 +204,8 @@ def _prefix_meter(job_dir: Path, record: dict) -> Fraction | None:
 
 
 def _staff_start(image: np.ndarray, lines: list[float], spacing: float) -> int | None:
-    """五线谱上下各一个线距里第一列有墨的地方（行首的竖线或谱号）；没有墨返回 None。
-    最左边是连着五线谱和 TAB 的大括号时，从它右边两个半线距内的行首竖线算起。"""
+    """Find the first inked column within +/-1 Sp of the staff (system barline or clef), or None if blank.
+    If a system brace/bracket linking staff and TAB sits at the far left, advance to the system barline within 2.5 Sp to its right."""
     y0 = max(0, int(lines[0] - spacing))
     y1 = min(image.shape[0], int(lines[-1] + spacing) + 1)
     columns = np.flatnonzero((image[y0:y1] < 128).any(axis=0)) if y1 > y0 else np.array([])
@@ -222,7 +223,7 @@ def _extract_facts(
     measures: list[ScoreMeasure],
     starts: list[int | None],
 ) -> list[MeasureFacts]:
-    """Phase 1 结尾：一次性从每小节干净图里提取合并休止数字、小节反复记号和休止格 TAB 墨迹，供纯推理阶段使用。"""
+    """End of Phase 1: extract multirest digits, simile marks, and rest-cell TAB ink from each cleaned measure image for the pure reasoning phase."""
     facts: list[MeasureFacts] = []
     for measure, item, start in zip(measures, loaded, starts):
         record = item.record
@@ -243,7 +244,7 @@ def _extract_facts(
         if not has_rest and not simile and all(note.rest or not note.frets or note.placeholder for note in measure.notes):
             check_start = start
             if measure.signature and (tab := item.tab) is not None:
-                # 有的软件在 TAB 上也印拍号，它的两个数字不是漏了的音。
+                # Some notation software also prints the time signature on TAB; its two digits are not missed notes.
                 span = time_signature((255 - clean >= 110).astype(np.uint8), tab, bars, start=check_start)[1]
                 check_start = span[1] if span is not None else check_start
             tab_ink = bool(tab_digit_ink(clean, geo, check_start, (measure.repeat_start, bool(measure.repeat_times))))
@@ -261,12 +262,12 @@ def assemble_score(
     bass: bool = True,
     trace: Callable[[str, list[ScoreMeasure]], None] | None = None,
 ) -> list[ScoreMeasure]:
-    """Phase 2（纯乐理与结构推理，不读任何图片或磁盘）：把逐格读出的候选音符组装为完整乐谱。
+    """Phase 2 (pure music-theory and structural reasoning; reads no images or disk files): assemble per-cell candidate readings into a complete score.
 
-    顺序契约（经 70 首基线对调实测验证）：
-    - 滑音与弧线四步强依赖顺序：_link_across_bars → _link_slides → _link_arcs → _merge_slurs；
-    - _link_vibrato 必须在 _copy_similes / _expand_multirests / _drop_held_tail 之后，
-      因为“下一个发声的音”要在单小节反复、多小节休止、去尾延音定型后才确定。
+    Ordering contract (verified against the 70-song baseline):
+    - The 4 slide/arc steps are strictly ordered: _link_across_bars -> _link_slides -> _link_arcs -> _merge_slurs;
+    - _link_vibrato must run after _copy_similes / _expand_multirests / _drop_held_tail, because the "next sounding note"
+      is finalized only after similes, multirests, and trailing held bars are settled.
     """
     def record(stage: str) -> None:
         if trace is not None:
@@ -274,11 +275,11 @@ def assemble_score(
 
     for measure, fact in zip(measures, facts):
         if fact.has_multirest:
-            # 粗横杠、大号数字会被认成音：合并休止格里没有音，先清掉，免得去连线、按符头补品位。
+            # Thick horizontal bars and bold count digits get misread as notes: clear multirest cells first so they do not participate in linking or notehead filling.
             measure.notes, measure.meter = [], Fraction(0)
     _link_ties(measures)
     record("link_ties")
-    # 滑音与弧线强顺序组：不可任意调换。
+    # Strictly ordered slide/arc group: do not reorder.
     _link_across_bars(measures)
     record("link_across_bars")
     _link_slides(measures)
@@ -317,7 +318,7 @@ def assemble_score(
     record("expand_multirests")
     measures = _drop_held_tail(measures)
     record("drop_held_tail")
-    # 揉弦配到下一个发声的音：放在抄单小节反复、按符头补音、去掉结尾延音小节之后，“下一个音”才是最后写出去的那个。
+    # Pair vibrato with the next sounding note after similes, notehead filling, and held-tail trimming so "next note" reflects the final output.
     _link_vibrato(measures)
     record("link_vibrato")
     _repair_pairs(measures)
@@ -334,17 +335,16 @@ def read_job(
     *,
     trace: Callable[[str, list[ScoreMeasure]], None] | None = None,
 ) -> list[ScoreMeasure]:
-    """读一个作业的小节库，返回每小节的音符。progress 定期收到进度（也是取消的机会）。
+    """Read a job's measure library and return assembled measures. `progress` receives periodic status updates (and serves as a cancellation hook).
 
-    分为两半：Phase 1 读图提取每小节候选读数与结构事实；Phase 2（assemble_score）纯乐理推理，不碰图片。
-    marks 是 score_marks 读出的谱面记号；调弦字母没读出时，这里按五线谱和 TAB 核对补上（tuning_from_heads），
-    调用方接着拿它写 MusicXML，补占位音、推闷音和写出的调弦就是同一套。
+    Split into two phases: Phase 1 reads images to extract candidate readings and structural facts; Phase 2 (`assemble_score`) runs pure music-theory reasoning without touching images.
+    `marks` holds score markings from `score_marks`; if tuning letters were unreadable, `tuning_from_heads` fills `marks.tuning` in place so downstream MusicXML export, placeholder filling, and dead-note inference all use the same tuning.
     """
     say = progress or (lambda _text: None)
     library = json.loads((job_dir / "measures.json").read_text(encoding="utf-8"))
     loaded: list[_LoadedMeasure] = []
     for record in library:
-        # 参考帧在前，后面是另外几帧（和参考帧对齐过）；每帧各读一遍再投票。
+        # Reference frame first, followed by additional aligned frames; read each frame independently and vote.
         paths = [record.get("raw") or record["image"]] + list(record.get("raws") or [])
         images = [read_gray(job_dir / path) for path in paths]
         images = [image for image in images if image is not None]
@@ -361,7 +361,7 @@ def read_job(
     thick = _upscaled(job_dir)
     bass = job_bass(job_dir)
     if bass is None:
-        # 没选乐器：6 条线以上的 TAB 当吉他（高音谱号），否则贝斯（低音谱号）。
+        # Instrument unspecified: >=6 TAB lines -> guitar (treble clef), otherwise bass (bass clef).
         bass = next((len(item.tab.lines) < 6 for item in loaded if item.tab), True)
     opening = _opening_key(loaded, bass)
     bank = adapted_tab_bank([(item.images[0], item.tab, tuple(item.record["bars"])) for item in loaded if item.tab and item.images])
@@ -389,7 +389,7 @@ def read_job(
         if end and later is not None and images and later.images:
             from video2score.marks import read_repeat_times
 
-            # 几帧各读一遍取最多的。没印“Nx”就是两遍。
+            # Vote across frame pairs; absence of an "Nx" label means 2 plays.
             tops = (float(record["staff_top"]), float(later.record["staff_top"]))
             seam = (int(record["bars"][1]), int(later.record["bars"][0]))
             found = [read_repeat_times(left, right, tops, float(record["spacing"]), seam) for left in images for right in later.images]
@@ -410,17 +410,17 @@ def read_job(
 
 
 def estimate_tempo(measures: list[ScoreMeasure]) -> int | None:
-    """画面里没印速度时，按每格第一次出现在画面上的时间估速度（每分钟四分音符数，取整）。
+    """Estimate tempo (quarter notes per minute, rounded) from each cell's first on-screen appearance when no tempo is printed.
 
-    横向滚动、整页翻的谱都是一行（一页）一起换上来，换的时刻比播放到那儿早一个大致固定的提前量，
-    所以"时间差 ÷ 拍数差"就是每拍的秒数。每格的起始拍按拍号累加（合并休止按展开后的小节数）。
-    同一时刻出现的一批只取最前面那格；长得像的反复小节被合成了一格，时间取的是最早那次、出现帧数特别多，不用。
-    每个点和后面 20 个点配对（拍数、时间都增加的），取中位数（Theil–Sen），不怕个别翻页晚了、反复跳回去。
+    Both scrolling-strip and page-view videos swap in a whole line or page at a roughly constant lead time before playback,
+    so `delta_seconds / delta_beats` yields seconds per beat. Beat offsets accumulate by meter (counting expanded multirests).
+    When a batch appears at the same timestamp, keep only the earliest cell; deduplicated repeated cells (unusually high `seen`)
+    are skipped. Pair each point with the next 20 increasing points and take the Theil-Sen median for robustness against late page turns or repeat jumps.
 
-    单拍子（3/4、5/4）和复拍子（6/8、9/8、12/8）混着用的曲子，换拍号时有两种走法：八分音符一样长（按四分音符数），
-    或者拍子一样长（复拍子的一拍是附点四分音符）。两种都算一遍，取视频时间对得更齐的那种；
-    速度按开头那个拍号的拍子折成四分音符（复拍子的附点四分 = 1.5 个四分音符），和 Guitar Pro 一样。
-    点太少、或估出来不像速度（30~300 以外）时返回 None。
+    In mixed simple (3/4, 5/4) and compound (6/8, 9/8, 12/8) pieces, meter transitions follow either constant eighth-note
+    duration or constant pulse (dotted quarter = beat in compound meters). Fit both and pick whichever aligns better with
+    video timing; express the tempo in quarter notes relative to the opening meter (dotted quarter = 1.5 quarters), matching Guitar Pro.
+    Returns None if too few points exist or the estimate falls outside [30, 300] BPM.
     """
     seen = sorted(measure.seen for measure in measures if measure.seen and measure.seconds is not None)
     if not seen:
@@ -428,7 +428,7 @@ def estimate_tempo(measures: list[ScoreMeasure]) -> int | None:
     limit = 3 * seen[len(seen) // 2]
     fits = [_fit_tempo(measures, limit, lambda meter: Fraction(1))]
     if len({_compound(measure.meter) for measure in measures}) > 1:
-        # 拍子一样长：复拍子按附点四分音符算一拍；开头是复拍子时，折回四分音符要乘 1.5。
+        # Constant-pulse model: compound bars count dotted quarters per beat; multiply by 1.5 if opening in compound meter to convert back to quarter-note BPM.
         scale = Fraction(3, 2) if _compound(measures[0].meter) else Fraction(1)
         pulse = _fit_tempo(measures, limit, lambda meter: (Fraction(2, 3) if _compound(meter) else Fraction(1)) * scale)
         if pulse is not None and fits[0] is not None and pulse[1] < 0.8 * fits[0][1]:
@@ -440,7 +440,7 @@ def estimate_tempo(measures: list[ScoreMeasure]) -> int | None:
 
 
 def _compound(meter: Fraction | None) -> bool:
-    """复拍子：6/8、9/8、12/8 这样（按印出来的拍号：八分、十六分音符为一拍单位，拍数是 3 的倍数且不止 3 拍）。"""
+    """Return True for compound meters such as 6/8, 9/8, 12/8 (printed beat unit 8 or 16 with beats a multiple of 3 and > 3)."""
     if meter is None:
         return False
     beats, beat_type = _time(meter)
@@ -448,8 +448,8 @@ def _compound(meter: Fraction | None) -> bool:
 
 
 def _fit_tempo(measures: list[ScoreMeasure], limit: int, weight) -> tuple[float, float] | None:
-    """按 weight（每个四分音符折成几拍，随拍号变）累加起始拍，做 Theil–Sen：返回 (每拍秒数, 散布)。
-    散布是两两配对得出的每拍秒数的四分位距 ÷ 中位数：越小，说明这样数拍子和视频时间越对得上。"""
+    """Accumulate beat starts using `weight(meter)` (beats per quarter note) and run Theil-Sen regression, returning (seconds_per_beat, spread).
+    `spread` is the IQR divided by the median of pairwise slopes: smaller values mean tighter alignment with video timestamps."""
     first: dict[float, float] = {}
     position = Fraction(0)
     for measure in measures:
@@ -474,7 +474,7 @@ def _fit_tempo(measures: list[ScoreMeasure], limit: int, weight) -> tuple[float,
 
 
 def _opening_key(loaded: list[_LoadedMeasure], bass: bool = True) -> int | None:
-    """第一个有五线谱的小节开头印的调号（升号数为正、降号数为负）。"""
+    """Read the key signature printed at the start of the first measure that has a standard staff (sharps positive, flats negative)."""
     for item in loaded:
         record, images, staff, clean = item.record, item.images, item.staff, item.clean
         if staff is None or not images:
@@ -482,7 +482,7 @@ def _opening_key(loaded: list[_LoadedMeasure], bass: bool = True) -> int | None:
         image = clean if clean is not None else images[0]
         found = key_signature(image, list(staff.lines), staff.spacing, record["bars"][0], record["bars"][-1], bass)
         if found is None and clean is not None:
-            # 清洗图上升号的竖笔偶尔在谱线处断开：一半以上的原图认出同一个调号也算。
+            # Vertical strokes of sharps occasionally break across staff lines in the cleaned image: accept if >50% of raw frames agree.
             votes = Counter(
                 item[0]
                 for frame in images
@@ -494,7 +494,7 @@ def _opening_key(loaded: list[_LoadedMeasure], bass: bool = True) -> int | None:
 
 
 def _upscaled(job_dir: Path) -> bool:
-    """这个作业的谱面是不是放大过才识别的（survey 判断的小谱面模式，记在 manifest 里）。"""
+    """Return True if this job's score was upscaled before recognition (small-score mode recorded by survey in manifest.json)."""
     path = job_dir / "manifest.json"
     if not path.is_file():
         return False
@@ -503,8 +503,8 @@ def _upscaled(job_dir: Path) -> bool:
 
 
 def _without_cursor(image: np.ndarray, staff, tab, bars: Sequence[int]) -> np.ndarray:
-    """播放光标（同一列上贯穿五线谱、又贯穿 TAB，上下都伸出一截的竖线；只有一两帧原图时投票去不掉）压着音：
-    按两边的邻列补回去，明显比光标黑的像素是底下的符头、数字，留着。小节线、符干都不会上下都伸出谱表。"""
+    """Remove a playback cursor (a vertical line spanning both staff and TAB and protruding past both edges, which survives voting when only 1-2 raw frames exist)
+    by inpainting from neighboring columns while preserving darker pixels belonging to underlying noteheads/digits. Neither barlines nor stems protrude past both edges."""
     dark = 255 - image.astype(np.int16)
     above = slice(max(0, int(staff.top - 1.5 * staff.spacing)), max(0, int(staff.top - 0.5 * staff.spacing)))
     rows = np.r_[above.start : int(staff.bottom + 1.5 * staff.spacing), int(tab.top - 0.5 * tab.spacing) : int(tab.bottom + 0.5 * tab.spacing)]
@@ -515,7 +515,7 @@ def _without_cursor(image: np.ndarray, staff, tab, bars: Sequence[int]) -> np.nd
     for first, end in zip(edges[::2], edges[1::2]):
         if end - first > margin:
             continue
-        # 光标两边各有一两列半深的边，各列深浅不一样。
+        # Cursor has 1-2 semi-dark antialiased border columns on each side with per-column intensity.
         x0, x1 = first - 2, end + 2
         level = np.median(dark[above, x0:x1], axis=0)
         beside = np.minimum(dark[:, x0 - 1], dark[:, min(x1, dark.shape[1] - 1)])[:, None]
@@ -525,19 +525,19 @@ def _without_cursor(image: np.ndarray, staff, tab, bars: Sequence[int]) -> np.nd
 
 
 def _flag_tail(images: list[np.ndarray], tab, fret: FretNote) -> bool:
-    """第一弦上的数字其实是 TAB 上方节奏符尾的尖：真的数字骑在弦上，弦下面还有半个字；符尾的尖整个在弦上方，弦从它底下连着过去。"""
+    """Detect false digits on string 1 caused by a rhythm flag tip above the TAB: real digits straddle the string line with ink below it, whereas a flag tip stays above the unbroken string line."""
     line = tab.lines[0]
     rows = slice(int(round(line + 0.12 * tab.spacing)), int(round(line + 0.35 * tab.spacing)) + 1)
     return fret.string == 1 and sum(bool(((255 - image[rows, fret.left : fret.right + 1]) >= 110).any()) for image in images) * 2 < len(images)
 
 
 def _right_paren(fret: FretNote, frets: list[FretNote], spacing: float) -> bool:
-    """带括号的数字右边，同一根弦上不到一个线距又冒出来的 1：是它的右括号。"""
+    """Detect a stray '1' on the same string within 1 Sp to the right of a parenthesized fret—actually its closing parenthesis."""
     return fret.fret == 1 and not fret.dead and any(other.paren and other.string == fret.string and 0 < fret.x - other.x <= spacing for other in frets)
 
 
 def _printed_rest(image: np.ndarray, staff, tab, x: float) -> bool:
-    """有的软件在 TAB 上也印休止符，八分休止像个 7：同一列上 TAB 里有和五线谱上休止符一模一样的字形，就不是品位。"""
+    """Some notation software also prints rests on TAB (where an eighth rest resembles '7'): if TAB contains a glyph at the same x matching the staff rest, it is not a fret digit."""
     spacing = staff.spacing
     ink = (255 - image) >= 110
     wide = int(round(0.7 * spacing))
@@ -546,13 +546,13 @@ def _printed_rest(image: np.ndarray, staff, tab, x: float) -> bool:
     region = _without_staff_lines(ink, list(tab.lines), tab.spacing)[int(tab.top - 0.5 * tab.spacing) : int(tab.bottom + 0.5 * tab.spacing), max(0, x0 - 4) : x0 + 2 * wide + 4]
     if not glyph.any() or glyph.shape[0] > region.shape[0] or glyph.shape[1] > region.shape[1]:
         return False
-    # 一样的字形相关度在 0.8 以上，数字和休止符不到 0.5。
+    # Identical rest glyphs correlate >0.8, whereas digits vs. rests score <0.5.
     return float(cv2.matchTemplate(region.astype(np.float32), glyph.astype(np.float32), cv2.TM_CCOEFF_NORMED).max()) >= 0.7
 
 
 def _voted_stem(frames: list[np.ndarray], staff, bars: tuple[int, int], x: float, limit: tuple[float, float]) -> Event | None:
-    """参考帧（第一张）上有符干时每帧都量，取多数帧的读法：背景里的暗影只在一两帧里压着符尾，时值和符头高度都会量错。一样多时信符杠符尾少的
-    （影子只会添墨），还一样信参考帧。"""
+    """When a stem exists on the reference frame, measure it across all frames and take the majority reading so transient shadows over flags cannot corrupt duration or head_y.
+    Tie-break in favor of fewer beams/flags (shadows only add ink), then the reference frame."""
     first = stem_event(frames[0], staff, bars, x, limit)
     if first is None:
         return None
@@ -573,9 +573,9 @@ def _read_measure(
     opening: int | None = None,
     bass: bool = True,
 ) -> list[tuple[int, ScoreMeasure]]:
-    """一小节几帧各读一遍，返回不同的读法和各自的票数（参考帧的读法排在最前）。
+    """Read a measure across multiple frames and return distinct candidate readings with vote counts (reference frame first).
 
-    品位先按位置投票合成一份；节奏每帧一种读法，最后在 _choose 里结合前后小节挑。
+    Frets are merged first via positional voting; rhythm is read per frame so `_choose` can select the best candidate using neighboring-measure context.
     """
     bars = tuple(record["bars"])
     number = record.get("number")
@@ -588,11 +588,11 @@ def _read_measure(
         readings.append(read_frets(clean, tab, bank, bars=bars))
         frets = fill_frets(frets, readings[-1], tab.spacing)
         drop_ghost_slides(clean, tab, frets, (bars[0], bars[-1]))
-    # 没过投票的零星读数留着：五线谱上有音、投票结果里这儿没数字时拿来用（播放高亮盖住了大半帧）。
+    # Keep sporadic readings that missed voting as a fallback when a staff note has no voted TAB digit (e.g., playback highlight occluded most frames).
     reserve = [note for reading in readings for note in reading]
     mark_arcs(image, tab, frets, bars=(bars[0], bars[-1]))
     if clean is not None and clean.shape == image.shape:
-        # 参考帧被背景盖住时 "sl."、弧线常看不出来：清洗图（逐像素投票合成）上再找一遍，只补不删。
+        # When background obscures "sl." or arcs in the reference frame, re-scan the cleaned (pixel-voted) image additively.
         mark_arcs(clean, tab, frets, bars=(bars[0], bars[-1]))
     loose_exits(images, clean if clean is not None and clean.shape == image.shape else None, tab, frets, (bars[0], bars[-1]))
     letters = [bass_attacks(frame, tab, (bars[0], bars[-1])) for frame in images + ([clean] if clean is not None and clean.shape == image.shape else [])]
@@ -601,9 +601,9 @@ def _read_measure(
         frets = [fret for fret in frets if not _flag_tail(images, tab, fret) and not _right_paren(fret, frets, tab.spacing)]
     groups = onsets(frets, tab.spacing)
     if staff is None:
-        # 纯 TAB（Guitar Pro 那种）：节奏记号画在 TAB 下面。
+        # TAB-only score (Guitar Pro style): rhythm stems/beams are drawn below the TAB.
         results = [read_tab_rhythm(frame, tab, bars, groups) for frame in images]
-        # TAB 上方的记号（揉弦、推弦、拍勾弦字母、跳音点）和五线谱 + TAB 时一样按帧投票，清洗图也算一帧。
+        # Markings above TAB (vibrato, bends, slap/pop letters, staccato dots) are voted across frames just like dual-staff scores, including the cleaned image.
         frames = images + ([clean] if clean is not None and clean.shape == image.shape else [])
         trusted = len(frames) > len(images)
         waves = [vibratos(frame, tab, (bars[0], bars[-1])) for frame in frames]
@@ -621,71 +621,70 @@ def _read_measure(
             measure.bends = [(x, amount, tab.spacing) for x, amount in arrows]
             out.append((votes, measure))
         return out
-    # 五线谱开头的拍号：两个粗体数字常被当成空心符头（全音符）。读出来了才用，读不出的多半不是拍号。
-    # 几帧各读一遍，一半以上的帧读出同一个拍号才用。
+    # Time signature at the start of the staff: bold digits are often misread as hollow whole noteheads; accept only when readable in >=50% of frames.
     readings = [time_signature(((255 - frame) >= 110).astype(np.uint8), staff, bars, reach=9.0, tall=1.0) for frame in images]
     if all(found is None for found, _span in readings) and (
         _header_end_of(record, image) is not None or key_signature(image, list(staff.lines), staff.spacing, bars[0], bars[-1], bass) is not None
     ):
-        # 行首小节的拍号在谱号、调号后面（四个升号以后离小节线快 10 个线距；谱号可能被裁在画面外）：放远一些再找一次。
+        # On system-opening measures, the time signature sits behind clef and key signature (up to ~10 Sp past the barline after 4 sharps, or with clef cropped off-screen): search further right.
         readings = [time_signature(((255 - frame) >= 110).astype(np.uint8), staff, bars, reach=13.0, tall=1.0) for frame in images]
     meters = [found for found, _span in readings]
     votes_for = [found for found in meters if found is not None and found <= Fraction(7, 4)]
     meter = None
     if votes_for and len(votes_for) * 2 >= len(meters):
-        # 票数一样多时信参考帧（排在最前）。
+        # Tie-break in favor of the reference frame (index 0).
         meter = max(votes_for, key=lambda found: (votes_for.count(found), found == meters[0]))
     span = next((found_span for found, found_span in readings if found == meter), None)
     margin = 0.5 * staff.spacing
     if meter is not None and span is not None:
         groups = [group for group in groups if not span[0] - margin <= group.x <= span[1] + margin]
     limit = (0, tab.top - 1.2 * tab.spacing)
-    # 符干被窗口切到时读图窗口最多扩到这里：TAB 上沿之上 0.3 个线距（整页视图五线谱和 TAB 只隔三个多线距）。
+    # Maximum downward expansion when a stem hits the crop window: 0.3 Sp above the top TAB line (page view separates staff and TAB by only ~3+ Sp).
     reach = (0, tab.top - 0.3 * tab.spacing)
-    # 小节开头印的调号（行首、行中转调）：记下来，升降号那一段不读音。
+    # Key signature printed at the start of the measure (line start or mid-line modulation): exclude its accidental span from note reading.
     key = key_signature(clean if clean is not None and clean.shape == image.shape else image, list(staff.lines), staff.spacing, bars[0], bars[-1], bass)
     if start is None and key is not None and key[0] == opening:
-        # 行首模板没对上，开头那个调号却在，它左边又认得出谱号：也是行首，粗体的 T、A、B 会被读成 1、8。
-        # 谱号比调号还靠右的不是行首：背景线条粘着音符也会像谱号。
+        # System-header template missed, yet the opening key signature and a clef to its left are present: still a system start where bold T/A/B letters can be misread as 1/8.
+        # Ignore a clef detected to the right of the key signature (background lines touching notes can mimic a clef).
         clef = _header_end_of(record, clean if clean is not None and clean.shape == image.shape else image)
         start = clef if clef is not None and clef <= key[1] else None
     if key is None and clean is not None and opening is not None:
-        # 清洗图上没认出调号（多帧合成时升号的竖笔偶尔对不齐）：一半以上的原图认出开头那个调号，就是行首重印的调号。
-        # 别的调号不这样补：小节线后面紧挨着的八分音符（竖的符干加符尾）在几帧原图里会像个降号。
+        # Cleaned image missed the key signature (sharp vertical strokes occasionally misalign during multi-frame averaging): accept the opening key if >50% of raw frames detect it.
+        # Do not recover other keys this way, as an eighth note flush against the barline (stem + flag) can mimic a flat in raw frames.
         found = [key_signature(frame, list(staff.lines), staff.spacing, bars[0], bars[-1], bass) for frame in images]
         same = [item for item in found if item is not None and item[0] == opening]
         if len(same) * 2 > len(images):
             key = max(same, key=lambda item: item[1])
     elif key is not None and clean is not None and abs(key[0]) == 1 and key[0] != opening and len(images) >= 3:
-        # 清洗图上认出只有一个升降号的别的调号：一半以上的原图也认出它才算。小节线后面紧挨着的八分音符在清洗图上也会像个降号。
-        # 两个以上的不这样查：原图上调号常被光标、高亮压住，真的转调多半帧认不出。
+        # Single-accidental key change detected on the cleaned image: require >50% confirmation in raw frames (barline-adjacent eighth notes can also look like a flat on the cleaned image).
+        # Skip this veto for >=2 accidentals, where playback cursors/highlights often obscure genuine key changes in raw frames.
         found = [key_signature(frame, list(staff.lines), staff.spacing, bars[0], bars[-1], bass) for frame in images]
         if sum(item is not None and item[0] == key[0] for item in found) * 2 <= len(images):
             key = None
     if start is not None:
-        # 行首谱号那一段 TAB 上的字母（T、A、B）不是品位。调号范围不算：误认的调号会吃掉真的品位。
+        # Exclude system-header T/A/B clef letters on TAB; exclude only up to `start` (not key span) so a false-positive key cannot swallow real frets.
         groups = [group for group in groups if group.x > start]
     if key is not None and any(group.x < key[1] + _KEY_TAB_GAP * staff.spacing for group in groups):
-        # TAB 上调号底下和紧挨着的地方不会有品位：有就是小节开头的音符（符干加符尾像降号），不是调号。
+        # TAB never places fret digits directly under or flush against a key signature: presence of frets means it was an opening note (stem+flag mimicking a flat), not a key signature.
         key = None
     if key is not None:
         start = max(start or 0, key[1])
-    # 清洗图也当一帧读：只有一两帧原图时，原图上被背景盖住的音清洗图上常常是好的。
+    # Include the cleaned image as an extra frame: when only 1-2 raw frames exist, notes occluded by background in raw frames are often clean here.
     frames = images + ([clean] if clean is not None and clean.shape == image.shape else [])
     results = [read_staff_rhythm(frame, staff, bars, limit=limit, thick=thick, reach=reach) for frame in frames]
     rests = [event.x for event in results[0] if event.rest and event.duration < Fraction(1, 2)]
     groups = [group for group in groups if not any(abs(x - group.x) <= 0.5 * tab.spacing and _printed_rest(image, staff, tab, x) for x in rests)]
-    # 跳音的小点、重音记号、X 形符头按帧投票：背景里的碎块、连线的尖头只在一两帧里像个孤立的小点。重音取多数帧认出的那种。
+    # Vote staccato dots, accents, and X-noteheads across frames so transient background specks or slur tips do not trigger false positives; take the majority accent type.
     for attribute, absent in (("staccato", False), ("accent", None), ("x_head", False)):
         marked = [[(event.x, getattr(event, attribute)) for event in found if getattr(event, attribute)] for found in results]
         for found in results:
             for event in found:
                 near = [next((value for x, value in frame if abs(x - event.x) < 0.5 * staff.spacing), None) for frame in marked]
                 seen = [value for value in near if value]
-                # X 有时整个音都没认出来：没认出这个音的帧不投票。
+                # X-noteheads are sometimes missed entirely: exclude frames that did not detect a note at this x from voting.
                 voters = len(results) if attribute != "x_head" else sum(any(abs(other.x - event.x) < 0.5 * staff.spacing and not other.rest for other in frame) for frame in results)
                 setattr(event, attribute, Counter(seen).most_common(1)[0][0] if len(seen) * 2 > voters else absent)
-    # 和弦有几个符头：只让把这个音读成同样时值的帧投票，别的帧在这儿认出的是符尾、背景。一样多时取少的。
+    # Chord notehead count: vote only among frames that assigned the same duration (other frames may have picked up flags or background); tie-break toward fewer heads.
     counts = [
         Counter(other.heads for frame in results for other in frame if other.duration == event.duration and abs(other.x - event.x) < 0.5 * staff.spacing)
         for found in results for event in found
@@ -697,19 +696,18 @@ def _read_measure(
     ceiling = staff.bottom + 0.6 * staff.spacing
     arrows = _vote_bends([bends(frame, tab, bank, (bars[0], bars[-1]), ceiling) for frame in frames], tab.spacing)
     out = []
-    direct: dict[int, int] = {}  # 每种读法有几处 TAB 上的音直接认出了符头
+    direct: dict[int, int] = {}  # Number of TAB onsets directly matched to a detected staff notehead per reading
     for votes, events in _distinct(results, lambda found: tuple((e.duration, e.rest) for e in found), positions=lambda found: [e.x for e in found]):
         if meter is not None and span is not None:
             events = [event for event in events if not span[0] - margin <= event.x <= span[1] + margin]
             if any(event.x > span[1] for event in events) and not any(x < span[0] for x in [event.x for event in events if not event.rest] + [group.x for group in groups]):
-                # 拍号印在所有的音、休止前面：左边没有音，那儿的“休止”是谱号、降号。拍号后面什么都没有的是行尾的提示拍号，不管。
+                # Time signature precedes all notes/rests: any "rests" to its left are clefs/accidentals (leave cautionary end-of-line signatures with nothing after them alone).
                 events = [event for event in events if event.x > span[1]]
         if start is not None:
-            # 行首的谱号、调号那一段：升降号常被认成休止符。
+            # Drop false rests misread from line-start clefs and key-signature accidentals.
             events = [event for event in events if event.x > start]
         for tip, _amount in arrows:
-            # 推弦在五线谱上画成推到的音：被推的音右边一个小符头（常带还原号、升号），正对着 TAB 上的箭头。
-            # 从被推的音到箭头尖右边一点，这一段认出来的"休止符"是它们。
+            # Bends are notated on the staff as a small target notehead (often with an accidental) right of the bent note aligned with the TAB arrow; drop any "rests" read in that span.
             bent = max((event.x for event in events if not event.rest and event.x < tip), default=None)
             if bent is not None:
                 events = [event for event in events if not (event.rest and bent < event.x <= tip + 0.5 * staff.spacing)]
@@ -733,7 +731,7 @@ def _read_measure(
         measure.bends = [(x, amount, tab.spacing) for x, amount in arrows]
         direct[id(measure)] = sum(any(not event.rest and abs(event.x - group.x) <= 0.5 * tab.spacing for event in events) for group in groups)
         out.append((votes, measure))
-    # 闷音的 X 在选中的那种读法里没量出高度时，用别的读法量到的。
+    # If a dead-note X lacked a measured staff_y in one candidate reading, borrow it from another reading at the same x.
     for _votes, measure in out:
         for note in measure.notes:
             if note.staff_y is None and note.x is not None and note.frets and all(fret.dead for fret in note.frets):
@@ -745,7 +743,7 @@ def _read_measure(
                 ]
                 if same:
                     note.staff_y, note.altered = same[0].staff_y, same[0].altered
-    # 票数一样多时先用认出符头多的那种（靠 TAB 位置补出来的音不知道符杠连着谁）；还一样就信参考帧。
+    # On equal votes, prefer readings with more directly detected noteheads (TAB-filled notes lack beam connectivity); ties keep the reference frame first.
     out.sort(key=lambda item: -direct[id(item[1])])
     return out
 
@@ -757,9 +755,9 @@ def _attacks(
     trusted: list[tuple[float, str]] | None = None,
     kinds: tuple[str, ...] = ("slap", "pop", "palm"),
 ) -> None:
-    """拍弦、勾弦：TAB 上方正对着音的 S / P，一半以上的帧都看到才算（背景里的碎块只在一两帧里像个字母）；
-    清洗图（逐像素投票合成的）上看到的直接算：原帧里 P 常和叠在下面的 "H"、弧线粘成一块认不出。
-    击弦、勾弦弧线上的 "H"、"P" 印在两个音中间，离音 0.5 个线距以上，不算。"""
+    """Assign slap/pop/palm-mute markers (S/P letters directly above a TAB note) when detected in >50% of frames (filtering transient background noise)
+    or on the pixel-voted cleaned image (where raw frames often merge P with an underlying H or arc).
+    Hammer/pull H/P labels sit midway between notes (>=0.5 Sp away) and are excluded by the 0.35 Sp tolerance."""
     if not letters:
         return
     for note in notes:
@@ -778,12 +776,13 @@ def _attacks(
 
 
 def _staff_letters(measures: list[ScoreMeasure], loaded: list[_LoadedMeasure]) -> None:
-    """拍弦、勾弦的 S / P 印在五线谱上方（不在 TAB 上方）的谱。整首一起看才定，不然小节号、和弦名里像 S、P 的字会混进来：
+    """Detect slap/pop S/P letters printed above the standard staff (instead of above TAB). Decided globally across the whole song
+    to avoid false positives from measure numbers or chord symbols:
 
-    每格一半以上的帧都看到的字母，按横坐标配上最近的音；S、P 各有 4 个以上，字高一样（差 12% 以内），
-    而且字母和音的左右错位是同一个数（字母常比符头偏右一点，同一首里每个都偏一样多，差 0.2 个线距以内）的占八成以上，
-    才算这首的拍勾弦印在这里。击勾弦弧线上的 "P" 印在两个音中间，错位对不上，不算。
-    上头被小节图上沿切了一点的（高音上面的字母）不参加定整首，定下来以后剩六成半以上高的也收。
+    Collect letters seen in >50% of frames per bar and pair each to its nearest note. Accept this layout only when both S and P
+    occur >=4 times with consistent glyph height (within 12%) and consistent horizontal offset relative to noteheads (within 0.2 Sp
+    for >=80% of matches). Pull-off "P" labels on slurs sit midway between notes and fail the offset check.
+    Top-clipped letters (above high notes) do not vote on global layout, but are included afterward if >=65% of the median height survives.
     """
     found: list[tuple[ScoreNote, str, float, float]] = []
     cut: list[tuple[ScoreNote, str, float, float]] = []
@@ -814,7 +813,7 @@ def _staff_letters(measures: list[ScoreMeasure], loaded: list[_LoadedMeasure]) -
 
 
 def _tempo_changes(measures: list[ScoreMeasure], loaded: list[_LoadedMeasure], tempo: int | None) -> None:
-    """中途印的 "♩ = 数字"：一半以上的帧读出同一个数、和前面的速度不一样，就提醒一句（谱里只写开头的速度）。"""
+    """Flag mid-song "♩ = BPM" tempo markings confirmed by >50% of frames when they differ from the active tempo (export only writes the opening tempo)."""
     from video2score.marks import read_tempo
 
     for index, (measure, item) in enumerate(zip(measures, loaded)):
@@ -831,7 +830,7 @@ def _tempo_changes(measures: list[ScoreMeasure], loaded: list[_LoadedMeasure], t
 
 
 def _vote_bends(readings: list[list[tuple[float, float]]], spacing: float) -> list[tuple[float, float]]:
-    """推弦箭头按位置投票：一半以上的帧在 0.6 个线距以内看到才算，幅度取最多的读法。"""
+    """Cluster bend arrows across frames by horizontal position: keep clusters seen in >50% of frames within 0.6 Sp and take the modal bend amount."""
     pooled = sorted((x, amount) for frame in readings for x, amount in frame)
     clusters: list[list[tuple[float, float]]] = []
     for item in pooled:
@@ -848,14 +847,14 @@ def _vote_bends(readings: list[list[tuple[float, float]]], spacing: float) -> li
 
 
 def _vibrato_notes(notes: list[ScoreNote], waves: list[list[tuple[float, float]]], spacing: float) -> None:
-    """揉弦：波浪线左端正对着的那个音（左右 0.8 个线距以内），一半以上的帧都看到才算。
-    波浪线底下的延音（括号音，常在下一小节）也算揉弦：GP 在延音上照样写揉弦。"""
+    """Assign vibrato to the note directly beneath the left end of a wavy line (within +/-0.8 Sp) when seen in >50% of frames.
+    Tied continuations (parenthesized notes, often in the next bar) under the wavy line also receive vibrato, matching GP."""
     if not waves:
         return
     for note in notes:
         if note.rest or not (note.frets or note.tie_from_previous):
             continue
-        # 延音在 TAB 上常不写数字：按符头的位置看。
+        # Tied continuations often omit TAB digits: fall back to staff notehead x.
         x = note.frets[0].x if note.frets else note.x
 
         def under(left: float, right: float) -> bool:
@@ -867,7 +866,7 @@ def _vibrato_notes(notes: list[ScoreNote], waves: list[list[tuple[float, float]]
 
 
 def _fermata_notes(notes: list[ScoreNote], holds: list[list[float]], spacing: float, trusted: list[float] | None = None) -> None:
-    """延长记号归横坐标最近的那个音（1.5 个线距以内），一半以上的帧或清洗图上看到才算。"""
+    """Assign fermatas confirmed by >50% of frames or the cleaned image to the horizontally nearest sounding note (within 1.5 Sp)."""
     candidates = [x for frame in holds for x in frame]
     for x in candidates:
         seen = sum(any(abs(other - x) <= 0.6 * spacing for other in frame) for frame in holds)
@@ -880,7 +879,7 @@ def _fermata_notes(notes: list[ScoreNote], holds: list[list[float]], spacing: fl
 
 
 def _content_starts(loaded: list[_LoadedMeasure]) -> list[int | None]:
-    """每一格里行首那一段（谱号、调号）结束的列：用最前面几格切出的行首模板去对（和排版时认行首小节一样），对不上是 None。"""
+    """Find the right edge of the system header (clef + key signature) in each cell by matching the template extracted from the opening cells (None if not a system start)."""
     from video2score.header import content_start, extract_header
 
     usable = [(item.record, item.clean if item.clean is not None else item.images[0]) for item in loaded if item.images]
@@ -899,14 +898,14 @@ def _content_starts(loaded: list[_LoadedMeasure]) -> list[int | None]:
         except (IndexError, ValueError):
             starts.append(None)
     if starts and starts[0] is None and sum(start is not None for start in starts) == 1:
-        # 只有切出行首那一段的那一格自己对得上，又不是第一格：切出来的不是谱头，是小节开头的音。
+        # Only the single cell from which the template was extracted matched (and it is not cell 0): not a real system header, just opening notes.
         starts = [None] * len(starts)
     return [start if start is not None else _sticky_clef(item) for start, item in zip(starts, loaded)]
 
 
 def _sticky_clef(item: _LoadedMeasure) -> int | None:
-    """行首的谱头固定盖在画面左边时，翻页后第一小节从它底下露出来：格子里头还有一条连着五线谱和 TAB 的竖线，后面跟着谱号。
-    返回谱号结束的列。左边线本身就是这条竖线的是普通的行首，不归这里管。"""
+    """Handle sticky left-edge system headers where the first bar after a scroll/page turn emerges from underneath:
+    an interior vertical line connects staff and TAB followed by a clef. Returns the column past the clef (ordinary system starts where the left barline itself is that vertical line are ignored)."""
     from video2score.header import _clef_end
 
     image, staff, tab = item.clean if item.clean is not None else (item.images[0] if item.images else None), item.staff, item.tab
@@ -917,13 +916,13 @@ def _sticky_clef(item: _LoadedMeasure) -> int | None:
     band = (255 - image[int(staff.top) : int(tab.bottom), x0 : left + int(4 * staff.spacing)]) >= 110
     whole = np.flatnonzero(band.mean(axis=0) >= 0.97) if band.size else np.array([], int)
     end = _clef_end(image, list(staff.lines), staff.spacing, x0 + int(whole[-1]), right) if whole.size else None
-    # 谱号右边还有两个点；后面的音，中心离谱号总有大半个线距。更近的是被谱头盖得只剩一条边的数字。
+    # Account for the two bass-clef dots right of the clef; real notes sit >0.5 Sp further right, while closer ink is a partially occluded digit.
     return end + int(round(0.8 * staff.spacing)) if end is not None else None
 
 
 def _cut_merged(loaded: list[_LoadedMeasure]) -> list[_LoadedMeasure]:
-    """截图时一格里混进了后一小节（那条小节线在五线谱上被画面里的东西挡住了，只在 TAB 上看得见）：
-    这一格比一般的小节宽得多、TAB 中间有一条贯穿所有弦线的竖线、后一格正好是下一个号，就只留竖线左边那段。"""
+    """Split cells that accidentally swallowed the following measure during cropping (the barline was occluded on the staff and visible only on TAB):
+    if a cell is much wider than typical, contains a full-height vertical line across TAB, and the next cell has measure number + 1, trim to the left of that bar."""
     widths = [item.record["bars"][-1] - item.record["bars"][0] for item in loaded]
     if not widths:
         return loaded
@@ -951,7 +950,7 @@ def _cut_merged(loaded: list[_LoadedMeasure]) -> list[_LoadedMeasure]:
 
 
 def _inner_bar(image: np.ndarray, tab, left: int, right: int) -> int | None:
-    """TAB 第一弦到最后一弦之间、九成以上的行都有墨的细竖线（不挨着两边的小节线）。"""
+    """Locate a thin interior vertical line spanning >=90% of rows from the top to bottom TAB string (away from outer barlines)."""
     y0, y1 = int(round(tab.top)), int(round(tab.bottom))
     margin = int(3 * tab.spacing)
     ink = image[y0 : y1 + 1] < 128
@@ -970,7 +969,7 @@ def _inner_bar(image: np.ndarray, tab, left: int, right: int) -> int | None:
 
 
 def _header_end_of(record: dict, image: np.ndarray) -> int | None:
-    """行首小节里谱号、调号结束的列（没有谱号是 None）。"""
+    """Return the ending column of clef + key signature in a system-opening cell, or None if no clef is detected."""
     from video2score.header import _header_end
 
     try:
@@ -980,10 +979,10 @@ def _header_end_of(record: dict, image: np.ndarray) -> int | None:
 
 
 def _distinct(results: list, key, positions=None) -> list[tuple[int, object]]:
-    """不同的读法和票数，按第一次出现的先后（参考帧最前）。
+    """Group distinct readings with vote counts in first-appearance order (reference frame first).
 
-    给了 positions（每种读法里各个音的横坐标）时，同一种读法的几帧里挑各音位置离中位数最近的那帧当代表：
-    时值序列一样、却有一帧把别处的墨认成了音、漏掉了真的那个，不能因为它是参考帧就用它。"""
+    When `positions` (per-event x-coordinates) is provided, pick the member closest to the per-event median x as the
+    representative so a corrupted reference frame with the same duration tuple cannot be chosen solely for being frame 0."""
     keys = [key(result) for result in results]
     out = []
     for index, value in enumerate(keys):
@@ -1001,9 +1000,9 @@ def _distinct(results: list, key, positions=None) -> list[tuple[int, object]]:
 
 
 def _notes_from_heads(measures: list[ScoreMeasure], marks: Marks) -> None:
-    """五线谱上有音、TAB 上没读出数字、又接不上前一个音（占位休止）：按符头在五线谱上的高度推出音高，
-    放在同一小节里前后最近那个音所在的弦上（品位 0~24 才用）；整小节时值对得上拍号时才补，对不上的多半是多认的符头。
-    前一个音是推弦的：这是推上去以后延着的音（GP 在 TAB 上不写数字，五线谱上画推到的音高），接成推弦那个音的延音。"""
+    """Fill placeholder rests (staff notehead with no TAB digit that could not tie from the previous note) by inferring pitch from staff_y
+    and placing it on the nearest neighboring note's string within frets 0-24, only when the measure's total duration already matches its meter
+    (overfull bars usually indicate false-positive noteheads). If preceded by a bent note, link it as a tied continuation of that bend (GP omits the TAB digit and draws the bent pitch on the staff)."""
     keys = _measure_keys(measures, marks.key or 0)
     filled: list[ScoreNote] = []
     previous_sounding: dict[int, ScoreNote | None] = {}
@@ -1048,7 +1047,7 @@ def _notes_from_heads(measures: list[ScoreMeasure], marks: Marks) -> None:
                 and prior.staff_y is not None
                 and abs(prior.staff_y - note.staff_y) < 0.3
             ):
-                # 五线谱上看到了延音弧线、和前一个音一样高：是前一个音的延音（前一个音自己可能也是刚按符头补的）。
+                # Staff tie arc visible at the same height as the preceding note (which may itself have just been filled): link as a tie.
                 note.rest, note.placeholder = False, False
                 note.frets = [
                     replace(fret, paren=True, slide=None, slide_next=False, slide_in=None, slide_x=None, arc=None, arc_next=False, slur_next=False, legato=False)
@@ -1062,10 +1061,10 @@ def _notes_from_heads(measures: list[ScoreMeasure], marks: Marks) -> None:
             near = [measure.notes[other].frets[0].string for other in order if other != index and measure.notes[other].frets and not measure.notes[other].rest]
             candidates = ([near[0]] if near else []) + [string for string in range(strings, 0, -1) if not near or string != near[0]]
             if not near and neighbours:
-                # 整小节就这一个音：挑离前后小节的把位最近的弦。
+                # Sole note in the measure: choose the string whose fret sits closest to the surrounding bars' hand position.
                 hand = float(np.median([item.fret for item in neighbours]))
                 candidates.sort(key=lambda string: abs((_fret_from_head(note.staff_y, string, tuning, fifths, bass) or 99) - hand))
-            # 前后小节里弹过同一个音高的，照用它的弦和品。
+            # If the exact same pitch was played in adjacent measures, prefer its string and fret.
             pitch = None
             for string in range(1, strings + 1):
                 fret = _fret_from_head(note.staff_y, string, tuning, fifths, bass)
@@ -1087,7 +1086,7 @@ def _notes_from_heads(measures: list[ScoreMeasure], marks: Marks) -> None:
     _link_filled(measures, filled)
 
 
-# 调号右端到 TAB 上第一个品位至少隔这么多个线距（第一个音的符头在调号后面）。
+# Minimum horizontal gap (in staff spaces) between the right edge of a key signature and the first TAB fret digit.
 _KEY_TAB_GAP = 1.0
 
 

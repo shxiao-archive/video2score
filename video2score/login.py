@@ -1,4 +1,4 @@
-"""哔哩哔哩扫码登录。Cookie 只写在 COOKIE_PATH（仓库根目录或 video2score/data/config 里的 bilibili_cookie.txt），不打印。"""
+"""Bilibili QR-code login. Cookies are written only to COOKIE_PATH (`bilibili_cookie.txt` in repo root or `video2score/data/config`) and never printed."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ _POLL = (
 
 
 def login_qr() -> tuple[bytes, str]:
-    """登录二维码（PNG 数据）和 qrcode_key；不写文件，界面直接显示。"""
+    """Generate a login QR code (PNG bytes) and `qrcode_key` in memory for direct UI display."""
     import io
 
     import qrcode
@@ -40,12 +40,12 @@ def login_qr() -> tuple[bytes, str]:
     return buffer.getvalue(), str(data["qrcode_key"])
 
 
-# poll_once 的结果。
+# Possible outcomes returned by poll_once.
 WAITING, SCANNED, LOGGED_IN, EXPIRED = "waiting", "scanned", "logged_in", "expired"
 
 
 def poll_once(qrcode_key: str) -> str:
-    """问一次扫码状态；手机确认了就把 Cookie 写入 COOKIE_PATH，返回 LOGGED_IN。"""
+    """Poll QR scan status once; once confirmed on mobile, writes the cookie to COOKIE_PATH and returns LOGGED_IN."""
     from curl_cffi import requests
 
     session = requests.Session(impersonate="chrome124")
@@ -59,7 +59,7 @@ def poll_once(qrcode_key: str) -> str:
             raise RuntimeError("登录成功但没有 SESSDATA，请重新扫码。")
         COOKIE_PATH.parent.mkdir(parents=True, exist_ok=True)
         COOKIE_PATH.touch()
-        _restrict(COOKIE_PATH)  # 先收紧再写内容：中间没有别人能读到的空档
+        _restrict(COOKIE_PATH)  # Tighten permissions before writing content so there is no window where other users can read it
         COOKIE_PATH.write_text(cookie + "\n", encoding="utf-8")
         return LOGGED_IN
     if code == 86038:
@@ -68,30 +68,30 @@ def poll_once(qrcode_key: str) -> str:
 
 
 def _restrict(path: Path) -> None:
-    """登录信息只给本人读（默认同一台电脑的别的用户也能读）。"""
+    """Restrict cookie file readability to the current user (default permissions may allow other local users to read it)."""
     if os.name != "nt":
         os.chmod(path, 0o600)
         return
-    # Windows 上 chmod 不改访问权限（ACL），文件照样继承文件夹的，要用 icacls。
+    # On Windows, chmod does not modify ACLs and files inherit parent permissions, so use icacls.
     try:
         user = f"{os.environ['USERDOMAIN']}\\{os.environ['USERNAME']}"
         subprocess.run(
             ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:F"],
             check=True, capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW,
         )
-    except (KeyError, OSError, subprocess.SubprocessError) as exc:  # 收不紧也不能让登录失败
+    except (KeyError, OSError, subprocess.SubprocessError) as exc:  # Permission hardening failure should not break login
         log.warning("登录信息文件的权限没收紧：%r", exc)
 
 
 def logged_in() -> bool:
     try:
         return "SESSDATA" in COOKIE_PATH.read_text(encoding="utf-8")
-    except OSError:  # 没登录过，或者是这台电脑的别的用户登录的（读不了）
+    except OSError:  # Not logged in, or cookie owned by another OS user (unreadable)
         return False
 
 
 def logout() -> None:
-    """退出登录：删掉保存的 Cookie。"""
+    """Log out by deleting the saved cookie file."""
     COOKIE_PATH.unlink(missing_ok=True)
 
 

@@ -1,6 +1,6 @@
-"""按小节重新排版：统一线距，首尾相接排成行，行宽不足时略拉伸，再分页写成 PDF。
+"""Re-typeset scores measure by measure: normalize staff spacing, pack end-to-end into rows, slightly stretch short rows to justify, and paginate into a PDF.
 
-每行开头放行首（谱号、调号），行首上方印这一行第一小节的号。
+Each row starts with a system header (clef, key signature), with the first measure number of that row printed above it.
 """
 
 from __future__ import annotations
@@ -17,17 +17,17 @@ import numpy as np
 from video2score.clean import CleanMeasure
 from video2score.header import Header
 
-# 纵向 A4，按 200 dpi 出图。
+# Portrait A4 at 200 dpi.
 DPI = 200
 PAGE_W = 1654
 PAGE_H = 2339
 MARGIN_X = 110
 MARGIN_Y = 120
-# 排版后的线距（像素）。200 dpi 下约 1.7 mm，接近印刷谱的常用线距。
+# Target staff spacing after layout (pixels): ~1.7 mm at 200 dpi, close to standard printed scores.
 SPACING = 13.0
-# 行宽差多少以内拉伸补齐。再多就保持参差，免得音符被拉变形。
+# Maximum horizontal stretch factor to justify a row; beyond this, leave it ragged to avoid distorting notes.
 _MAX_STRETCH = 1.18
-# 行与行之间的空白（线距倍数）。
+# Vertical gap between rows (in staff spaces).
 _ROW_GAP = 1.2
 
 
@@ -38,10 +38,10 @@ class _Placed:
 
 
 def scale_measure(measure: CleanMeasure, start: int | None = None, stretch_left: bool = True) -> _Placed:
-    """缩放到统一线距，并把上下没有墨迹的空白裁掉（谱线所在的区域总是保留）。
+    """Scale to uniform staff spacing and trim empty vertical margins (always keeping the staff-line span).
 
-    start：左边从哪一列开始（小节自带的行首切掉以后）；没给就从左边小节线开始。
-    stretch_left 为假时连左边的小节线也不要（紧跟在行首后面的小节）。
+    start: left column to start from (after trimming an embedded system header); defaults to the left barline.
+    When stretch_left is False, also drop the left barline (for a measure immediately following a system header).
     """
     factor = SPACING / measure.spacing
     size = (
@@ -56,7 +56,7 @@ def scale_measure(measure: CleanMeasure, start: int | None = None, stretch_left:
     bottom = int(max(rows[-1] + 1, staff_bottom + 1)) if rows.size else int(staff_bottom + 1)
     top = max(0, top - 2)
     bottom = min(image.shape[0], bottom + 2)
-    # 小节线两侧留的边距排版时要叠掉，这里按左右小节线裁齐。
+    # Outer margins outside the barlines overlap during layout; crop cleanly to the left and right barlines.
     left = int(round((start if start is not None else measure.left_bar) * factor))
     if start is None and not stretch_left:
         left += max(2, int(round(0.2 * SPACING)))
@@ -86,10 +86,10 @@ def layout_rows(
     numbers: list[int | None] | None = None,
     opening: Header | None = None,
 ) -> list[np.ndarray]:
-    """把小节排成一行一行的图。相邻小节共用一条小节线。
+    """Pack measures into row images, sharing barlines between adjacent measures.
 
-    header：每行开头放的谱号、调号；starts：每小节自带行首时内容开始的列（排版时切掉自带的那段）；
-    numbers：每小节的号，印在每行开头；opening：只放在第一行最前面的一段（乐器名、调弦字母）。
+    header: clef/key header placed at the start of every row; starts: content start column when a measure has an embedded header to trim;
+    numbers: measure numbers printed at the start of each row; opening: prefix placed only at the very start of row 1 (instrument name, tuning letters).
     """
     starts = starts or [None] * len(measures)
     numbers = numbers or [None] * len(measures)
@@ -129,7 +129,7 @@ def layout_rows(
 
 
 def _with_number(row: np.ndarray, number: int | None, x: int) -> np.ndarray:
-    """行首上方印小节号（行图上面加一条空白来放）。"""
+    """Print the measure number above the row start (adding a top whitespace band to hold it)."""
     band = int(round(1.6 * SPACING))
     canvas = np.full((row.shape[0] + band, row.shape[1]), 255, np.uint8)
     canvas[band:] = row
@@ -158,7 +158,7 @@ def _number_font():
 
 
 def _join_row(row: list[_Placed]) -> np.ndarray:
-    """按谱线对齐拼成一行。取更黑的像素，接缝处的小节线合成一条。"""
+    """Concatenate items into one row aligned by staff lines, taking the darker pixel so adjoining barlines merge into one."""
     above = max(item.staff_top for item in row)
     below = max(item.image.shape[0] - item.staff_top for item in row)
     total = sum(item.image.shape[1] for item in row) - (len(row) - 1)
@@ -174,7 +174,7 @@ def _join_row(row: list[_Placed]) -> np.ndarray:
 
 
 def paginate(rows: list[np.ndarray]) -> list[np.ndarray]:
-    """把行依次排进 A4 页面。"""
+    """Pack rows sequentially onto A4 pages."""
     pages: list[np.ndarray] = []
     page = _blank_page()
     y = MARGIN_Y
@@ -197,7 +197,7 @@ def _blank_page() -> np.ndarray:
 
 
 def write_pdf(path: Path, pages: list[np.ndarray], title: str | None = None, artist: str = "", credit: str = "") -> None:
-    """每页嵌一张灰度 PNG，铺满 A4。首页左上写曲名、原唱；页脚右边写页码，左边写出处（credit：视频作者和链接，链接可点）。"""
+    """Embed one grayscale PNG per page filling A4. Top-left of page 1 shows title and artist; footer shows page number on the right and clickable credit/source on the left."""
     import pymupdf
 
     width_pt = PAGE_W * 72.0 / DPI
@@ -229,7 +229,7 @@ def write_pdf(path: Path, pages: list[np.ndarray], title: str | None = None, art
 
 
 def _runs(text: str) -> list[tuple[str, str]]:
-    """按字体分段：西文用 Helvetica，中日文用 PyMuPDF 自带的简体中文字体（它的西文字母是全角宽，不能混用）。"""
+    """Split text into font runs: Helvetica for Latin, PyMuPDF's built-in Simplified Chinese font for CJK (its Latin glyphs are full-width and cannot be mixed)."""
 
     return [(name, "".join(group)) for name, group in groupby(text, key=lambda char: "helv" if ord(char) < 0x100 else "china-s")]
 
@@ -248,7 +248,7 @@ def _write_line(page, origin: tuple[float, float], text: str, size: float, color
 
 
 def _write_credit(page, text: str, origin: tuple[float, float]) -> None:
-    """页脚左边的出处；里面的网址加上链接。"""
+    """Draw the bottom-left source credit and attach clickable URI links to any embedded URLs."""
     import pymupdf
 
     size = 7

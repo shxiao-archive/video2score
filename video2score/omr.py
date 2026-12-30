@@ -1,4 +1,4 @@
-"""五线谱交给 Audiveris 或 oemer。这一轮还没接进 run，留给下一轮接到小节库上。"""
+"""Dispatch standard-notation scores to Audiveris or oemer. Not yet wired into `run`; reserved for integration with the measure library."""
 
 from __future__ import annotations
 
@@ -118,7 +118,7 @@ def _run_oemer(job_dir: Path, pdf_path: Path) -> list[Path]:
 
 
 def _render_pages(pdf_path: Path, pages_dir: Path) -> list[Path]:
-    """每页渲染成 200 dpi 的 PNG，交给只吃单张图的 oemer。"""
+    """Render each page to a 200 dpi PNG for oemer, which only accepts single images."""
     import pymupdf
 
     pages_dir.mkdir(parents=True, exist_ok=True)

@@ -1,4 +1,4 @@
-"""从视频里按固定间隔取帧，并在帧里找出谱面所在的区域。"""
+"""Sample frames from a video at fixed intervals and locate the score region within each frame."""
 
 from __future__ import annotations
 
@@ -20,10 +20,10 @@ class Frame:
 
 
 def _grab(capture: cv2.VideoCapture, fps: float, expected: int) -> int | None:
-    """往后走一帧，返回它的帧号；没有了返回 None。
+    """Advance one frame and return its frame index, or None at EOF.
 
-    帧号按时间戳折算。固定帧率时就是数出来的第几帧（差 1 帧以内是取整，照数的算）；手机、录屏的可变帧率视频，
-    数出来的帧号除以平均帧率不是真的时间。有的格式没有时间戳（一直是 0），照数的算。"""
+    Frame index is derived from the timestamp. For constant-frame-rate video this matches the sequential count (within 1 frame rounding, keep the count);
+    for variable-frame-rate phone/screen recordings, dividing frame count by average FPS gives the wrong time. Formats without timestamps (always 0) fall back to the sequential count."""
     if not capture.grab():
         return None
     stamp = int(round(capture.get(cv2.CAP_PROP_POS_MSEC) / 1000.0 * fps))
@@ -37,7 +37,7 @@ def iter_frames(
     start_sec: float = 0.0,
     end_sec: float | None = None,
 ) -> Iterator[Frame]:
-    """按间隔读帧。跳过的帧只 grab 不解码成图，省一半时间。"""
+    """Yield frames at fixed intervals, only calling grab() without decoding skipped frames to cut decoding time in half."""
     capture = cv2.VideoCapture(str(video_path))
     if not capture.isOpened():
         raise RuntimeError(f"无法打开视频：{video_path}")
@@ -65,11 +65,11 @@ def iter_frames(
 
 
 def frames_between(video_path: Path, first: int, stop: int) -> Iterator[Frame]:
-    """第 first 到 stop-1 帧逐帧读（先跳到 first，不从头 grab）。"""
+    """Yield every frame from `first` to `stop - 1` (seeking to `first` instead of grabbing from frame 0)."""
     capture = cv2.VideoCapture(str(video_path))
     fps = float(capture.get(cv2.CAP_PROP_FPS) or 0) or 10.0
     try:
-        # OpenCV 跳到关键帧后按帧数往前数，可变帧率时会数过头：过了就往前多跳一些再来。
+        # OpenCV seeks to a keyframe and counts frames forward, which can overshoot on VFR video; back up further if we overshoot.
         target = first
         for _ in range(6):
             capture.set(cv2.CAP_PROP_POS_FRAMES, target)
@@ -89,9 +89,9 @@ def frames_between(video_path: Path, first: int, stop: int) -> Iterator[Frame]:
 
 
 def inverted(frame: Frame) -> Frame:
-    """黑底白字的谱面反转成白底黑字，后面的检测、去色、排版都按浅底深字来。
+    """Invert dark-background/white-ink scores into black-on-white so downstream detection, color removal, and layout work uniformly.
 
-    反转不改变色差（最亮通道减最暗通道），彩色高亮照样被当作纸。
+    Inversion preserves chroma spread (max channel minus min channel), so colored highlights are still treated as paper.
     """
     return Frame(frame.index, frame.seconds, 255 - frame.rgb)
 
@@ -111,10 +111,10 @@ def score_box(
     ratios: tuple[float | None, float | None, float | None, float | None] = (None, None, None, None),
     page: bool = False,
 ) -> tuple[int, int, int, int] | None:
-    """谱面在帧里的方框 (x0, y0, x1, y1)。给了比例就按比例，否则按谱线找。找不到返回 None。
+    """Return the score bounding box (x0, y0, x1, y1) in the frame, using manual `ratios` if given or locating staves otherwise. Returns None if not found.
 
-    page：事先看过是整页视图（survey）。这时只要有包住谱线的白纸就框白纸，不再要求四周是深色界面
-    （打谱软件窗口的角上有图标、按钮，不一定暗）。
+    page: already identified as page view by survey; accept any white sheet enclosing staves without requiring dark UI chrome at the corners
+    (notation-software corners may contain bright icons or buttons).
     """
     height, width = rgb.shape[:2]
     if any(value is not None for value in ratios):
@@ -137,7 +137,7 @@ def score_box(
 
 
 def page_box(rgb: np.ndarray) -> tuple[int, int, int, int] | None:
-    """包住谱线、左右不贯通画面的白纸（打谱软件的整页视图）。没有返回 None。"""
+    """Detect a white page enclosing staves that does not span the full frame width (page view in notation software). Returns None if absent."""
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     systems = legacy_systems(gray)
     return _white_page_box(gray, systems, chrome=False) if systems else None
@@ -146,7 +146,7 @@ def page_box(rgb: np.ndarray) -> tuple[int, int, int, int] | None:
 def _best_cluster(
     systems: list[tuple[float, float, float, int]],
 ) -> list[tuple[float, float, float, int]]:
-    """把挨在一起的谱表收成一条谱带，取线数最多的那条。"""
+    """Group vertically adjacent staves into scrolling bands and return the cluster with the most lines."""
     ordered = sorted(systems, key=lambda item: item[0])
     clusters: list[list[tuple[float, float, float, int]]] = [[ordered[0]]]
     for system in ordered[1:]:
@@ -156,8 +156,8 @@ def _best_cluster(
         height = max(1.0, prev_bottom - prev_top)
         limit = max(height * 1.8, prev_spacing * 7.0)
         if _prev_count == 5 and system[2] >= 1.15 * prev_spacing:
-            # 五线谱下面线距更大的一组是它的 TAB：有的横向滚动谱把 TAB 放得很远（9~11 个线距），
-            # 和 staff._system_groups 配对的上限一样放宽，不然谱面框只框住五线谱。
+            # A wider-spaced group below a 5-line staff is its paired TAB: some horizontal scrolling scores place TAB far below (9-11 staff spaces);
+            # match the relaxed pairing limit in staff._system_groups so the crop includes both staves.
             limit = max(height * 2.2, prev_spacing * 12.0)
         if gap <= limit:
             clusters[-1].append(system)
@@ -172,7 +172,7 @@ def _best_cluster(
     return max(clusters, key=rank)
 
 
-# 半透明谱带的框最多留到谱线上方几个线距：小节图上沿（6 个）再加另截的速度条（4 个，measures.ABOVE_EXTRA）。
+# Maximum height (in staff spaces) to keep above a translucent score band: measure crop top margin (6) plus extra tempo strip (4, measures.ABOVE_EXTRA).
 _PANEL_ABOVE = 10.0
 
 
@@ -180,20 +180,20 @@ def _band_box(
     gray: np.ndarray,
     cluster: list[tuple[float, float, float, int]],
 ) -> tuple[int, int, int, int]:
-    """上方多留一截，把加线、小节号和演奏记号包进来。走到深色画面就停。
-    半透明的谱带透着后面的画面，不够白：找得到谱带的上沿时留到上沿（最多 _PANEL_ABOVE 个线距），找不到的只留两个线距。"""
+    """Extend above the staff to capture ledger lines, measure numbers, and markings, stopping at dark video content.
+    For translucent bands over video backgrounds, extend up to the detected panel top edge (capped at _PANEL_ABOVE staff spaces), or keep 2 staff spaces if no edge is found."""
     height, width = gray.shape
     top = min(item[0] for item in cluster)
     bottom = max(item[1] for item in cluster)
     spacing = cluster[0][2]
     top_pad = max(8, int(round(spacing * 2.0)))
     extra = max(top_pad, int(round(spacing * 7.0)))
-    # 只有一行谱（纯 TAB）时符干、符杠、符尾都挂在谱下面，最远到 TAB 下 3.5 个线距左右。
+    # For single-staff TAB-only scores, stems, beams, and flags hang below the TAB down to ~3.5 staff spaces.
     below = 4.0 if len(cluster) == 1 else 1.15
     bottom_pad = max(8, int(round(cluster[-1][2] * below)))
     y0 = max(0, int(top - top_pad))
     limit = max(0, int(top - extra))
-    # 房子记号的横线只是一道细线，越过去还是同样的白纸：停在线下面，会把线上方的速度切掉。
+    # Volta bracket lines are thin horizontal rules with identical white paper above them; stopping there would clip tempo markings above.
     thin = max(4, int(round(spacing * 0.3)))
     while y0 > limit:
         if float(np.median(gray[y0 - 1])) >= 190:
@@ -204,7 +204,7 @@ def _band_box(
             break
         y0 = max(limit, y0 - 1 - thin)
     if y0 > limit:
-        # 上沿在留的范围以外的也要找：看得到上沿，才知道上面这一截还在谱带里。紧挨着 y0 的边就是上面停下来的地方，不用再找。
+        # Also search above the capped range: seeing the panel's top edge confirms the region below is still inside the band; skip right next to y0 where the scan already stopped.
         first = max(0, int(top - 1.5 * _PANEL_ABOVE * spacing))
         edges = np.flatnonzero(level_steps(gray[first : max(first, y0 - thin)], thin))
         if edges.size:
@@ -219,12 +219,11 @@ def _white_page_box(
     chrome: bool = True,
     full_width: bool = False,
 ) -> tuple[int, int, int, int] | None:
-    """深色界面里、包住谱线的白纸。满幅亮底或小亮斑不算。
+    """Find a white sheet enclosing staves against dark UI chrome, ignoring full-frame bright backgrounds or small bright patches.
 
-    chrome=False（整页视图）：不查四周是不是深色界面；白纸可以碰到画面上下沿（翻页、滚动时一张纸只露出一截）、
-    一侧粘上界面上浅色的滚动条（框的左右两边不够白的列由 _trim_white_page 去掉），
-    上下叠着露出两张纸时框住两张（中间的灰缝由 measures._band_edges 挡在小节外面）。
-    full_width（survey 已经按谱行认定是整页）：纸可以左右都贴着画面边（软件窗口里只有页面），上下照样修掉界面栏。
+    chrome=False (page view): skip the dark-chrome corner check; allow the sheet to touch top/bottom frame edges (partially visible page while scrolling/flipping)
+    or merge with a light scrollbar on one side (trimmed by _trim_white_page), and include two vertically stacked pages when visible (the gray gap between them is excluded by measures._band_edges).
+    full_width (survey confirmed page view from systems): allow the page to touch both left and right frame edges while still trimming top/bottom UI bars.
     """
     if chrome and not _dark_chrome(gray):
         return None
@@ -244,7 +243,7 @@ def _white_page_box(
             continue
         if chrome and (x <= 8 or y <= 8 or x + box_w >= width - 8 or y + box_h >= height - 8):
             continue
-        # 整页视图：纸的一侧可能和界面上浅色的滚动条连成一片（修边以后再查左右边沿），但不会左右都贯通（那是横贯画面的谱带）。
+        # Page view: one edge may touch a light UI scrollbar (re-checked after trimming), but spanning both left and right edges indicates a full-width scrolling band.
         if not chrome and not full_width and x <= 8 and x + box_w >= width - 8:
             continue
         count = sum(
@@ -266,7 +265,7 @@ def _white_page_box(
         best = (min(box[0] for box in stacked), min(box[1] for box in stacked), max(box[2] for box in stacked), max(box[3] for box in stacked))
     trimmed = _trim_white_page(gray, best, systems)
     if not chrome and not full_width and (trimmed[0] <= 8 or trimmed[2] >= width - 8):
-        # 修掉两边不够白的列以后还碰着画面左右沿：是贴着画面边上的白底（谱带旁边的白色竖栏），不是软件界面里的一张纸。
+        # Still touching a horizontal frame edge after trimming non-white columns: this is a flush-edge white panel (e.g. side strip next to a band), not a page in UI chrome.
         return None
     return trimmed
 
@@ -276,7 +275,7 @@ def _trim_white_page(
     box: tuple[int, int, int, int],
     systems: list[tuple[float, float, float, int]],
 ) -> tuple[int, int, int, int]:
-    """白纸框的外沿会粘上标题栏和时间轴，把两端不够白的行去掉；左右粘上的水印、按钮，把两边不够白的列去掉。"""
+    """Trim non-white rows (title bars, timelines) from top/bottom and non-white columns (watermarks, buttons) from left/right of the page box."""
     x0, y0, x1, y1 = box
     if y1 - y0 < 16:
         return box

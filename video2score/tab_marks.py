@@ -1,6 +1,7 @@
-"""TAB 上品位以外的记号：滑音斜线、击勾弦和延音弧线、颤音、推弦、贝斯击勾 H/P 字母、跳音点、反复记号。
+"""Non-fret TAB markings: slide slashes, hammer-on/pull-off and tie arcs, vibrato, bends,
+bass slap/pop and H/P letters, staccato dots, and repeat/ending signs.
 
-由 tab 再导出。
+Re-exported from `tab`.
 """
 
 from __future__ import annotations
@@ -14,8 +15,11 @@ from video2score.tab_segment import _read_glyph, _single_stroke, _slash_directio
 
 
 def _flat_slash(image: np.ndarray, staff: TabStaff, string: int, x0: int, x1: int) -> str | None:
-    """x0~x1 这一段里贴着弦线的一道平缓斜线："/" 或 "\\"，没有是 None。
-    弦线上下 0.6 个线距内（弦线那几行除外）的墨横跨了大半段，每列墨的平均高度随横坐标一路升或一路降。"""
+    """Detect a flat slide slash hugging a string line across `[x0, x1)`: returns "/" or "\\", or None.
+
+    Requires ink within +/-0.6 spacings of the string line (excluding the string rows) to span most
+    of the interval with column mean y rising or falling monotonically along x.
+    """
     spacing = staff.spacing
     y = staff.lines[string - 1]
     if x1 - x0 < 0.7 * spacing:
@@ -26,9 +30,10 @@ def _flat_slash(image: np.ndarray, staff: TabStaff, string: int, x0: int, x1: in
     window = ink[top:bottom, x0:x1]
     line = int(round(y)) - top
     near = np.arange(max(0, line - reach), min(window.shape[0], line + reach + 1))
-    # 斜线很平，挨着弦线的那一段和弦线叠在一起被去掉了：剩下的盖住一半以上的列就行。按每列墨的平均高度量斜不斜。
-    # 弦距小、品位隔得远时斜线从头到尾只比弦线高低两三个像素，上面那样去会一起去掉：再只去掉大半列都有墨的那几行（弦线本身）
-    # 看一次，这时要从头盖到尾、起伏够 0.2 个线距（弦线自己的残段起伏不到 0.12）。
+    # Very flat slashes merge with the string line in the middle and lose that section when the band is masked out,
+    # so covering >=50% of columns suffices. When spacing is small and frets are far apart, the whole slash stays within
+    # 2–3 px of the string line and gets wiped out by `near`: retry masking only rows inked in >=60% of columns (the
+    # string itself), requiring 80% coverage, higher linearity, and >=0.2 spacing total rise (string stubs stay <0.12).
     for rows, cover, straight, rise in ((near, 0.5, 0.8, 0.0), (near[window[near].mean(axis=1) >= 0.6], 0.8, 0.9, 0.2)):
         rest = window.copy()
         rest[rows] = False
@@ -46,8 +51,8 @@ def _flat_slash(image: np.ndarray, staff: TabStaff, string: int, x0: int, x1: in
 
 
 def _between_slide(image: np.ndarray, staff: TabStaff, first: FretNote, second: FretNote) -> None:
-    """同一根弦上相邻两个音之间整段是一道很平的斜线（几乎贴着弦线，找字块时和弦线一起被抹掉）：两音之间的滑音。
-    是不是连奏滑音（"sl."、弧线）后面另看。"""
+    """Detect a very flat slide slash spanning the gap between two adjacent notes on the same string
+    (nearly flush with the string line so glyph extraction erased it); legato ("sl." / arc) is checked later."""
     slash = _flat_slash(image, staff, first.string, first.right + 2, second.left - 2)
     if slash is None:
         return
@@ -58,9 +63,12 @@ def _between_slide(image: np.ndarray, staff: TabStaff, first: FretNote, second: 
 
 
 def drop_ghost_slides(clean: np.ndarray, staff: TabStaff, notes: list[FretNote], bars: tuple[int, int]) -> None:
-    """各帧投票投出来的滑音，清洗图（逐像素投票、去过背景）上同一段空着的去掉：背景插画的线条、压在谱上的歌词
-    在每一帧里都像一道斜线，清洗以后不剩墨，或者只剩淡淡的灰。弦线那几行不算墨。
-    很平的真斜线也会跟着弦线一起被洗掉：上方印着 "sl." 的留着。"""
+    """Drop multi-frame voted slides where the same span is blank on the cleaned (background-removed) image.
+
+    Background illustration strokes or overlaid lyrics can mimic a slash across raw frames but vanish
+    or fade after cleaning (string-line rows excluded). Very flat real slides may also be washed out
+    with the string line, so keep slides that have "sl." printed above them.
+    """
     spacing = staff.spacing
     letters = ((255 - clean) >= 110).astype(np.uint8)
     ink = clean < 100
@@ -72,7 +80,7 @@ def drop_ghost_slides(clean: np.ndarray, staff: TabStaff, notes: list[FretNote],
     def empty(note: FretNote, x0: float, x1: float) -> bool:
         y = staff.lines[note.string - 1]
         window = ink[max(0, int(y - 0.6 * spacing)) : int(y + 0.6 * spacing) + 1, max(0, int(x0)) : max(0, int(x1))]
-        # 两个数字挨得紧，中间只剩一条窄缝：斜线本来就没几个像素露在弦线外面，按缝宽算。
+        # When two digits sit close together, only a narrow gap remains with few slash pixels outside the string line; scale by gap width.
         return window.size > 0 and int(window.sum()) < 0.3 * min(spacing, window.shape[1])
 
     for note in notes:
@@ -88,7 +96,8 @@ def drop_ghost_slides(clean: np.ndarray, staff: TabStaff, notes: list[FretNote],
 
 
 def _exit_slide(image: np.ndarray, staff: TabStaff, note: FretNote, right_bar: int) -> None:
-    """最后一个音右边到小节线之间是一道斜线：伸向下一小节的连奏滑音；外侧那条带里还有一道细墨从这个音附近一直伸到小节线，再写连线。"""
+    """Detect a slash from the last note to the right barline (legato slide into the next measure);
+    if a thin arc also spans from near the note to the barline in the outer band, mark `slur_next`."""
     spacing = staff.spacing
     y = staff.lines[note.string - 1]
     slash = _flat_slash(image, staff, note.string, note.right + 2, right_bar - 2)
@@ -99,14 +108,14 @@ def _exit_slide(image: np.ndarray, staff: TabStaff, note: FretNote, right_bar: i
     note.slide = slash
     note.slide_x = (note.right + right_bar) / 2.0
     note.legato = True
-    # 外侧的弧线：弦线上方或下方 0.6~1.5 个线距的带里，一道细墨从音附近一直伸到小节线跟前。
+    # Outer arc: a thin stroke spanning from near the note to the barline in the 0.6–1.5 spacing band above or below the string.
     for side in (-1, 1):
         b0 = max(0, int(y - 1.5 * spacing if side < 0 else y + 0.6 * spacing))
         b1 = min(image.shape[0], int(y - 0.6 * spacing if side < 0 else y + 1.5 * spacing))
         band = ink[b0:b1, note.left : right_bar - 1].astype(np.uint8)
         if band.size == 0:
             continue
-        # 带里可能有别的弦线（音在第 4 弦时上方那条带里就是第 3 弦）：整块都在弦线那几行上的只是弦线，不是弧线。
+        # The band may include an adjacent string (e.g. string 3 lies in the upper band of string 4); ignore components confined to string rows.
         line_rows = {int(round(other)) - b0 + offset for other in staff.lines for offset in range(-reach, reach + 1)}
         count, labels, stats, _centroids = cv2.connectedComponentsWithStats(band, connectivity=8)
         for index in range(1, count):
@@ -119,8 +128,8 @@ def _exit_slide(image: np.ndarray, staff: TabStaff, note: FretNote, right_bar: i
 
 
 def _lone_slash(glyph: _Glyph, region: np.ndarray, bank: Bank, typical: float) -> str | None:
-    """离数字稍远、自成一组的斜线（一笔、和数字差不多高、认不成有把握的数字）。
-    斜线穿过弦线的地方留着一整行弦线，看是不是一笔时先去掉这种通栏的行。"""
+    """Classify a standalone slash separated from digits (single stroke, roughly digit height, not a confident digit).
+    Strip full-width string-line rows before checking single-stroke topology."""
     if not 0.4 * typical <= glyph.height <= 1.2 * typical or glyph.width > 1.3 * typical:
         return None
     keep = glyph.mask.sum(axis=1) < 0.8 * glyph.width
@@ -134,7 +143,7 @@ def _lone_slash(glyph: _Glyph, region: np.ndarray, bank: Bank, typical: float) -
 
 
 def _attach_slashes(notes: list[FretNote], lone: list[tuple[_Glyph, str]], typical: float) -> None:
-    """自成一组的斜线挂到同一根弦上紧挨着的音：在音右边是滑出，在音左边是滑入，两边都挨着是两音之间的滑音。"""
+    """Attach standalone slashes to adjacent notes on the same string: right of a note -> slide-out, left -> slide-in, between two -> between-note slide."""
     reach = 1.2 * typical
     for glyph, slash in lone:
         before = max((note for note in notes if 0 <= glyph.x0 - note.right <= reach), key=lambda note: note.right, default=None)
@@ -148,11 +157,11 @@ def _attach_slashes(notes: list[FretNote], lone: list[tuple[_Glyph, str]], typic
 
 
 def mark_arcs(image: np.ndarray, staff: TabStaff, notes: list[FretNote], bars: tuple[int, int] | None = None) -> None:
-    """数字上方或下方分开画的细弧线（击弦、勾弦）：弧线底下盖住的同一根弦上的几个音，每个都连到下一个。
+    """Detect separate thin arcs above or below digits (hammer-on / pull-off) and link covered same-string notes sequentially.
 
-    在离弦线 0.55~1.5 个线距的那一条带里（先抹掉弦线）找细墨块：一个线距以上宽、不到一个线距高、墨很稀，
-    而且是弯的（上方的弧中间高、两头低，下方的反过来）。一道弧线常跨三个音（装饰音、击弦、勾弦连着）。
-    两音之间已经有滑音的不算（滑音也常带弧线）。
+    Searches the 0.55–1.5 spacing band above/below each string (after erasing string lines) for wide,
+    low, sparse curved strokes (>=1 spacing wide, <1 spacing tall, arching away from the string).
+    An arc often spans 3 notes (grace note + H + P). Notes already linked by a slide get `slur_next`.
     """
     spacing = staff.spacing
     ink = ((255 - image) >= 110).astype(np.uint8)
@@ -164,14 +173,14 @@ def mark_arcs(image: np.ndarray, staff: TabStaff, notes: list[FretNote], bars: t
         row = int(round(line))
         band[max(0, row - reach) : row + reach + 1] = 1
     left, right = bars if bars is not None else (0, ink.shape[1])
-    # 弦线只有一两行粗，带子宽一些。弧线最弯的那一截贴着弦线、又平又长，跟着抹会断成两半：整行大半没墨的不是弦线，不抹。
-    # 紧贴弦线上下的那一行除外：弦线糊开的影子也只有一截。
+    # String lines are only 1–2 rows thick while `band` is wider; a flat arc apex grazing the band would be split if erased indiscriminately.
+    # Only erase rows densely inked across the measure (plus their immediate 1 px anti-aliased neighbors).
     strings = long_runs & band
     solid = strings[:, left:right].mean(axis=1) >= 0.35
     strings[np.convolve(solid, (1, 1, 1), "same") == 0] = 0
     cleaned = cv2.subtract(ink, strings)
-    # 弧线最低处常压在下一根弦线上，抹线后断成两半：上下都有墨、中间只隔着弦线那几行的地方竖着接回去。
-    # 只补弦线那几行：别处补的话，弧线两头会和底下的数字接成一块。
+    # An arc's apex often crosses the adjacent string line and breaks in two after erasure: vertically close gaps strictly inside string bands
+    # (closing outside string bands would fuse arc tips with the digits beneath).
     cleaned |= cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 2 * reach + 3))) & band
     for string in range(1, staff.strings + 1):
         row = sorted((note for note in notes if note.string == string), key=lambda note: note.x)
@@ -186,8 +195,8 @@ def mark_arcs(image: np.ndarray, staff: TabStaff, notes: list[FretNote], bars: t
             window = cleaned[y0:y1, left:right].astype(bool)
             found = sorted(_arcs(window, side, spacing, min_width=0.8))
             for first_arc, second_arc in zip(found, found[1:]):
-                # 一道长弧线最弯的那一段压着弦线，跟着弦线抹断了：断口两边都在各自最弯的地方（分开的两道弧线两头都是翘起来的），
-                # 断口夹着的两个音也连着。
+                # A long arc whose apex crossed a string line was split into two halves: both broken ends sit at each half's deepest point
+                # (unlike two separate arcs whose ends curve back toward the string), so link the pair of notes straddling the gap.
                 if second_arc[0] - first_arc[1] > 1.5 * spacing or not (_deepest(window, side, first_arc, -1) and _deepest(window, side, second_arc, 0)):
                     continue
                 centre = left + (first_arc[1] + second_arc[0]) / 2.0
@@ -198,18 +207,18 @@ def mark_arcs(image: np.ndarray, staff: TabStaff, notes: list[FretNote], bars: t
                     else:
                         gap[0].arc_next = True
             for x0, x1 in found:
-                # 弧线两头常落在数字旁边、不压着数字中心：按数字的左右边算罩没罩住。
+                # Arc ends often stop beside a digit rather than over its center; test coverage against digit left/right edges.
                 covered = [note for note in row if note.right >= left + x0 - 0.6 * spacing and note.left <= left + x1 + 0.6 * spacing]
-                # 一直伸到右边小节线的：连到下一小节同一根弦上的音（_link_arcs 跨小节往后找）。
+                # An arc extending to the right barline continues into the next measure on the same string (resolved cross-bar by `_link_arcs`).
                 if covered and x1 >= window.shape[1] - 0.5 * spacing:
                     covered.append(covered[-1])
                 for first, _second in zip(covered, covered[1:]):
-                    # 连到下一小节的滑音没有 slide_next，看 legato。
+                    # Cross-measure slides have `legato` rather than `slide_next`.
                     if first.slide_next or (first.slide and first.legato):
                         first.slur_next = True
                     else:
                         first.arc_next = True
-            # 弧线中段被截掉，或者正好压在旁边那根弦上、跟着弦线抹掉了：只剩两头各一截往中间斜过去的细笔。一道弧线最多盖四个音。
+            # Arc whose apex was clipped off or erased along an adjacent string leaves only two inward-sloping tips; allow up to 4 covered notes.
             upright = window if side > 0 else window[::-1]
             row[-1].arc_out |= bool(_arc_ends(upright, row[-1].x - left, spacing, 1))
             row[0].arc_in |= bool(_arc_ends(upright, row[0].x - left, spacing, -1))
@@ -224,7 +233,7 @@ def mark_arcs(image: np.ndarray, staff: TabStaff, notes: list[FretNote], bars: t
                             note.arc_next = True
         _slung_ties(cleaned, y, row, (left, right), spacing)
     _stem_arcs(ink, staff, notes)
-    # 两个数字挨得太紧，中间画不下斜线：弧线上方正对着这两个音中间印着 "sl."，是连奏滑音，不是击勾弦。
+    # Two tightly spaced digits leave no room for a slash: an arc with "sl." centered above them indicates a legato slide, not H/P.
     for string in range(1, staff.strings + 1):
         row = sorted((note for note in notes if note.string == string), key=lambda note: note.x)
         for first, second in zip(row, row[1:]):
@@ -232,9 +241,9 @@ def mark_arcs(image: np.ndarray, staff: TabStaff, notes: list[FretNote], bars: t
                 first.slide = "/" if second.fret > first.fret else "\\"
                 first.slide_x, first.slide_next, first.legato = (first.right + second.left) / 2.0, True, True
                 first.slur_next, first.arc_next = True, False
-    # 斜线上方 TAB 外面印着 "sl."：连奏滑音（GP 只写滑音；数字下面另画了弧线的才另写连线）。
-    # 小节最后一个音的斜线（连到下一小节的音）也看。"sl." 印在斜线中段上方，斜线长（一直伸到小节线）时离中点可能有两三个线距：
-    # 整段斜线（从这个音到同一根弦上的下一个音或小节线）上方都找。
+    # "sl." printed above the TAB over a slash marks a legato slide (Guitar Pro emits slide only; add a slur only if an arc is also drawn below).
+    # Also check the last note's cross-bar slide. "sl." sits over the slash midpoint, which on a long cross-bar slash can be 2–3 spacings away,
+    # so search the entire span from this note to the next same-string note or right barline.
     for note in notes:
         if note.slide and note.slide_x is not None:
             end = min((other.left for other in notes if other.string == note.string and other.left > note.right), default=bars[-1] if bars else note.slide_x)
@@ -243,8 +252,13 @@ def mark_arcs(image: np.ndarray, staff: TabStaff, notes: list[FretNote], bars: t
 
 
 def _slung_ties(cleaned: np.ndarray, y: float, row: list[FretNote], bars: tuple[int, int], spacing: float) -> None:
-    """延音弧线紧贴着弦线、托在两个数字之间（不从数字底下绕过去），离弦线太近，上面那条带里只剩弧底一小片。
-    只看同弦同品、挨着的两个音中间，和头尾两个音到小节线之间；弦线已经抹掉。算不算延音还要看五线谱（_link_ties）或另一头（_link_across_bars）。"""
+    """Detect tie arcs slung right below the string line between two digits (not curving underneath them),
+    where the main arc band only catches a tiny bottom sliver.
+
+    Checks adjacent same-string, same-fret note pairs and barline gaps for the first/last notes
+    (string lines already erased). Final tie confirmation relies on the standard staff (`_link_ties`)
+    or the matching end across the barline (`_link_across_bars`).
+    """
     top, bottom = int(round(y + max(2, int(round(0.1 * spacing))))) + 1, int(round(y + 0.9 * spacing))
     for first, second in zip(row, row[1:]):
         if (first.fret, first.dead, second.dead) == (second.fret, False, False) and _slung(cleaned[top:bottom, first.right + 1 : second.left], spacing) == "both":
@@ -254,7 +268,7 @@ def _slung_ties(cleaned: np.ndarray, y: float, row: list[FretNote], bars: tuple[
 
 
 def _slung(window: np.ndarray, spacing: float) -> str | None:
-    """弦线底下这一段里托着的弧线哪一头翘到弦线跟前：两头是 "both"；只有左（右）头、另一头沉下去伸到边上的是 "left"（"right"）。"""
+    """Classify which end(s) of a slung arc under a string line rise toward the string: "both", or "left"/"right" when one end dips to the boundary."""
     if window.size == 0:
         return None
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(window.astype(np.uint8), connectivity=8)
@@ -262,7 +276,7 @@ def _slung(window: np.ndarray, spacing: float) -> str | None:
         return None
     index = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_WIDTH]))
     x, _y, width, _height, area = (int(value) for value in stats[index])
-    # 弧线从一个数字边上一直拉到另一个数字（小节线）边上；数字的边、斜线占不满。
+    # A tie arc spans from one digit edge to the next digit or barline; digit edges and slashes fail to fill the span.
     if width < 6 or width < 0.6 * window.shape[1] or area > 0.25 * spacing * width:
         return None
     edge = np.array([np.flatnonzero(column)[-1] for column in (labels[:, x : x + width] == index).T if column.any()], float)
@@ -270,14 +284,15 @@ def _slung(window: np.ndarray, spacing: float) -> str | None:
     left, middle, right = edge[:quarter].mean(), edge[quarter:-quarter].mean(), edge[-quarter:].mean()
     if abs(left - right) <= 0.2 * spacing:
         return "both" if middle - (left + right) / 2.0 >= min(0.08 * spacing, 0.05 * width) else None
-    # 跨小节的只看得到半道（最弯的地方可能在另一小节，这半道几乎是直的）：沉下去的那一头伸到小节线跟前，翘起来的那一头挨着弦线。
+    # Only half of a cross-bar arc is visible (its apex may lie in the adjacent measure, making this half nearly straight):
+    # the lower end reaches the barline edge while the upper end sits right below the string line.
     side, reached = ("left", window.shape[1] - x - width) if left < right else ("right", x)
     return side if min(edge[0], edge[-1]) <= 0.3 * spacing and reached <= 0.2 * spacing else None
 
 
 def _stem_arcs(ink: np.ndarray, staff: TabStaff, notes: list[FretNote]) -> None:
-    """TAB 上方画着符干、符杠的谱，击弦、勾弦、延音的弧线画在符干顶上：一道往上拱的细弧线，两头各正对着一个音的符干。
-    弧线底下同一根弦上挨着的两个音，前一个连到后一个。"""
+    """In TAB scores with stems and beams drawn above the TAB, H/P and tie arcs sit above the stem tips:
+    an upward-curving thin arc whose ends align with two stemmed notes links consecutive notes on the same string."""
     spacing = staff.spacing
     y0, y1 = max(0, int(staff.top - 5.5 * spacing)), int(staff.top - 0.2 * spacing)
     if y1 - y0 < 2 * spacing:
@@ -287,7 +302,7 @@ def _stem_arcs(ink: np.ndarray, staff: TabStaff, notes: list[FretNote]) -> None:
     reach = max(1, int(round(0.25 * spacing)))
 
     def stemmed(x: float) -> bool:
-        """数字正上方有一根符干，下端离 TAB 第一线不到 0.6 个线距。"""
+        """True if a stem sits directly above `x` with its lower end within 0.6 spacings of the top TAB line."""
         rows = np.flatnonzero(tall[:, max(0, int(x) - reach) : int(x) + reach + 1].any(axis=1))
         return rows.size > 0 and rows[-1] >= window.shape[0] - 0.6 * spacing
 
@@ -298,7 +313,7 @@ def _stem_arcs(ink: np.ndarray, staff: TabStaff, notes: list[FretNote]) -> None:
     for index in range(1, count):
         x0, top, width, height, area = (int(value) for value in stats[index])
         x1 = x0 + width
-        # 压着连音数字时，靠数字那一头的尾巴会被盖掉一截：两头不要求一样低。
+        # When a tuplet numeral overlaps the arc, the tail on that side may be shortened; do not require equal end heights.
         if top == 0 or width < max(6, 0.5 * spacing) or not 0.15 * spacing <= height <= 2.5 * spacing or height > width:
             continue
         edge = np.array([np.flatnonzero(column)[0] for column in (labels[:, x0:x1] == index).T], float)
@@ -317,7 +332,8 @@ def _stem_arcs(ink: np.ndarray, staff: TabStaff, notes: list[FretNote]) -> None:
 
 
 def loose_exits(frames: list[np.ndarray], clean: np.ndarray | None, staff: TabStaff, notes: list[FretNote], bars: tuple[int, int]) -> None:
-    """离数字稍远、一直画到旁边那根弦上的滑出斜线（直的或弯的）：一半以上的帧看得到，清洗图上也看得到才算（背景里东西的边每帧都在，清洗后就没了）。"""
+    """Detect slide-out slashes (straight or curved) starting slightly past a digit and reaching the adjacent string;
+    require detection in over half of the raw frames and confirmation on the cleaned image (filtering persistent background edges)."""
     inks = [(255 - frame) >= 110 for frame in frames]
     for note in notes:
         if note.slide or note.arc_next or note.arc_out:
@@ -333,8 +349,11 @@ def loose_exits(frames: list[np.ndarray], clean: np.ndarray | None, staff: TabSt
 
 
 def _loose_exit(ink: np.ndarray, staff: TabStaff, note: FretNote, end: int) -> tuple[str, float] | None:
-    """从这个音的弦走到旁边那根弦，每一行都只有一小段墨、而且一路往右挪：滑出的方向和横坐标中点。
-    弧线一行有两段，符干不往右挪，休止符有折返。两头的弦外面都要空着，不然是穿过去的别的笔画。"""
+    """Check for a single-run stroke stepping monotonically right from this note's string toward an adjacent string; returns `(slash, center_x)`.
+
+    Arcs have two runs per row, stems do not move right, and rests reverse direction. Require blank rows
+    outside both strings to reject strokes passing through.
+    """
     spacing = staff.spacing
     x0, y = note.right + 2, staff.lines[note.string - 1]
     if end - x0 < 0.7 * spacing:
@@ -344,7 +363,7 @@ def _loose_exit(ink: np.ndarray, staff: TabStaff, note: FretNote, end: int) -> t
             line = int(round(y + way * part * spacing))
             return ink[line, x0:end] if 0 <= line < ink.shape[0] else np.zeros(end - x0, bool)
 
-        # 附点印在弦线上方半个线距以内，不算。
+        # Ignore augmentation dots printed within half a spacing above the string line.
         if any(row(part).any() for part in (-0.9, -0.7, 1.5, 1.7)):
             continue
         centres = []
@@ -360,15 +379,15 @@ def _loose_exit(ink: np.ndarray, staff: TabStaff, note: FretNote, end: int) -> t
 
 
 def _deepest(window: np.ndarray, side: int, arc: tuple[int, int], end: int) -> bool:
-    """这截弧线的左端（end = 0）或右端（end = -1）是不是它最弯的地方（外沿离最远处不到两行）。"""
+    """True if the left (`end=0`) or right (`end=-1`) end of an arc fragment lies at its deepest point (within 1 row of the extremum)."""
     pick = (lambda rows: -int(rows.min())) if side < 0 else (lambda rows: int(rows.max()))
     edge = [pick(rows) for rows in (np.flatnonzero(column) for column in window[:, arc[0] : arc[1]].T) if rows.size]
     return edge[end] >= max(edge) - 1
 
 
 def _cut_arc(window: np.ndarray, xa: float, xb: float, spacing: float) -> bool:
-    """被截掉中段的弧线（截图时那一块的有效范围到此为止，再往下是白的）：两个音之间只剩两截细笔，
-    一截挨着前一个音、一截挨着后一个音，都往中间斜下去，底端齐平地断在同一行（差不到 0.12 个线距）。"""
+    """Detect a mid-clipped arc (cropped by the valid frame boundary) leaving two inward-sloping tips
+    adjacent to the two notes that terminate on the same row (within 0.12 spacings)."""
     if xb - xa < 0.8 * spacing:
         return False
     lefts, rights = _arc_ends(window, xa, spacing, 1), _arc_ends(window, xb, spacing, -1)
@@ -376,7 +395,7 @@ def _cut_arc(window: np.ndarray, xa: float, xb: float, spacing: float) -> bool:
 
 
 def _arc_ends(window: np.ndarray, note_x: float, spacing: float, way: int) -> list[int]:
-    """挨着这个音、往右（way = 1）或往左（-1）斜下去的细笔，各自的底端在哪一行：弧线靠着音的那一头。"""
+    """Return the bottom row of each thin stroke near `note_x` sloping right (`way=1`) or left (`way=-1`) — the end of an arc adjacent to a note."""
     if window.shape[0] < 3:
         return []
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(window.astype(np.uint8), connectivity=8)
@@ -394,9 +413,9 @@ def _arc_ends(window: np.ndarray, note_x: float, spacing: float, way: int) -> li
 
 
 def _legato_text(ink: np.ndarray, staff: TabStaff, span: tuple[float, float]) -> bool:
-    """TAB 上方、斜线附近的 "sl."：一个细高的 l，左边挨着一个矮的 s 或右边挨着一个小点。
+    """Detect "sl." printed above the TAB near a slide slash: a tall narrow 'l' flanked by a shorter 's' on the left or a dot on the right.
 
-    H、P（击勾弦）是一整块、比 l 宽；五线谱伸下来的符干比一个线距长，都不算。
+    Rejects H/P (single wider component) and stems descending from the standard staff (taller than one spacing).
     """
     spacing = staff.spacing
     y0, y1 = max(0, int(staff.top - 2.5 * spacing)), max(0, int(staff.top - 0.3 * spacing))
@@ -406,7 +425,7 @@ def _legato_text(ink: np.ndarray, staff: TabStaff, span: tuple[float, float]) ->
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(ink[y0:y1, x0:x1], connectivity=8)
     pieces = [tuple(int(value) for value in stats[index]) for index in range(1, count) if stats[index][4] >= 2]
     for index in range(1, count):
-        # 顶着窗口上沿的是五线谱下方加线音的符头连着符干，上半截在窗口外面。
+        # Components touching the top window edge are ledger-line noteheads + stems descending from the standard staff.
         if stats[index][cv2.CC_STAT_TOP] > 0 and _joined_sl(labels == index, tuple(int(value) for value in stats[index]), spacing):
             return True
     for lx, ly, lw, lh, _area in pieces:
@@ -417,7 +436,7 @@ def _legato_text(ink: np.ndarray, staff: TabStaff, span: tuple[float, float]) ->
             if px == lx and py == ly:
                 continue
             near_bottom = abs(py + ph - bottom) <= 0.2 * spacing
-            # 斜体的 l 下脚往左探，和 s 的外框可以贴着、略微重叠。
+            # Italic 'l' extends slightly left at the bottom so its bounding box may touch or slightly overlap 's'.
             s_left = near_bottom and px < lx and -0.1 * spacing <= lx - (px + pw) <= 0.4 * spacing and 0.2 * spacing <= ph <= 0.6 * spacing
             dot_right = near_bottom and 0 <= px - (lx + lw) <= 0.4 * spacing and max(pw, ph) <= 0.25 * spacing
             if s_left or dot_right:
@@ -426,8 +445,9 @@ def _legato_text(ink: np.ndarray, staff: TabStaff, span: tuple[float, float]) ->
 
 
 def _joined_sl(mask: np.ndarray, box: tuple[int, int, int, int, int], spacing: float) -> bool:
-    """连成一块的 "sl."（谱面小、放大后 s、l、点粘在一起）：左边几列只有下半截有墨（s），右边有一道从顶到底的竖笔（l）。
-    H、P 左边那道竖笔也是从顶到底的，不算；低音谱表下方加线音的滑音斜线 "/" 也是左低右高，但没有哪一列从顶到底都有墨。"""
+    """Detect fused "sl." (on small upscaled scores where s, l, and dot merge into one blob):
+    left columns only have lower ink ('s') while the right side has a full-height vertical stroke ('l').
+    Excludes H/P (full-height stroke on the left) and bass ledger-line slide slashes '/' (no full-height column)."""
     x, y, width, height, _area = box
     if not (0.5 * spacing <= height <= 1.1 * spacing and 0.35 * spacing <= width <= 0.9 * spacing):
         return False
@@ -439,8 +459,11 @@ def _joined_sl(mask: np.ndarray, box: tuple[int, int, int, int, int], spacing: f
 
 
 def _arcs(window: np.ndarray, side: int, spacing: float, min_width: float = 1.0, along: bool = False, stroke: float = 0.25) -> list[tuple[int, int]]:
-    """带里弯的细墨块的左右范围。min_width：至少多宽（线距）。along：粗细按外沿弧长算（五线谱延音线），否则按宽算（TAB 击勾弦）。
-    stroke：平均最多多粗（线距）。"""
+    """Return `(x0, x1)` spans of thin curved ink components in `window`.
+
+    `min_width`: minimum width in spacings. `along`: measure average thickness along outer arc length
+    (for standard-staff ties) instead of horizontal width (for TAB H/P arcs). `stroke`: maximum mean thickness in spacings.
+    """
     out: list[tuple[int, int]] = []
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(window.astype(np.uint8), connectivity=8)
     for index in range(1, count):
@@ -448,29 +471,33 @@ def _arcs(window: np.ndarray, side: int, spacing: float, min_width: float = 1.0,
         if w < min_width * spacing or h > 1.0 * spacing:
             continue
         mask = labels[:, x : x + w] == index
-        # GP 的弧线是中间粗、两头尖的月牙：按外侧边缘量弯度（上方的弧看最上面一行，下方的弧看最下面一行）。
+        # Guitar Pro arcs are crescent-shaped (thick middle, tapered tips); measure curvature along the outer edge (top row above, bottom row below).
         pick = (lambda rows: rows.min()) if side < 0 else (lambda rows: rows.max())
         centres = np.array([pick(np.flatnonzero(column)) for column in mask.T if column.any()], float)
         if centres.size < 6:
             continue
-        # 细：平均粗不到 stroke（0.25）个线距。五线谱的延音线按外沿的弧长算：又短又陡的连线（两头都在加线外的符头）弧长比宽长一截，
-        # 按宽算会显得太粗。TAB 上按宽算：背景色块、锯齿杂块的外沿逐列折线长会把它们算细（按弧长约 0.18 以上）；
-        # 弧顶粘着 H、P 字母的真弧线按宽算偏粗，按弧长只有 0.13 上下，不到 0.16 也算。
+        # Thinness check: mean thickness < `stroke` (0.25) spacings. Standard-staff ties use outer arc length so short steep ties
+        # (between ledger-line noteheads) are not rejected as too thick. TAB arcs use horizontal width so jagged background blobs
+        # (arc-length thickness >= 0.18) fail, while true arcs fused at the apex with an H/P letter (~0.13 by arc length) still pass at <= 0.16.
         length = float(np.hypot(1.0, np.diff(centres)).sum() + 1.0)
         if area > stroke * spacing * (length if along else w) and (along or area > 0.16 * spacing * length):
             continue
         quarter = centres.size // 4
         ends = (centres[:quarter].mean() + centres[-quarter:].mean()) / 2.0
         middle = centres[quarter:-quarter].mean()
-        # 上方的弧（side = -1）中间更靠上（行号小），下方的反过来；至少弯 0.08 个线距。装饰音的短弧线按宽度算（宽的 5%）。
+        # Upper arcs (side = -1) have smaller y in the middle, lower arcs larger y; require >= 0.08 spacing bow (or 5% of width for short grace arcs).
         if (ends - middle) * -side >= min(0.08 * spacing, 0.05 * w):
             out.append((x, x + w))
     return out
 
 
 def legato_letters(notes: list[FretNote], letters: list[list[tuple[float, str]]], spacing: float) -> None:
-    """TAB 上方印在两个音正中间的 H（击弦）、P（勾弦）：这两个音之间有弧线。弧线常压在旁边那根弦上，自己认不全。
-    勾弦（pop）的 P 印在音的正上方，不在两个音中间。letters：每帧的 bass_attacks 结果，一半以上的帧都有才算。"""
+    """Use H (hammer-on) and P (pull-off) letters centered between two TAB notes to mark `arc_next`
+    when the arc itself is occluded by an adjacent string line.
+
+    Bass pop 'P' sits directly over a note, not between two notes. `letters` holds per-frame `bass_attacks`
+    results; require a majority of frames to confirm.
+    """
     ordered = sorted(notes, key=lambda note: note.x)
     for first, second in zip(ordered, ordered[1:]):
         if first.string != second.string or first.fret == second.fret or first.dead or second.dead or first.slide_next or first.arc_next:
@@ -482,17 +509,18 @@ def legato_letters(notes: list[FretNote], letters: list[list[tuple[float, str]]]
 
 
 def bass_attacks(image: np.ndarray, staff: TabStaff, bars: tuple[int, int] | None = None) -> list[tuple[float, str]]:
-    """TAB 上方的拍弦 "S"、勾弦 "P"（和击弦的 "H"）字母：(中心横坐标, "slap" / "pop" / "H")。
+    """Detect slap "S", pop "P" (and hammer-on "H", palm mute "P.M.") letters above the TAB: returns `(center_x, label)`.
 
-    字母正对着它那个音，一般在 TAB 第一线上方一个线距；同一处还有 "sl."、"H" 时往上叠。按字母大小（约 0.65 个线距高）
-    挑出连通块，再按竖笔分：一根贯穿的竖笔、上半截有圈是 P；两根竖笔是 H；没有竖笔、上中下都有横的弯是 S。
+    Letters sit roughly one spacing above the top TAB line (or stacked higher with "sl." / "H").
+    Classifies glyph-sized (~0.65 spacing tall) components by vertical stems: 2 stems -> H;
+    1 stem with upper loop -> P; no full stem with top/middle/bottom horizontal ink -> S.
     """
     spacing = staff.spacing
     y0 = max(0, int(staff.top - 3.5 * spacing))
     y1 = max(y0, int(staff.top - 0.2 * spacing))
     x0, x1 = (bars[0], bars[-1]) if bars else (0, image.shape[1])
     ink = (image[y0:y1, x0:x1] < 128).astype(np.uint8)
-    if ink.size == 0:  # 谱线贴着画面上沿，或框是空的：connectedComponents 遇到空图会抛异常
+    if ink.size == 0:  # Staff sits flush with the top edge or empty crop: connectedComponents throws on empty input.
         return []
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(ink, connectivity=8)
     found: list[tuple[float, str]] = []
@@ -500,7 +528,7 @@ def bass_attacks(image: np.ndarray, staff: TabStaff, bars: tuple[int, int] | Non
     boxes = [tuple(int(value) for value in stats[index, :4]) for index in range(1, count)]
     for index in range(1, count):
         x, y, w, h = boxes[index - 1]
-        # 碰到带子上沿的是从上面伸下来的（五线谱离 TAB 近时的符干、符尾、符杠），不是浮在 TAB 上方的字。
+        # Components touching the top border descend from above (stems, flags, beams when the standard staff is close), not floating TAB letters.
         if y == 0:
             continue
         if not (0.5 * spacing <= h <= 0.9 * spacing and 0.3 * spacing <= w <= 0.7 * spacing):
@@ -509,14 +537,14 @@ def bass_attacks(image: np.ndarray, staff: TabStaff, bars: tuple[int, int] | Non
         if letter == "pop" and any(
             _period(box, x + w, y + h, spacing) for box in boxes
         ):
-            # 刮弦 "P.S."：句点后面是 S。两个字母都不是勾弦、拍弦、闷音。
+            # Pick scrape "P.S.": period followed by S; neither letter is pop, slap, or palm mute.
             after = next((k for k, box in enumerate(boxes) if 0 < box[0] - x - w <= 0.8 * spacing and abs(box[1] - y) <= 0.15 * spacing and abs(box[3] - h) <= 0.15 * spacing), None)
             if after is not None:
                 ax, ay, aw, ah = boxes[after]
                 if _attack_letter(labels[ay : ay + ah, ax : ax + aw] == after + 1) == "slap":
                     scrapes.append(x0 + ax + aw / 2.0)
                     continue
-            # 闷音 "P.M."：P 后面紧跟一个句点（单独的勾弦 P 没有）。M 常伸过小节线被切掉，位置按整个字约两个线距宽估。
+            # Palm mute "P.M.": P followed immediately by a period (standalone pop P has no period). M often clips at the barline, so estimate center at +1 spacing.
             found.append((x0 + x + 1.0 * spacing, "palm"))
             continue
         if letter is not None:
@@ -525,10 +553,12 @@ def bass_attacks(image: np.ndarray, staff: TabStaff, bars: tuple[int, int] | Non
 
 
 def staff_attacks(image: np.ndarray, top: float, spacing: float, bars: tuple[int, int]) -> list[tuple[float, str, int, bool]]:
-    """五线谱上方（谱表第一线 top 以上）单独一个的 "S"、"P" 字母：(中心横坐标, "slap" / "pop", 字高, 上头是不是被图的上沿切了)。
+    """Detect standalone "S" and "P" letters above the standard staff (above top line `top`):
+    returns `(center_x, "slap" | "pop", height, clipped_at_top)`.
 
-    这一带还有小节号、和弦名、段落字、指法、连音数字，单看一个字分不清（小节号的 5 就像 S）：
-    是不是拍弦、勾弦由 _staff_letters 按整首定。旁边 0.3 个字高以内还有别的字（"sl."、"P.M."、和弦名、两位数）的不算。
+    This region also holds measure numbers, chord symbols, rehearsal marks, fingerings, and tuplet
+    numerals (measure number '5' looks like 'S'); piece-level filtering in `_staff_letters` decides
+    whether they are slap/pop marks. Rejects letters with another glyph within 0.3 heights ("sl.", "P.M.", chords, multi-digit numbers).
     """
     bottom = int(top - 0.1 * spacing)
     if bottom < spacing:
@@ -545,7 +575,7 @@ def staff_attacks(image: np.ndarray, top: float, spacing: float, bars: tuple[int
         letter = _attack_letter(labels[y : y + h, x : x + w] == index)
         if letter not in ("slap", "pop"):
             continue
-        # 自己框里的碎块（S 上头被图的上沿切断时剩的钩尖）不算旁边的字。
+        # Ignore fragments enclosed inside this letter's own bounding box (e.g. a detached hook tip when the top of 'S' is clipped by the image top edge).
         if any(
             other != index and not (x <= ox and ox + ow <= x + w and y <= oy and oy + oh <= y + h) and max(ox - x - w, x - ox - ow) <= 0.3 * h and min(oy + oh, y + h) > max(oy, y) and 0.08 * h <= oh <= 2 * h and ow <= 2 * h and ow * oh >= 4
             for other, (ox, oy, ow, oh) in enumerate(boxes, start=1)
@@ -557,7 +587,7 @@ def staff_attacks(image: np.ndarray, top: float, spacing: float, bars: tuple[int
 
 def _attack_letter(mask: np.ndarray) -> str | None:
     height, width = mask.shape
-    # 竖笔是一整段连着的（S 右边那一列上下两截加起来也有那么长，但中间断开）。
+    # A vertical stem must be one contiguous run (the right column of 'S' has comparable total ink split into upper/lower segments).
     columns = np.array([_longest_run(mask[:, column]) >= 0.75 * height for column in range(width)])
     stems = 0
     previous = False
@@ -568,39 +598,39 @@ def _attack_letter(mask: np.ndarray) -> str | None:
     if stems >= 2:
         return "H"
     if stems == 1:
-        # P：竖笔右边只有上半截有墨（圈），下半截空着。
+        # 'P': only the upper half right of the stem has ink (the loop); lower half is empty.
         stem = int(np.flatnonzero(columns)[-1])
         right = mask[:, stem + 1 :]
         if right.size == 0:
             return None
-        # 下截从 3/4 高处算起（有的字体圈的底边落到六成高）；最下面是衬线（至少两行、约 15% 高），不算。字小时至少留一行。
+        # Check lower region starting at 3/4 height (some fonts drop the loop to 60% height) while excluding the bottom serif (>=2 rows, ~15% height); keep >=1 row on tiny glyphs.
         low = int(0.75 * height)
         upper, lower = right[: height // 2].sum(), right[low : max(low + 1, height - max(2, round(0.15 * height)))].sum()
-        # 圈要往下伸到三分之一高以下："full" 里的 f 只在顶上勾一下。离竖笔一列以外才算（竖笔上半截常粗一列）。
+        # Loop must reach below 35% height ('f' in "full" only hooks at the very top), measured >=1 column past the stem (upper stem can be 1 px wider).
         rows = np.flatnonzero(right[:low, 1:].any(axis=1))
         return "pop" if upper > 0 and lower <= 0.15 * upper and rows.size and rows[-1] >= 0.35 * height else None
-    # S：上、中、下三段都有墨，左上和右下各有一笔（反过来的 Z 字形走向）。
+    # 'S': ink present in top, middle, and bottom thirds, with strokes in upper-left and lower-right.
     thirds = [mask[int(i * height / 3) : int((i + 1) * height / 3)].any() for i in range(3)]
     if not all(thirds):
         return None
     left_top = mask[: height // 3, : width // 2].sum()
     right_bottom = mask[2 * height // 3 :, width // 2 :].sum()
     middle = mask[height // 3 : 2 * height // 3]
-    # 中段从左上斜到右下：中段的墨大致在中间。
+    # Middle section slopes from top-left to bottom-right with ink near the center.
     return "slap" if left_top > 0 and right_bottom > 0 and middle.sum() > 0 else None
 
 
 def vibratos(image: np.ndarray, staff: TabStaff, bars: tuple[int, int] | None = None) -> list[tuple[float, float]]:
-    """TAB 上方的揉弦波浪线（GP 画在揉弦那个音的正上方，往右延伸）：(左端, 右端) 横坐标。
+    """Detect vibrato wavy lines above the TAB (drawn by Guitar Pro above the vibrato note extending right): returns `(x0, x1)` spans.
 
-    扁（不到 0.6 个线距高）、长（1.5 个线距以上）的一块，上沿一起一伏、至少三个峰。
+    Matches flat (<0.6 spacings tall), long (>=1.5 spacings wide) components whose top profile oscillates through at least 3 peaks.
     """
     spacing = staff.spacing
     y0 = max(0, int(staff.top - 3.5 * spacing))
     y1 = max(y0, int(staff.top - 0.2 * spacing))
     x0, x1 = (bars[0], bars[-1]) if bars else (0, image.shape[1])
     ink = (image[y0:y1, x0:x1] < 128).astype(np.uint8)
-    if ink.size == 0:  # 谱线贴着画面上沿，或框是空的：connectedComponents 遇到空图会抛异常
+    if ink.size == 0:  # Staff sits flush with the top edge or empty crop: connectedComponents throws on empty input.
         return []
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(ink, connectivity=8)
     found: list[tuple[float, float]] = []
@@ -610,7 +640,7 @@ def vibratos(image: np.ndarray, staff: TabStaff, bars: tuple[int, int] | None = 
             continue
         mask = labels[y : y + h, x : x + w] == index
         tops = np.where(mask.any(axis=0), mask.argmax(axis=0), h)
-        # 峰和峰之间要真的落下去（落差四成高以上）：微微倾斜的符杠上沿也会一段段碰到最上面一行。
+        # Require real valleys (>=40% of height) between peaks so slightly slanted beams whose top row touches y=0 periodically do not trigger.
         peaks = 0
         dropped = True
         for value in tops:
@@ -625,13 +655,13 @@ def vibratos(image: np.ndarray, staff: TabStaff, bars: tuple[int, int] | None = 
 
 
 def staccato_dots(image: np.ndarray, staff: TabStaff, bars: tuple[int, int] | None = None) -> list[float]:
-    """纯 TAB 上的跳音：数字正上方、TAB 第一线上方 0.4~2 个线距处一个孤立的实心小圆点。返回圆点中心的横坐标。"""
+    """Detect staccato dots on TAB-only scores: isolated solid dots 0.4–2.0 spacings above the top TAB line; returns center x-coordinates."""
     spacing = staff.spacing
     y0 = max(0, int(staff.top - 2.0 * spacing))
     y1 = max(y0, int(staff.top - 0.3 * spacing))
     x0, x1 = (bars[0], bars[-1]) if bars else (0, image.shape[1])
     ink = (image[y0:y1, x0:x1] < 128).astype(np.uint8)
-    if ink.size == 0:  # 谱线贴着画面上沿，或框是空的：connectedComponents 遇到空图会抛异常
+    if ink.size == 0:  # Staff sits flush with the top edge or empty crop: connectedComponents throws on empty input.
         return []
     count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(ink, connectivity=8)
     letters = [tuple(int(value) for value in stats[index, :4]) for index in range(1, count) if stats[index, 3] >= 0.5 * spacing]
@@ -640,10 +670,10 @@ def staccato_dots(image: np.ndarray, staff: TabStaff, bars: tuple[int, int] | No
         x, y, w, h, area = (int(value) for value in stats[index])
         if y == 0 or y + h >= ink.shape[0]:
             continue
-        # 字母后面的句点（"P.M."、"sl."）不是跳音。
+        # Periods after letters ("P.M.", "sl.") are not staccato dots.
         if any(_period((x, y, w, h), lx + lw, ly + lh, spacing) for lx, ly, lw, lh in letters):
             continue
-        # 圆点：宽高差不多（0.12~0.4 个线距），填得满。
+        # Solid roughly circular dot (0.12–0.4 spacings wide/tall).
         if not (0.12 * spacing <= w <= 0.4 * spacing and 0.12 * spacing <= h <= 0.4 * spacing and 0.6 <= w / h <= 1.6):
             continue
         if area < 0.55 * w * h:
@@ -654,11 +684,13 @@ def staccato_dots(image: np.ndarray, staff: TabStaff, bars: tuple[int, int] | No
 
 
 def repeat_signs(image: np.ndarray, staves: list[tuple[tuple[float, ...], float]], bars: tuple[int, ...]) -> tuple[bool, bool]:
-    """小节两头的反复记号：(左边是正向反复线, 右边是反向反复线)。staves 是 (谱线 y, 线距)，五线谱、TAB 各一组。
+    """Detect repeat barlines at both ends of a measure: returns `(left_forward_repeat, right_backward_repeat)`.
 
-    反复线是粗细两道竖线加两个实心圆点，圆点在线间、上下对称地夹着谱表中线，和小节线隔不到 2.5 个线距
-    （五线谱在第 2、3 间，四线 TAB 在第 1、3 间）。每组谱线上都找到这样一对点才算，跳音、附点只有一个点。
-    有的软件 TAB 上的点和五线谱上隔得一样近，正好压着第 2、3 弦：五线谱上已经有一对时，TAB 上的点压着线也算。
+    `staves` is a list of `(line_ys, spacing)` pairs (standard staff and TAB). A repeat sign has a
+    thick/thin barline plus two solid dots straddling the staff center within 2.5 spacings of the
+    barline (spaces 2 & 3 on standard staff; spaces 1 & 3 on 4-line TAB), and must appear on every
+    staff (staccato and augmentation dots are single dots). Some renderers use standard-staff dot
+    spacing on TAB so the dots land directly on strings 2 & 3; allow on-line dots on subsequent staves.
     """
     left = right = bool(staves)
     for index, (lines, spacing) in enumerate(staves):
@@ -668,9 +700,11 @@ def repeat_signs(image: np.ndarray, staves: list[tuple[tuple[float, ...], float]
 
 
 def ending_bracket(image: np.ndarray, top: float, spacing: float, bars: tuple[int, ...]) -> bool:
-    """五线谱上方有没有房子记号（“1.”“2.”，反复时各走各的结尾）：一道横线从头一个音那儿盖过大半个小节，左端往下折一截竖笔。
-    top 是最上面那条谱线的 y。连音括号短得多、中间断开写数字；延音弧线是弯的。
-    shortcut: 只报有没有，不认第几遍、不写进 MusicXML 和 GP；要支持时再认数字。"""
+    """Detect volta / ending brackets ("1.", "2.") above the standard staff: a long horizontal line spanning
+    most of the measure with a downward vertical hook on its left end (`top` is the top staff line y).
+    Tuplet brackets are much shorter and broken by a numeral; ties/slurs are curved.
+    Shortcut: only reports presence; does not OCR the ending number or emit volta markup to MusicXML/GP yet.
+    """
     y1 = int(top - 1.5 * spacing)
     region = (image[: max(0, y1), max(0, bars[0]) : bars[-1]] < 128).astype(np.uint8)
     width = bars[-1] - bars[0]
@@ -697,11 +731,11 @@ def _dot_pair(image: np.ndarray, lines: tuple[float, ...], spacing: float, x0: f
     if ink.size == 0:
         return False
     whole = ink.copy()
-    for y in lines:  # 抹掉谱线，线间的圆点才是单独一块
+    for y in lines:  # Erase staff lines so dots sitting in spaces become isolated components.
         row = int(round(y)) - top
         ink[max(0, row - 1) : row + 2] = 0
         if on_line and 2 <= row < ink.shape[0] - 2:
-            # 上面或下面紧挨着有墨的那几列是压着线的圆点，线不抹。
+            # Columns inked immediately above or below belong to a dot centered on the line; keep those line pixels.
             columns = (whole[row - 2] | whole[row + 2]).astype(bool)
             ink[row - 1 : row + 2, columns] = whole[row - 1 : row + 2, columns]
     count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(ink, connectivity=8)
@@ -724,22 +758,24 @@ def _dot_pair(image: np.ndarray, lines: tuple[float, ...], spacing: float, x0: f
 def bends(
     image: np.ndarray, staff: TabStaff, bank: Bank, bars: tuple[int, int] | None = None, ceiling: float | None = None
 ) -> list[tuple[float, float]]:
-    """TAB 上方的推弦箭头：(箭头尖的横坐标, 推多少半音)。
+    """Detect bend arrows above the TAB: returns `(tip_x, semitones)`.
 
-    ceiling：上面五线谱的下沿（不往上找过它）。五线谱和 TAB 挨得近时（整页视图），压在五线谱最下面那条线上的实心符头
-    顶上尖、往下变宽，像个箭头。
+    `ceiling`: bottom y of the standard staff above (never search above it; when the standard staff
+    sits close to the TAB in page view, a solid notehead on the bottom line tapers upward like an arrow).
 
-    GP 从音的右边画一道往上弯的线，顶上一个实心箭头，箭头上面标推几个全音（¼、½、¾、full）。弯线常跨过小节线，
-    箭头落在下一小节里，所以这里只找箭头和标注，归到哪个音由 tabscore 按位置往前找。
-    箭头：一块往上越来越窄的实心三角（顶上一两像素宽，往下半个线距内宽到 0.25 个线距以上）。
-    标注：箭头上方 1.5 个线距以内的两个小数字（分子、分母）；没有数字的是 full。MusicXML 的 bend-alter 是半音数，等于全音数的两倍。
+    Guitar Pro draws an upward curve from a note's right edge topped by a solid triangular arrowhead
+    and a whole-step label (1/4, 1/2, 3/4, full). The curve often crosses a barline so the arrow lands
+    in the next measure; this function locates arrows and labels, and `tabscore` links them back to notes.
+    Arrowhead: solid triangle widening from <=3 px at the tip to >=0.25 spacings within half a spacing.
+    Label: two small digits (numerator/denominator) within 1.5 spacings above the tip, or "full" (2.0 semitones).
+    MusicXML `bend-alter` is measured in semitones (2x whole steps).
     """
     spacing = staff.spacing
     y0 = max(0, int(staff.top - 4.0 * spacing), int(np.ceil(ceiling)) if ceiling is not None else 0)
     y1 = max(y0, int(staff.top - 0.2 * spacing))
     x0, x1 = (bars[0], bars[-1]) if bars else (0, image.shape[1])
     ink = (image[y0:y1, x0:x1] < 128).astype(np.uint8)
-    if ink.size == 0:  # 谱线贴着画面上沿，或框是空的：connectedComponents 遇到空图会抛异常
+    if ink.size == 0:  # Staff sits flush with the top edge or empty crop: connectedComponents throws on empty input.
         return []
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(ink, connectivity=8)
     boxes = [tuple(int(value) for value in stats[index, :4]) for index in range(1, count)]
@@ -753,7 +789,7 @@ def bends(
         widths = head.sum(axis=1)
         if widths[0] > 3 or widths.max() < 0.25 * spacing:
             continue
-        # 三角是实心的：尖上细的只有一两行就开始变宽（往上的符干细得长），最宽那一行以上每行都连成一段。
+        # Solid triangle: widens past 2 px within the first 0.2 spacings (unlike long thin upward stems), with a single contiguous ink run per row above the widest row.
         thin = int(np.argmax(widths > 2)) if (widths > 2).any() else len(widths)
         widest = int(np.argmax(widths))
         if thin > 0.2 * spacing + 1 or any(_runs(row) > 1 for row in head[: widest]):
@@ -767,13 +803,13 @@ def bends(
             and tip_y - 1.5 * spacing <= box[1] + box[3] <= tip_y
             and abs(x0 + box[0] + box[2] / 2.0 - tip_x) <= 1.0 * spacing
         ]
-        # 箭头上面总印着幅度（分数或 full）：一个字都没有的不是推弦。
+        # Every bend arrow carries an amount label (fraction or "full"); reject unlabeled arrows.
         if not above:
             continue
         digits = [box for box in above if box[3] <= 0.55 * spacing]
         amount = 2.0
         if len(digits) >= 2:
-            # 分子在左上、分母在右下。
+            # Numerator on upper-left, denominator on lower-right.
             digits.sort(key=lambda box: box[0])
             read = []
             for bx, by, bw, bh in (digits[0], digits[-1]):
@@ -787,7 +823,7 @@ def bends(
 
 
 def _period(box: tuple[int, ...], right: float, bottom: float, spacing: float) -> bool:
-    """box 是紧跟在字母（右沿 right、底边 bottom）后面的句点：小、底边齐平、左边贴着字母（可以稍微压进字母框里）。"""
+    """True if `box` is a period immediately after a letter (right edge `right`, baseline `bottom`): small, baseline-aligned, hugging `right` (may slightly overlap)."""
     x, y, w, h = box[:4]
     return max(w, h) <= 0.4 * spacing and abs(y + h - bottom) <= 0.15 * spacing + 1 and -0.2 * spacing <= x - right <= 0.5 * spacing
 

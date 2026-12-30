@@ -15,5 +15,5 @@ __pycache__/
 # Test fixtures cut from third-party videos stay local only (not published).
 tests/fixtures/
 
-# 测试和测试素材只留在本地，不公开（会暴露测试用的曲目，素材是第三方视频截图）。
+# Keep tests and test assets local only (not published: they reference test songs and third-party video captures).
 tests/

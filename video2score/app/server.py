@@ -1,8 +1,8 @@
-"""本机网页界面的服务端（只用标准库）。
+"""Local web UI server (standard library only).
 
-`python -m video2score app` 或双击打包好的 video2score：在 127.0.0.1 上起服务，自动打开浏览器。
-- 只监听本机；每次启动生成一个随机令牌，接口都要带（页面里带着），并检查 Host 头，别的网页借不了本机端口。
-- 转谱、补导出、重新识别、重排交给 worker 排队；作业、上传的视频、回收站、日志都在 paths 定的数据目录里。
+`python -m video2score app` or double-clicking the packaged video2score binary starts a server on 127.0.0.1 and opens the browser.
+- Listens only on localhost; generates a random per-launch token required by all API routes (embedded in the page) and validates the Host header so external pages cannot access the local port.
+- Queues transcription, export, re-recognition, and re-engraving jobs in the background worker; jobs, uploaded videos, trash, and logs live in the data directory defined by `paths`.
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ class App:
         self.server.daemon_threads = True
         self.server.app = self  # type: ignore[attr-defined]
         self.port = self.server.server_address[1]
-        self.update: dict[str, Any] | None = None  # GitHub 上有更新的版本时：update.latest() 的结果
+        self.update: dict[str, Any] | None = None  # Result of update.latest() when a newer GitHub release is available
         self.updating = False
         if paths.FROZEN and not paths.translocated():
             threading.Thread(target=self._check_update, name="update-check", daemon=True).start()
@@ -66,14 +66,14 @@ class App:
     def _check_update(self) -> None:
         from video2score.app import update
 
-        update.tidy(keep="*.part")  # 上次更新留下的；没下完的包留着接着下
+        update.tidy(keep="*.part")  # Leftovers from prior update; keep partial downloads for resume
         try:
             self.update = update.latest()
-        except Exception as exc:  # 没网、被墙都不影响使用
+        except Exception as exc:  # Offline or blocked network should not impede normal use
             log.info("查新版本没成功：%s", exc)
 
     def check_update(self) -> dict[str, Any]:
-        """界面上点"检查更新"：现查一次。查不到（没网）报错；已是最新就清掉没下完的包。"""
+        """Triggered by "Check for Updates" in the UI: checks immediately, raises on network failure, and cleans up partial downloads if already up to date."""
         from video2score.app import update
 
         if self.updating:
@@ -89,10 +89,10 @@ class App:
 
     @property
     def can_update(self) -> bool:
-        """只有打包好的程序能自己换文件；从源码运行的拉新代码就行。"""
+        """Only packaged builds can self-update; source installs should pull the latest code directly."""
         return paths.FROZEN and not paths.translocated()
 
-    # ------------------------------------------------------------ 状态
+    # ------------------------------------------------------------ State
 
     def state(self) -> dict[str, Any]:
         from video2score.engrave import find_browser
@@ -112,11 +112,11 @@ class App:
             "can_update": self.can_update,
         }
 
-    # ------------------------------------------------------------ 任务
+    # ------------------------------------------------------------ Tasks
 
     def convert(self, source: str, link: str | None, exports: list[str], label: str | None = None, instrument: str | None = None, replaces: str | None = None) -> Task:
-        """转谱：先跑识别（截图谱、MusicXML），再按勾选导出；导出失败只记一句，作业照样算完成。
-        replaces：重试时的旧作业，新的转成了就把它移进回收站。"""
+        """Transcribe a score: run recognition (bitmap PDF + MusicXML) then export selected formats; export failures are recorded without failing the job.
+        replaces: previous job ID during a retry, moved to trash once the new job succeeds."""
         from video2score.run import Options, run
 
         source = source.strip()
@@ -129,20 +129,20 @@ class App:
         def work(task: Task) -> str:
             job = run(source, Options(link=link or None, instrument=instrument), progress=task.say)
             task.job = job.name
-            # 下载的视频只在抓帧时用，小节图存好了就删（命令行、基准测试不走这里，照旧留着）。
+            # Downloaded video is only needed during frame capture; delete it once measure images are saved (CLI and benchmarks keep it).
             cache = library.cache_dir(job, _manifest(job))
             if cache is not None:
                 shutil.rmtree(cache, ignore_errors=True)
             if replaces:
                 try:
                     library.remove(replaces)
-                except OSError as exc:  # 用户已经删了，或者里面的文件正开着：旧作业留着，不影响新转好的
+                except OSError as exc:  # Already deleted by user or file is open: leave old job intact without affecting the new one
                     log.info("旧作业 %s 没移走：%s", replaces, exc)
             self._export(task, job, wanted)
             return job.name
 
         task = Task("convert", label or source, work)
-        task.job = replaces  # 重试：转完以前算旧作业的任务，再点一次重试会被 check_idle 拦下
+        task.job = replaces  # Retry: track under old job ID until done so duplicate retry clicks are blocked by check_idle
         return self._submit(task)
 
     def export(self, job_id: str, exports: list[str]) -> Task:
@@ -160,7 +160,7 @@ class App:
         return self._submit(task)
 
     def reread(self, job_id: str) -> Task:
-        """重新识别：用存下的小节图重读 TAB 和节奏、重写 MusicXML，再把已有的导出重导一遍（旧的 Guitar Pro 文件改名留着）。"""
+        """Re-recognize: re-read TAB and rhythm from saved measure images, rewrite MusicXML, and re-export existing artifacts (keeping previous Guitar Pro files renamed)."""
         from video2score.jobs import save_manifest
         from video2score.run import video_of, write_tab_score
 
@@ -174,7 +174,7 @@ class App:
         def work(task: Task) -> str:
             def say(text: str) -> None:
                 task.say(text)
-                count = re.search(r"(\d+)/(\d+)", text)  # read_job 报的"读 TAB 和节奏 12/80……"
+                count = re.search(r"(\d+)/(\d+)", text)  # Measure progress fraction reported by read_job (e.g. "12/80")
                 if count and int(count[2]):
                     task.progress = 0.9 * int(count[1]) / int(count[2])
 
@@ -184,7 +184,7 @@ class App:
             write_tab_score(job, manifest, progress=say)
             save_manifest(job, manifest)
             artifacts = manifest.get("artifacts") or {}
-            task.cancel.clear()  # MusicXML 已经重写了：这时取消会留下新谱配旧导出，做完为止
+            task.cancel.clear()  # MusicXML is already rewritten: cancelling now would leave new score mismatched with stale exports, so finish exporting
             self._export(task, job, [item for item in EXPORT_FORMATS if artifacts.get("engraved_pdf" if item == "pdf" else item)])
             return job.name
 
@@ -193,7 +193,7 @@ class App:
         return self._submit(task)
 
     def retry(self, job_id: str, exports: list[str]) -> Task:
-        """失败、没跑完的作业按原来的来源重新转；转成了旧作业移进回收站。"""
+        """Retry a failed or interrupted job using its original source; moves the old job to trash on success."""
         job = library.job_dir(job_id)
         manifest = _manifest(job)
         if manifest.get("status") not in ("failed", "running"):
@@ -204,13 +204,13 @@ class App:
         source = manifest["source"]
         if source["type"] == "local" and not Path(source["ref"]).is_file():
             raise ValueError("原来的视频文件已经不在了，请重新拖进来转。")
-        # 本地视频的原视频链接（拖文件时另填的）存在视频信息里；网上的视频链接就是来源本身。
+        # For local videos, an optional original video URL is stored in video metadata; for online videos, the source ref is the URL itself.
         link = (source.get("video") or {}).get("link") if source["type"] == "local" else None
         title = library.summary(job, manifest)["title"]
         return self.convert(source["ref"], link, exports, title, manifest.get("instrument"), replaces=job_id)
 
     def rename(self, job_id: str, title: str, artist: str) -> dict[str, Any]:
-        """改曲名、原唱；截图谱 PDF 和排版 PDF 的抬头在后台跟着重排。Guitar Pro 文件不自动重导（每导一次留一份旧的），补导出时用新名字。"""
+        """Rename title and artist; re-layout bitmap PDF and engraved PDF headers in the background. Guitar Pro files are not auto-re-exported (each export keeps a backup) and will use the new title on manual export."""
         self.check_idle(job_id)
         if self.updating:
             raise ValueError("正在更新，新版本打开后再改。")
@@ -237,7 +237,7 @@ class App:
         return data
 
     def set_tempo(self, job_id: str, tempo: Any) -> Task:
-        """保存手动修正的速度并重新识别/重写已导出的谱（仅在程序提示速度缺失或估算时使用）。"""
+        """Save a manual tempo override and re-recognize/re-export existing outputs (used when printed tempo is missing or estimated)."""
         self.check_idle(job_id)
         if self.updating:
             raise ValueError("正在更新，新版本打开后再改。")
@@ -264,7 +264,7 @@ class App:
         return self.worker.submit(task)
 
     def install_update(self) -> Task:
-        """下载新版本，交给新版本的程序换文件，然后退出（新版本会自己打开）。"""
+        """Download the new release, hand off file replacement to the new binary, and exit (the new version relaunches itself)."""
         from video2score.app import update
 
         if not self.can_update:
@@ -323,7 +323,7 @@ class App:
             save_manifest(job, manifest)
 
     def upload(self, name: str, size: int, stream) -> Path:
-        """拖进来的视频或 PDF 存到 uploads/，按本地文件转谱。同一个文件再拖一次直接用旧的；同名但内容不同的加序号。"""
+        """Save a dropped video or PDF to uploads/ for local transcription. Identical files reuse the existing copy; same name with different content gets a numeric suffix."""
         name = re.sub(r'[\\/:*?"<>|\r\n]+', "_", Path(name).name).strip() or "video.mp4"
         paths.UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
         part = paths.UPLOADS_DIR / f"{secrets.token_hex(8)}.part"
@@ -375,10 +375,10 @@ class Handler(BaseHTTPRequestHandler):
     def app(self) -> App:
         return self.server.app  # type: ignore[attr-defined]
 
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 —— 沿用基类的参数名
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 -- keep base class parameter name
         log.debug("%s %s", self.address_string(), format % args)
 
-    # ------------------------------------------------------------ 入口
+    # ------------------------------------------------------------ Entry points
 
     def do_GET(self) -> None:
         self._dispatch("GET")
@@ -412,7 +412,7 @@ class Handler(BaseHTTPRequestHandler):
             log.exception("处理 %s %s 出错", method, url.path)
             self._error(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc))
 
-    # ------------------------------------------------------------ 页面
+    # ------------------------------------------------------------ Pages
 
     def _index(self) -> None:
         page = (paths.WEB / "index.html").read_text(encoding="utf-8")
@@ -427,7 +427,7 @@ class Handler(BaseHTTPRequestHandler):
             kind += "; charset=utf-8"
         self._send((paths.WEB / name).read_bytes(), kind, cache=False)
 
-    # ------------------------------------------------------------ 接口
+    # ------------------------------------------------------------ API endpoints
 
     def _get_state(self, _parts: list[str]) -> None:
         self._json(self.app.state())
@@ -480,7 +480,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True})
         if action == "remove":
             self.app.check_idle(job_id)
-            # 排队的任务可能正要用这个视频：有任务时视频先留着，只移作业。
+            # Queued tasks may still need this uploaded video: keep it if the worker is busy and only move the job.
             target = library.remove(job_id, move_upload=not self.app.worker.busy())
             return self._json({"ok": True, "trash": str(target)})
         self._error(HTTPStatus.NOT_FOUND, "没有这个接口。")
@@ -530,7 +530,7 @@ class Handler(BaseHTTPRequestHandler):
         log.info("界面上点了退出")
         self.app.stop()
 
-    # ------------------------------------------------------------ 回应
+    # ------------------------------------------------------------ Responses
 
     def _body(self) -> dict[str, Any]:
         size = int(self.headers.get("Content-Length") or 0)
@@ -564,7 +564,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")  # 不许别的网页把界面嵌进框里骗点击
+        self.send_header("X-Frame-Options", "DENY")  # Prevent other pages from framing the UI for clickjacking
         if not cache:
             self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -580,7 +580,7 @@ def setup_logging() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    # 英文等系统上控制台、管道默认不是 UTF-8，打印中文会出错：一律按 UTF-8 输出，写不了的字换掉。
+    # On non-UTF-8 consoles/pipes (e.g., English Windows locales), printing non-ASCII text can fail: force UTF-8 with replacement.
     for stream in (sys.stdout, sys.stderr):
         if stream is not None and hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
@@ -588,8 +588,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=None, help=f"端口，默认 {PREFERRED_PORT}（被占用时随便找一个空的）")
     parser.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
     parser.add_argument("--selftest", action="store_true", help="自检：起服务、调接口、转一段合成视频、导出一份小谱，然后退出")
-    parser.add_argument("--apply-update", nargs=2, metavar=("DIR", "PID"), help=argparse.SUPPRESS)  # 自动更新时新版本程序内部用
-    # macOS 从访达打开 .app 时可能带上系统自己的参数（-psn_…），不认识的忽略。
+    parser.add_argument("--apply-update", nargs=2, metavar=("DIR", "PID"), help=argparse.SUPPRESS)  # Internal flag used by the new binary during auto-update
+    # macOS Finder may pass system arguments like -psn_... when launching a .app bundle; ignore unknown flags.
     args, _unknown = parser.parse_known_args(argv)
     if args.apply_update:
         from video2score.app import update
