@@ -18,7 +18,8 @@ def _looks_like_rest(glyph: _Glyph) -> bool:
 
     A bold '7' has a thick top bar that also fills the upper-left corner, but its topmost rows run
     continuously across the full width, whereas a rest's top rows only occupy the left half (the dot)
-    or have a gap between the left dot and right diagonal tip, with the bar sitting below.
+    or have a gap between the left dot and right diagonal tip, with the bar sitting below. Blank columns beyond
+    the last ink are not a gap: the faint anti-aliased row above the bar of a '7' stops short of both ends.
     """
     height, width = glyph.mask.shape
     corner = glyph.mask[: max(1, height // 3), : max(1, width // 2)]
@@ -28,7 +29,7 @@ def _looks_like_rest(glyph: _Glyph) -> bool:
     for row in top:
         if _longest_run(row) >= 0.75 * width:
             return False
-        if filled >= 0.5 and row[:third].any() and row[-third:].any() and _longest_run(~row[np.argmax(row) :]) >= 0.15 * width:
+        if filled >= 0.5 and row[:third].any() and row[-third:].any() and _longest_run(~np.trim_zeros(row)) >= 0.15 * width:
             return True
     return filled >= 0.55
 
@@ -436,14 +437,18 @@ def _thick_stroke(glyph: _Glyph, tall: float) -> bool:
 
 def _slash_direction(glyph: _Glyph) -> str | None:
     """Classify slant direction: upper half right of lower half -> "/" (up-slide), left -> "\\", else None."""
+    if glyph.stray:
+        return None
     # Even steep slashes are at least 0.4x as wide as tall; vertical '1' fails the shift check below.
     if glyph.width < 0.4 * glyph.height:
         return None
     # Slashes often carry a horizontal string-line crossing in the middle; mask full-width middle rows while keeping the top bar of '7'.
     full = glyph.mask.mean(axis=1) >= 0.8
     # An augmentation dot above-right of a digit (stemmed TAB) fused with a string stub below puts a full line at the bottom with a large empty gap above it; reject.
+    # The string line's soft edge can leave a broken row right beside the full one; it belongs to the line.
     line = int(full.argmax())
-    if full.any() and glyph.mask[line:][~full[line:]].sum() <= 2 and (~glyph.mask[:line].any(axis=1)).sum() > 0.25 * glyph.height:
+    beside = np.convolve(full, (1, 1, 1))[1:-1] > 0
+    if full.any() and glyph.mask[line:][~beside[line:]].sum() <= 2 and (~glyph.mask[:line].any(axis=1)).sum() > 0.25 * glyph.height:
         return None
     rows = np.arange(glyph.height)
     full &= (rows >= 0.25 * glyph.height) & (rows < 0.75 * glyph.height)
@@ -459,6 +464,13 @@ def _slash_direction(glyph: _Glyph) -> str | None:
     return "/" if shift > 0 else "\\"
 
 
+def _hole_shapes(mask: np.ndarray) -> list[tuple[float, float]]:
+    """`(height, center y)` of every enclosed hole, as fractions of the glyph height."""
+    height = mask.shape[0]
+    count, labels, stats, centroids = cv2.connectedComponentsWithStats(np.pad(~mask, 1, constant_values=True).astype(np.uint8), connectivity=4)
+    return [(stats[index, cv2.CC_STAT_HEIGHT] / height, centroids[index][1] / (height + 1)) for index in range(1, count) if index != labels[0, 0]]
+
+
 def _by_shape(mask: np.ndarray, scores: dict[str, float]) -> str | None:
     """Resolve close top-two ties (<0.12 margin) among {0, 9}, {0, 6}, or {5, 6} by hole/opening geometry:
     '0' has a tall central hole (>=60% height), '9' an upper hole, '6' a lower hole, and an open '5' has a blank lower-left."""
@@ -467,10 +479,9 @@ def _by_shape(mask: np.ndarray, scores: dict[str, float]) -> str | None:
     if top - runner >= 0.12 or runner < MIN_SCORE or pair not in ({"0", "9"}, {"0", "6"}, {"5", "6"}):
         return None
     height, width = mask.shape
-    count, labels, stats, centroids = cv2.connectedComponentsWithStats(np.pad(~mask, 1, constant_values=True).astype(np.uint8), connectivity=4)
-    holes = [index for index in range(1, count) if index != labels[0, 0]]
+    holes = _hole_shapes(mask)
     if "0" in pair and len(holes) == 1:
-        extent, middle = stats[holes[0], cv2.CC_STAT_HEIGHT] / height, centroids[holes[0]][1] / (height + 1)
+        extent, middle = holes[0]
         if extent >= 0.6:
             return "0"
         return (pair - {"0"}).pop() if 0.2 <= extent <= 0.5 and (middle < 0.45 if "9" in pair else middle > 0.55) else None
@@ -485,6 +496,8 @@ def _read_glyph(glyph: _Glyph, region: np.ndarray, bank: Bank) -> tuple[str | No
     patch = np.where(glyph.mask, region[glyph.y0 : glyph.y1, glyph.x0 : glyph.x1], 0)
     canvas = fit_gray(patch)
     label, score, margin = classify(canvas, bank, narrow=_narrow(glyph))
+    if glyph.stray and label in ("/", "\\"):
+        return None, score, canvas
     if score < 0.9 and (label in ("0", "5", "6", "9") or label is None) and not _narrow(glyph):
         scores = _digit_scores(canvas, bank)
         shaped = _by_shape(glyph.mask, scores)

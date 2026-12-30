@@ -22,17 +22,17 @@ class Geometry:
     """Staff line positions (absolute y) and barline columns inside a measure image."""
 
     spacing: float
-    groups: list[tuple[list[float], bool]]  # (y-coordinates of this staff group, is_tab)
+    groups: list[tuple[list[float], bool]]  # (y-coordinates of this staff group, is_tab), standard staff first even if TAB is printed above it
     left: int
     right: int
 
     @property
     def top(self) -> float:
-        return self.groups[0][0][0]
+        return min(ys[0] for ys, _is_tab in self.groups)
 
     @property
     def bottom(self) -> float:
-        return self.groups[-1][0][-1]
+        return max(ys[-1] for ys, _is_tab in self.groups)
 
 
 def geometry(staff_top: float, lines: tuple[float, ...], layout, kind: str, spacing: float, left: int, right: int) -> Geometry:

@@ -99,7 +99,7 @@ def render_prefix(slots: list[Slot]) -> np.ndarray | None:
         ink = _drop_gray_blobs(_drop_specks(ink, spacing), spacing)
         # Keep only components near the staff (within 1.5 staff spaces above and 0.7 below) that do not touch the left edge (discarding neighbor numbers and intruding artwork).
         top = PAD_ABOVE * spacing - 1.5 * spacing
-        bottom = PAD_ABOVE * spacing + (slot.latest.lines[-1] if slot.latest.lines else 0) + 0.7 * spacing
+        bottom = PAD_ABOVE * spacing + max(slot.latest.lines, default=0) + 0.7 * spacing
         count, labels, stats, _centroids = cv2.connectedComponentsWithStats((ink >= 0.35).astype(np.uint8), connectivity=8)
         drop = np.zeros(count, bool)
         for index in range(1, count):

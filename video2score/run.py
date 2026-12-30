@@ -18,13 +18,13 @@ import numpy as np
 
 from video2score.images import read_gray, write_image
 from video2score.clean import CleanMeasure, render_above, render_prefix, render_slot
-from video2score.frames import frames_between, iter_frames, spread_frames, video_info
+from video2score.frames import Frame, frames_between, iter_frames, spread_frames, video_info
 from video2score.header import Header, content_start, erase_label_after_header, extract_header
 from video2score.issues import build_entry, classify_issue
 from video2score.tidy import geometry, has_multirest
 from video2score.jobs import Cancelled, MANIFEST_VERSION, check_formats, load_manifest, new_job_dir, relative_to_job, replace_text, save_manifest
 from video2score.layout import layout_rows, paginate, write_pdf
-from video2score.measures import PAD_ABOVE, FrameMeasures, MeasureFinder, join_turn
+from video2score.measures import PAD_ABOVE, FrameMeasures, MeasureFinder, join_screens, under_cursor
 from video2score.paths import UPLOADS_DIR
 from video2score.ocr import read_measure
 from video2score.order import arrange, gaps, pinned_choice, rescue
@@ -37,6 +37,8 @@ from video2score.videoinfo import VideoInfo, lookup
 
 # Frame sampling interval (seconds); chosen so score displacement between adjacent samples is under half a measure.
 DEFAULT_SAMPLE_EVERY = 0.33
+# Sampled frames without a whole measure kept for stitching (about 8 s): a measure wider than the screen can fill several screens, while blackouts last longer.
+_BLIND = 24
 
 
 @dataclass
@@ -212,11 +214,15 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
         # Buffered frames during a turn (backfilled frames tagged True): committed only once a new page settles.
         # Outro animations that scatter/fly the score away also look like a turn, so discarding unsettled backfilled frames avoids ghost measures.
         pending: list[tuple[FrameMeasures, bool]] = []
-        # Last settled frame before a turn. Once the new page settles, paired with its first frame in `turned` to stitch
-        # any edge-truncated measure via measures.join_turn just before the next turn (the cursor often sits at the start of a fresh page;
+        # Last and first settled frame before a turn. Once the new page settles, paired with its first frame in `turned` to stitch
+        # any edge-truncated measure via measures.join_screens just before the next turn (the cursor often sits at the start of a fresh page;
         # try the last settled frame first, falling back to the first frame if the score fades out).
-        before_turn: FrameMeasures | None = None
-        turned: tuple[FrameMeasures, FrameMeasures] | None = None
+        before_turn: tuple[FrameMeasures, FrameMeasures | None] | None = None
+        turned: tuple[tuple[FrameMeasures, FrameMeasures | None], list[Frame], FrameMeasures] | None = None
+        # Latest frames since `previous` without any whole measure: a wide measure may cover the whole screen.
+        blind: list[Frame] = []
+        # First settled frame on the current page.
+        opened: FrameMeasures | None = None
         # Settled frame on the current page whose detected barlines reach farthest right (when a cursor sits on a barline, that barline is dropped).
         steady: FrameMeasures | None = None
         joined: list[Slot] = []
@@ -224,23 +230,42 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
         def join() -> None:
             if turned is None:
                 return
-            left, right = turned[0].measures[-1], turned[1].measures[0]
+            (before, early), between, after = turned
+            left, right = before.measures[-1], after.measures[0]
             if left.number is not None and right.number == left.number + 1 and min(left.number_score, right.number_score) >= 0.7:
                 return  # Adjacent page numbers are contiguous; no measure was truncated
-            piece = join_turn(turned[0], steady or previous, finder) or join_turn(*turned, finder)
-            if piece is not None:
-                joined.append(Slot(-1 - len(joined), [piece], seen=1, first_seconds=piece.seconds))
+            late = steady or previous
+            for chain, item in [(between, late), (between, after)] + [([], late)] * bool(between):
+                bars, proven = join_screens(before, chain, item, finder)
+                # Across frames without a whole measure (possibly a blackout) only a proven overlap counts.
+                if bars and (proven or not between):
+                    break
+            else:
+                return
+            shots = [bars]
+            if any(under_cursor(bar) for bar in bars) and ((early or before) is not before or item is not after):
+                # The first settled frames show the same stretch with the colored cursor elsewhere, so cleaning can vote it out. Without a cursor a second view only adds noise.
+                shots.append(join_screens(early or before, chain, after, finder)[0])
+            beside = left.slot, item.measures[0].slot
+            for index, bar in enumerate(bars):
+                near = 0.3 * bar.spacing
+                views = [shot[index] for shot in shots if len(shot) == len(bars)]
+                views = [view for view in views if abs(view.left - bar.left) <= near and abs(view.right - bar.right) <= near]
+                joined.append(Slot(-1 - len(joined), views, seen=1, first_seconds=bar.seconds, between=beside, proven=proven))
 
         for frame, found in scanned:
             sampled += 1
             settled = found is not None
             if found is not None and previous is not None:
                 jumped = page_turned(previous, found)
+                page = steady or previous, opened
                 if jumped:
                     join()
-                    turned = None
+                    turned = opened = None
+                elif opened is None:
+                    opened = found
                 if jumped and still and not turning:
-                    before_turn = steady or previous
+                    before_turn = page
                 turning = jumped and (still or turning)
                 if turning:
                     # During a full-screen turn, the rightmost measure before the turn may only appear whole mid-scroll: backfill frame-by-frame.
@@ -264,17 +289,21 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
                     if settled or not glimpse:
                         tracker.add(seen, glimpse=glimpse)
                 if pending and settled and found is not None and before_turn is not None:
-                    turned = before_turn, found
+                    turned = before_turn, [], found
                 before_turn = None
                 pending = []
                 if found is not None:
                     tracker.add(found)
+                    if blind and jumped:
+                        turned = page, blind, found
             if found is not None:
-                previous = found
+                previous, blind = found, []
                 last_seen, gone = frame.index, None
             else:
                 # Score disappeared (transition/blackout): reset `still` and `turning` so a returning score isn't backfilled across the gap.
                 still = turning = False
+                if previous is not None:
+                    blind = [*blind[1 - _BLIND :], frame]
                 if last_seen is not None and gone is None:
                     gone = frame.index
             if sampled % 100 == 0 and frame_count:
@@ -324,7 +353,7 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
         "rescued": rescued,
         "jumps": gaps(slots),
     }
-    manifest["unseen"] = unseen_bars(tracker)
+    manifest["unseen"] = unseen_bars(tracker, slots)
     manifest["uncollected_rows"] = uncollected_page_rows(tracker)
     if options.debug:
         _write_debug(job_dir, tracker, slots)

@@ -172,10 +172,10 @@ def _best_cluster(
         gap = top - prev_bottom
         height = max(1.0, prev_bottom - prev_top)
         limit = max(height * 1.8, prev_spacing * 7.0)
-        if _prev_count == 5 and system[2] >= 1.15 * prev_spacing:
-            # A wider-spaced group below a 5-line staff is its paired TAB: some horizontal scrolling scores place TAB far below (9-11 staff spaces);
+        if _prev_count == 5 and system[2] >= 1.15 * prev_spacing or len(clusters[-1]) == 1 and _count == 5 and prev_spacing >= 1.15 * _spacing:
+            # A wider-spaced group below a 5-line staff (or above it, on top of the cluster) is its paired TAB: some horizontal scrolling scores place TAB far away (9-11 staff spaces);
             # match the relaxed pairing limit in staff._system_groups so the crop includes both staves.
-            limit = max(height * 2.2, prev_spacing * 12.0)
+            limit = max(limit, height * 2.2, min(prev_spacing, _spacing) * 12.0)
         if gap <= limit:
             clusters[-1].append(system)
         else:
@@ -205,8 +205,8 @@ def _band_box(
     spacing = cluster[0][2]
     top_pad = max(8, int(round(spacing * 2.0)))
     extra = max(top_pad, int(round(spacing * 7.0)))
-    # For single-staff TAB-only scores, stems, beams, and flags hang below the TAB down to ~3.5 staff spaces.
-    below = 4.0 if len(cluster) == 1 else 1.15
+    # For single-staff TAB-only scores, stems, beams, and flags hang below the TAB down to ~3.5 staff spaces; low notes hang as far below a standard staff printed under its TAB.
+    below = 4.0 if len(cluster) == 1 or cluster[-1][3] == 5 and cluster[0][2] >= 1.15 * cluster[-1][2] else 1.15
     bottom_pad = max(8, int(round(cluster[-1][2] * below)))
     y0 = max(0, int(top - top_pad))
     limit = max(0, int(top - extra))
@@ -222,7 +222,7 @@ def _band_box(
         y0 = max(limit, y0 - 1 - thin)
     if y0 > limit:
         # Also search above the capped range: seeing the panel's top edge confirms the region below is still inside the band; skip right next to y0 where the scan already stopped.
-        first = max(0, int(top - 1.5 * _PANEL_ABOVE * spacing))
+        first = max(0, int(top - 2.0 * _PANEL_ABOVE * spacing))
         edges = np.flatnonzero(level_steps(gray[first : max(first, y0 - thin)], thin))
         if edges.size:
             y0 = max(int(top - _PANEL_ABOVE * spacing), first + int(edges[-1]) + 1)

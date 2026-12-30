@@ -351,6 +351,17 @@ def key_signature(
         accidentals = (_sharps(chain, spacing, bass), _flats(chain, ink_full=ink_full, top=top, lines=lines, spacing=spacing, bass=bass))
         if _naturals(chain, spacing, bass) is not None or any(item and item[0] >= 2 for item in accidentals):
             clef = None
+    if clef is not None and clef - x0 > 5.0 * spacing:
+        # No clef is that wide, even behind a system bracket: the accidentals stand so close to it that they merged with it. It ends where their strokes begin.
+        for index, item in enumerate(found):
+            if not 2.0 * spacing <= item[0] < clef - x0:
+                continue
+            chain = _chain(found[index:], spacing)
+            if _sharps(chain, spacing, bass) or _flats(chain, ink_full=ink_full, top=top, lines=lines, spacing=spacing, bass=bass):
+                clef = x0 + item[0]
+                break
+        else:
+            return None
     if clef is not None:
         start = max(start, float(clef - x0))
         found = [item for item in found if item[0] >= start]
@@ -371,6 +382,10 @@ def key_signature(
     sharps = _sharps(chain, spacing, bass, bare)
     if sharps:
         count_sharps, right = sharps
+        # Bold strokes are up to a third of a staff space wide, and the crossbars reach past them.
+        reach = right + 0.6 * spacing
+        while not clear_after(right) and right < reach and ink[:, right : right + 1].sum() > 2:
+            right += 1
         if clear_after(right):
             return count_sharps, x0 + right
     flats = _flats(chain, ink_full=ink_full, top=top, lines=lines, spacing=spacing, bass=bass)

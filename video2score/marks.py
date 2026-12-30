@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 
 from video2score.numbers import _HOLES, _fit_glyph, _glyph_corr, _holes
-from video2score.tab import _font_paths, _render, tab_bank
+from video2score.tab import _font_paths, _hole_shapes, _render, tab_bank
 
 _LETTERS = "CDEFGAB"
 _SEMITONES = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
@@ -295,12 +295,24 @@ def _digit_text(pieces: list[np.ndarray]) -> str | None:
         canvas = _fit_glyph(piece)
         # Filter candidates by enclosed hole count when present: 8 has 2 holes, 0/4/6/9 have 1 (8 and 2 often correlate closely); 0 holes imposes no filter in case a loop broke open.
         allowed = _HOLES.get(_holes(piece), "0123456789")
+        # A wide bold serif digit correlates poorly (~0.4) with every template, leaving 0, 6 and 9 to chance, but its single hole still tells them apart:
+        # tall in '0' (or an '8' with a broken waist), short and high in '9', short and low in '6'. '4' varies by font.
+        holes = _hole_shapes(piece)
+        if len(holes) == 1:
+            extent, middle = holes[0]
+            if extent >= 0.6:
+                allowed = "08"
+            elif 0.2 <= extent <= 0.5 and not 0.45 <= middle <= 0.55:
+                # Blur can close the upper pocket of '3' or lower pocket of '5' into a small hole.
+                allowed = "3489" if middle < 0.45 else "4568"
         # '4' is always wider than half its height; a narrow glyph with no holes is '1' (serifed '1' and '4' often tie in correlation).
         if 2 * piece.shape[1] < piece.shape[0]:
             allowed = allowed.replace("4", "")
-        label, score = max(
-            ((label, _glyph_corr(canvas, template)) for label, template in bank if label in allowed), key=lambda item: item[1]
-        )
+        scores = [(label, _glyph_corr(canvas, template)) for label, template in bank]
+        label, score = max((item for item in scores if item[0] in allowed), key=lambda item: item[1])
+        plain = max(scores, key=lambda item: item[1])
+        if plain[1] >= 0.6 and plain[1] - score >= 0.15:
+            label, score = plain
         if score < 0.4:
             return None
         text += label

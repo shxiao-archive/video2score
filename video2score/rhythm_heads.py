@@ -45,8 +45,8 @@ def _noteheads(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int, s
                 continue
             if _accidental_box(ink, cx, cy, spacing):
                 continue
-            # Recovered blobs must be full ovals; flag-base blobs are triangular and fill only ~60% of their bounding box.
-            if source is rest or (area >= 0.68 * width * height and not any(abs(cx - hx) < spacing and abs(cy - hy) < spacing for hx, hy, _h in heads)):
+            # Recovered blobs must be full ovals (a flag's root widens the box of a full-width head); flag-base blobs are triangular and fill only ~60% of their bounding box.
+            if source is rest or (area >= (0.65 if width >= 1.3 * spacing else 0.68) * width * height and not any(abs(cx - hx) < spacing and abs(cy - hy) < spacing for hx, hy, _h in heads)):
                 heads.append((cx, cy, False))
     # Hollow noteheads (half/whole notes): closed oval rings that match notehead dimensions once filled and were hollow inside.
     filled = _fill_holes(rest)

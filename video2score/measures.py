@@ -46,6 +46,8 @@ _SHORT_ROW_COVER = 0.1
 _SIGNATURE_SPACING = 8.0
 # Max ink mismatch distance in the overlap region when stitching a split measure across a page turn (same threshold as `same_measure`).
 _JOIN_DISTANCE = 0.16
+# Ink (in square staff spaces, both screens together) an overlap needs before it can place a measure without help from measure numbers: about two notes.
+_JOIN_INK = 6.0
 
 
 @dataclass
@@ -91,6 +93,8 @@ class Measure:
     # Measure number and confidence read during tracking (populated by `track.Tracker`; None if unreadable).
     number: int | None = None
     number_score: float = 0.0
+    # Id of the slot `track.Tracker` assigned this detection to.
+    slot: int | None = None
 
     @property
     def width(self) -> int:
@@ -128,6 +132,8 @@ class FrameMeasures:
     pinned_meter: tuple[int, int] | None = None
     # Fixed header panel covering the left edge (`_panel_edge`).
     panel: bool = False
+    # Full-frame x-coordinate of that panel's drop-shadow edge in single-system mode, or None (also None for dimmed headers).
+    panel_edge: int | None = None
     # Left x-coordinate of the active-beat highlight box (`_beat_box`) in single-system panel mode, or None.
     beat: float | None = None
     # Column centers of thin colored vertical lines spanning the staves (`_tinted_lines`) in single-system mode (playhead or colored header line).
@@ -225,6 +231,7 @@ def frame_measures(
         pinned_key=pinned_key,
         pinned_meter=pinned_meter,
         panel=any(edge is not None for edge in panels),
+        panel_edge=panels[0] + box[0] if len(systems) == 1 and dim is None and panels[0] is not None else None,
         beat=beat,
         tinted_lines=tuple(x + box[0] for x in _tinted_lines(tinted, systems[0])) if len(systems) == 1 else (),
         uncollected_rows=uncollected_rows,
@@ -233,12 +240,11 @@ def frame_measures(
 
 
 def _cut_row(systems: list[System], height: int) -> System:
-    """When the bottom system in a scrolling band only shows its upper half (standard staff, or even missing its bottom line,
-    with TAB outside the frame), extrapolate its full staves from an upper complete system and mark it `clipped`.
+    """When the bottom system in a scrolling band only shows its upper staff (possibly missing its bottom line, with the lower staff outside the frame), extrapolate its full staves from an upper complete system and mark it `clipped`.
     Capturing it standalone would produce TAB-less duplicates before the full system scrolls in; completing it lets the tracker recognize it."""
     last = systems[-1]
     whole = max(systems[:-1], key=lambda system: sum(staff.count for staff in system.staves))
-    first, model = last.staves[0], whole.staves[0]
+    first, model = (min(system.staves, key=lambda staff: staff.top) for system in (last, whole))
     if (
         whole.kind != "staff+tab"
         or sum(staff.count for staff in last.staves) >= sum(staff.count for staff in whole.staves)
@@ -350,27 +356,37 @@ class MeasureFinder:
 
 
 def join_turn(before: FrameMeasures, after: FrameMeasures, finder: MeasureFinder) -> Measure | None:
-    """Stitch a measure split across a full-screen page turn back into a complete measure.
+    """Stitch the one measure split across a full-screen page turn (see `join_screens`)."""
+    return next(iter(join_screens(before, [], after, finder)[0]), None)
 
-    Before the turn only its left half is visible; after the turn only its right half is visible, so neither counts as complete.
-    When the post-turn page overlaps part of that measure, find the horizontal shift in the overlap, concatenate both frames
-    horizontally into one wide image, and slice normally to extract the seam-spanning measure. Return None if no overlap exists.
+
+def join_screens(before: FrameMeasures, between: list[Frame], after: FrameMeasures, finder: MeasureFinder) -> tuple[list[Measure], bool]:
+    """Stitch what lies between the last whole measure of `before` and the first whole measure of `after`: a measure split by a page turn or wider than the screen.
+
+    `before` shows only its left half and `after` only its right half, so neither counts as complete. When the screens overlap, find the
+    horizontal shift, concatenate them into one wide image, and slice normally. `between`: frames in the same place showing no whole measure
+    at all, chained in order when the measure (or several in a row) takes more than two screens.
+    Returns the measures left to right (empty if the screens don't connect) and whether the overlap alone proves the shift (`_proven_shift`);
+    otherwise repeated notes could match shifted by a beat, so the caller needs measure numbers as evidence.
     """
     if finder.page or any(value is not None for value in finder.ratios):
         # Shortcut: skip stitching in page view or with manual crop ratios (box/coordinate transforms would need separate handling).
-        return None
+        return [], False
     if len(before.rows) != 1 or len(after.rows) != 1 or not before.measures or not after.measures:
-        return None
+        return [], False
     if abs(after.spacing - before.spacing) > 0.06 * before.spacing or abs(after.rows[0] - before.rows[0]) > 0.3 * before.spacing:
-        return None
+        return [], False
     # Measure coordinates are upscaled while frame pixels are not: convert back to native frame pixels to match/stitch, then slice at `scale`.
     scale = finder.scale
     spacing = before.spacing / scale
-    lines = [(before.measures[0].top + line) / scale for line in before.measures[0].lines]
+    lines = sorted((before.measures[0].top + line) / scale for line in before.measures[0].lines)
     last = int(round(max(measure.right for measure in before.measures) / scale))
     first = int(round(min(measure.left for measure in after.measures) / scale))
     end = int(round(before.box[2] / scale))
     start = _faded_until(after.frame.rgb, lines, spacing, int(round(after.box[0] / scale)), first)
+    if after.panel_edge is not None:
+        # Music scrolls underneath the panel, whose shadow returns to paper within 1.5 Sp (`_panel_edge`).
+        start = max(start, int(round(after.panel_edge / scale + 1.5 * spacing)))
     need = int(round(2.0 * spacing))
     if first - start < need:
         # The dimmed header's left vertical edge was treated as a barline, turning the header + exposed remnant into a single "measure":
@@ -380,39 +396,113 @@ def join_turn(before: FrameMeasures, after: FrameMeasures, finder: MeasureFinder
         if faded - first >= need:
             first, start = remnant, faded
     if end - last < need or first - start < need:
-        return None
+        return [], False
     # Compare only the staff-line rows: measure numbers above and stems below may be cropped differently across pages.
-    y0 = max(0, int(round(lines[0] - 0.5 * spacing)))
-    y1 = int(round(lines[-1] + 0.5 * spacing))
-    a, b = _glyph_mask(before.frame.rgb[y0:y1], spacing), _glyph_mask(after.frame.rgb[y0:y1], spacing)
-    best: tuple[float, int] | None = None
-    # The post-turn left edge falls inside the split measure (between `last` and `end`), whose right barline lies off-screen in `before`.
-    # Scan from longest overlap first and take the first matching local minimum (repeated chords per beat could match shifted by a beat,
-    # whereas page turns usually resume near the start of the split measure).
-    for shift in range(last - start + 1, end - start - need + 1):
-        if first + shift <= end:
-            continue
-        left = start + shift
-        pa, pb = a[:, left:end], b[:, left - shift : end - shift]
-        if pa.sum() + pb.sum() < 0.5 * spacing * spacing:  # Require at least 1-2 glyphs in the overlap
-            continue
-        distance = signature_distance(pa, pb)
-        if best is not None and distance >= best[0]:
-            break
-        if distance <= _JOIN_DISTANCE:
-            best = (distance, shift)
-    if best is None:
-        return None
-    shift = best[1]
-    seam = (start + shift + end) // 2
-    rgb = np.concatenate([before.frame.rgb[:, :seam], after.frame.rgb[:, seam - shift :]], axis=1)
-    paper = None if before.paper is None else np.concatenate([before.paper[:, :seam], before.paper[:, seam - shift :]], axis=1)
-    found = frame_measures(Frame(before.frame.index, before.frame.seconds, rgb), scale=scale, paper=paper)
+    rows = slice(max(0, int(round(lines[0] - 0.5 * spacing))), int(round(lines[-1] + 0.5 * spacing)))
+    frames = [before.frame, *(inverted(frame) if finder._order[0] else frame for frame in between), after.frame]
+    glyphs = _glyph_layers(before.frame.rgb[rows], spacing, start, end)
+    images, places, seams = [before.frame.rgb], [0], []
+    proven = True
+    for index, frame in enumerate(frames[1:], start=1):
+        following = _glyph_layers(frame.rgb[rows], spacing, start, end)
+        distance, ink = _overlaps(glyphs, following)
+        distance, ink = distance[: max(0, end - start - need) + 1], ink[: max(0, end - start - need) + 1]
+        shift = _proven_shift(distance, ink, spacing)
+        if index < len(frames) - 1:
+            if shift is None:
+                return [], False
+            if shift == 0:
+                continue  # Same screen still showing
+        elif shift is None or first + shift <= end:
+            # The first whole measure starts on the previous screen already, or nothing is proven: fall back to the longest overlap that hides it.
+            shift = None if between else _longest_overlap(distance, ink, spacing, max(last - start, end - first) + 1)
+            proven = False
+        if shift is None:
+            return [], False
+        seams.append(max([_seam(glyphs[2], following[2], shift, start, end) + places[-1], *seams[-1:]]))
+        images.append(frame.rgb)
+        places.append(places[-1] + shift)
+        glyphs = following
+    right = first + places[-1]
+
+    def strip(layers: list[np.ndarray]) -> np.ndarray:
+        cuts = zip(layers, places, [0, *seams], [*seams, None])
+        return np.concatenate([layer[:, lo - place : None if hi is None else hi - place] for layer, place, lo, hi in cuts], axis=1)
+
+    paper = None if before.paper is None else strip([before.paper] * len(images))
+    found = frame_measures(Frame(before.frame.index, before.frame.seconds, strip(images)), scale=scale, paper=paper)
     tolerance = max(3.0, 0.3 * spacing)
-    for measure in found.measures if found is not None else []:
-        if abs(measure.left / scale - last) <= tolerance and abs(measure.right / scale - (first + shift)) <= tolerance:
-            return measure
-    return None
+    bars = [measure for measure in (found.measures if found is not None else []) if measure.left / scale >= last - tolerance and measure.right / scale <= right + tolerance]
+    whole = bars and abs(bars[0].left / scale - last) <= tolerance and abs(bars[-1].right / scale - right) <= tolerance
+    if not whole or any(a.right != b.left for a, b in zip(bars, bars[1:])) or (len(bars) > 1 and not between):
+        return [], False
+    return bars, proven
+
+
+def _glyph_layers(rgb: np.ndarray, spacing: float, start: int, end: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Boolean `(ink, ink grown by 1 px, comparable)` layers of the notation glyphs within columns `start`..`end`. Horizontal lines longer than 1 Sp are
+    removed: uniform staff lines hinder shift alignment, and uneven background artwork prevents whole-row removal.
+    Colored pixels (cursor, highlight box) are not comparable: they differ between screens whatever lies underneath."""
+    darkness, tinted = darkness_map(rgb, with_tinted=True)
+    ink = (darkness > 128).astype(np.uint8)
+    lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, int(round(spacing))), np.uint8))
+    ink = cv2.subtract(ink, lines)
+    comparable = tinted == 0
+    ink[:, :start] = ink[:, end:] = 0
+    comparable[:, :start] = comparable[:, end:] = False
+    return ink > 0, (cv2.dilate(ink, np.ones((3, 3), np.uint8)) > 0) & comparable, comparable
+
+
+def _overlaps(before: tuple[np.ndarray, ...], after: tuple[np.ndarray, ...]) -> tuple[np.ndarray, np.ndarray]:
+    """Compare two `_glyph_layers` at every shift at once: `after` drawn `s` columns further right on `before`, for s = 0, 1, ...
+    Returns `(distance, ink)` per shift: the share of ink not covered by the other screen (as in `signature_distance`) and the ink pixels compared."""
+    width = before[0].shape[1]
+    size = 2 * width
+    # Counting coinciding pixels at every shift is a cross-correlation, summed over rows; a few rows at a time keeps the spectra small.
+    hits, total = np.zeros(width + 1, np.complex128), np.zeros(width + 1, np.complex128)
+    for y in range(0, len(before[0]), 64):
+        (ink_a, grown_a, seen_a), (ink_b, grown_b, seen_b) = (
+            [np.fft.rfft(layer[y : y + 64].astype(np.float32), size) for layer in layers] for layers in (before, after)
+        )
+        hits += (ink_a * grown_b.conj() + grown_a * ink_b.conj()).sum(axis=0)
+        total += (ink_a * seen_b.conj() + seen_a * ink_b.conj()).sum(axis=0)
+    ink = np.rint(np.fft.irfft(total, size)[:width])
+    return 1.0 - np.rint(np.fft.irfft(hits, size)[:width]) / np.maximum(ink, 1.0), ink
+
+
+def _proven_shift(distance: np.ndarray, ink: np.ndarray, spacing: float) -> int | None:
+    """The shift whose overlap holds the most matching ink, or None when it holds too little or another shift matches at least half as much:
+    evenly repeated notes match shifted by a note, and a lone note matches any other."""
+    good = np.flatnonzero((distance <= _JOIN_DISTANCE) & (ink >= _JOIN_INK * spacing * spacing))
+    if not good.size:
+        return None
+    peaks = [run[np.argmin(distance[run])] for run in np.split(good, np.flatnonzero(np.diff(good) > 0.5 * spacing) + 1)]
+    best, *others = sorted(peaks, key=lambda shift: -ink[shift])
+    return None if others and ink[others[0]] >= 0.5 * ink[best] else int(best)
+
+
+def _longest_overlap(distance: np.ndarray, ink: np.ndarray, spacing: float, first: int) -> int | None:
+    """First matching local minimum from shift `first` on (longest overlap first): repeated chords per beat could match shifted by a beat,
+    whereas page turns usually resume near the start of the split measure."""
+    best: int | None = None
+    for shift in range(first, len(distance)):
+        if ink[shift] < 0.5 * spacing * spacing:  # Require at least 1-2 glyphs in the overlap
+            continue
+        if best is not None and distance[shift] >= distance[best]:
+            break
+        if distance[shift] <= _JOIN_DISTANCE:
+            best = shift
+    return best
+
+
+def _seam(before: np.ndarray, after: np.ndarray, shift: int, start: int, end: int) -> int:
+    """Column (on the earlier screen) where the picture switches to the later one: leaves out as much cursor and highlight box
+    (columns mostly not comparable) as possible, otherwise the middle of the overlap."""
+    lo = start + shift
+    kept = np.concatenate([[0], np.cumsum(before[:, lo:end].mean(axis=0) < 0.5)])
+    dropped = np.concatenate([[0], np.cumsum(after[:, start : end - shift].mean(axis=0) < 0.5)])
+    covered = kept + dropped[-1] - dropped
+    return lo + int(min(np.flatnonzero(covered == covered.min()), key=lambda column: abs(2 * column - (end - lo))))
 
 
 def _faded_until(rgb: np.ndarray, lines: list[float], spacing: float, left: int, first: int) -> int:
@@ -429,14 +519,6 @@ def _faded_until(rgb: np.ndarray, lines: list[float], spacing: float, left: int,
     if not faint.size or len(faint) < 0.7 * (faint[-1] + 1):
         return left
     return left + int(faint[-1]) + 1
-
-
-def _glyph_mask(rgb: np.ndarray, spacing: float) -> np.ndarray:
-    """Boolean mask of notation glyphs with horizontal lines longer than 1 Sp removed: uniform staff lines hinder shift
-    alignment, and uneven background artwork prevents whole-row removal."""
-    ink = (darkness_map(rgb) > 128).astype(np.uint8)
-    lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, int(round(spacing))), np.uint8))
-    return (ink > 0) & (lines == 0)
 
 
 def _short_last_row(crop: np.ndarray, gray: np.ndarray, color: np.ndarray, last: System) -> list[System]:
@@ -664,7 +746,7 @@ def _rest_left(darkness: np.ndarray, system: System, panel: int, right: int) -> 
     ink = (darkness[top : int(system.bottom + spacing) + 1, x0 : right - int(round(0.3 * spacing))] >= 128).astype(np.uint8)
     ink = cv2.subtract(ink, cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, int(round(2 * spacing))), np.uint8)))
     ys, xs = np.nonzero(ink)
-    lower = ys + top > staff.bottom + spacing
+    lower = (ys + top > staff.bottom + spacing) | (ys + top < staff.top - spacing)
     if lower.any() and not lower.all():
         echo = xs[lower].min(), xs[lower].max(), np.ptp(ys[lower])
         ys, xs = ys[~lower], xs[~lower]
@@ -779,7 +861,8 @@ def _system_measures(
             if end is not None and measure.layout and measure.layout[0][2] == "staff" and _header_only(patch, measure, end):
                 head_left = header_left = left
                 continue
-            if end is not None:
+            # A number printed past the header dodges the clef; a TAB on top has nothing to dodge, and only a tempo mark's stem ("1") would be read there.
+            if end is not None and not (measure.layout and measure.layout[0][1]):
                 # Keep the right bound clear of the next measure's number.
                 right_edge = min(end + HEAD_LABEL_RIGHT * spacing, measure.right - 1.0 * spacing)
                 span = (int(round(end - HEAD_LABEL_LEFT * spacing)), int(round(right_edge)))
@@ -868,6 +951,14 @@ def _beat_box(tinted: np.ndarray | None, system: System) -> np.ndarray | None:
         if system.spacing <= stop - start <= 4.0 * system.spacing:
             veil[max(0, start - 3) : stop + 3] = True
     return veil if veil.any() else None
+
+
+def under_cursor(measure: Measure) -> bool:
+    """Return True if a colored cursor or highlight box stands on this measure: some column is colored over at least half of the staves' height."""
+    if measure.tinted is None:
+        return False
+    top = int(measure.top) - measure.origin[1]
+    return bool(((measure.tinted[top : top + int(np.ceil(max(measure.lines))) + 1] > 0).mean(axis=0) >= 0.5).any())
 
 
 def _tinted_lines(tinted: np.ndarray | None, system: System) -> list[float]:
@@ -961,7 +1052,7 @@ def _clef_edge(system: System, darkness: np.ndarray) -> list[int]:
     if system.bars[0] - left < 4.0 * system.spacing:
         return []
     image = 255 - darkness
-    staff, *tab = sorted(system.staves, key=lambda item: item.top)
+    staff, *tab = system.staves
     if _clef_end(image, list(staff.lines), staff.spacing, left, system.bars[0]) is None:
         return _key_edge(image, staff, left, system.bars[0])
     if tab:
@@ -1161,7 +1252,7 @@ def _signature(patch: np.ndarray, measure: Measure) -> tuple[np.ndarray, tuple[i
     spacing = measure.spacing
     top = int(round(PAD_ABOVE * spacing))
     lo = int(round(top - 3.0 * spacing))
-    bottom = top + (measure.lines[-1] if measure.lines else 0)
+    bottom = top + max(measure.lines, default=0)
     hi = int(round(bottom + 3.0 * spacing))
     ink = patch[lo:hi] >= 150
     band = max(1, int(round(spacing * 0.12)))

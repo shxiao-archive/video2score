@@ -190,12 +190,31 @@ def _read_window(
     else:
         kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, int(round(0.3 * spacing)) | 1))
         faint_stems = _soft_stems(cv2.morphologyEx(no_lines.astype(np.uint8), cv2.MORPH_CLOSE, kernel), spacing, left_bar, right_bar)
+        if thick:
+            fainter = _soft_stems(_without_staff_lines(darkness >= 70, lines, spacing), spacing, left_bar, right_bar)
+            faint_stems = sorted(faint_stems + [stem for stem in fainter if all(abs(stem[0] - x) > 0.25 * spacing for x, _y0, _y1 in faint_stems)])
     faint_stems = [stem for stem in faint_stems if stem[2] - stem[1] >= 2.5 * spacing]
     events: list[Event] = []
     # Detect noteheads on the raw ink image (with staff lines): erasing lines splits noteheads centered on a line, while disk opening strips thin lines automatically.
     heads = _noteheads(ink, spacing, left_bar, right_bar, soft=crisp is not ink)
+    if thick:
+        # The thin stems of an enlarged small score fade before they reach their beam: the lower threshold follows them there, but not past the head at the other end,
+        # where it would run on into a tie or a number.
+        beams = cv2.erode(ink.astype(np.uint8), np.ones((max(2, int(round(0.3 * spacing))), 1), np.uint8)).astype(bool)
+
+        def beamed(x: int, end: int, far: int) -> int:
+            head = any(abs(hx - x) <= spacing and abs(hy - end) <= spacing for hx, hy, _hollow in heads)
+            return far if not head and _beam_from(beams, x, far, spacing) else end
+
+        for index, (x, y0, y1) in enumerate(stems):
+            far = next((faint for faint in faint_stems if abs(faint[0] - x) <= 0.15 * spacing and faint[1] <= y0 and y1 <= faint[2]), None)
+            if far is not None:
+                stems[index] = (x, beamed(x, y0, far[1]), beamed(x, y1, far[2]))
     heads, stems = _drop_flag_heads(heads, stems, spacing)
     heads = _drop_beam_heads(ink, heads, stems, spacing, lines)
+    if thick:
+        faint_stems = _drop_sweeps(beams, heads, faint_stems, spacing)[1]
+        heads, stems = _drop_sweeps(beams, heads, stems, spacing)
     heads = _check_whole_heads(ink, heads, stems, lines, spacing)
     heads = sorted(heads + _hollow_heads_on_stems(ink, stems, heads, lines, spacing, thick))
     heads = [head for head in heads if _ledgered(ink, head, lines, spacing)]
@@ -228,7 +247,7 @@ def _read_window(
             # Downward-stemmed grace notes: rotating 180 degrees reduces them to the upward-stem `_small_head` check.
             x, y0, y1 = event.stem
             event.small = _small_head(ink[::-1, ::-1], (width - 1 - x, height - 1 - y1, height - 1 - y0), spacing, widest=1.05)
-    events.extend(_rests(no_lines & crisp, lines, spacing, used, left_bar, right_bar, events, graces))
+    events.extend(_rests(_without_staff_lines(ink, lines, spacing, spill=True) & crisp, lines, spacing, used, left_bar, right_bar, events, graces))
     events.sort(key=lambda event: event.x)
     events = _drop_crowded_wholes(events, spacing)
     # Accent marks have faint thin strokes: detect with a lower darkness threshold.
@@ -282,8 +301,9 @@ def _without_shadows(darkness: np.ndarray, spacing: float) -> np.ndarray:
     return ink & ~(broad & (darkness < 170))
 
 
-def _without_staff_lines(ink: np.ndarray, lines: list[float], spacing: float) -> np.ndarray:
-    """Erase horizontal staff lines (only within narrow bands around line rows) and ledger lines."""
+def _without_staff_lines(ink: np.ndarray, lines: list[float], spacing: float, spill: bool = False) -> np.ndarray:
+    """Erase horizontal staff lines (only within narrow bands around line rows) and ledger lines.
+    `spill`: also the row beside a band when a soft line fills nearly its whole width, except where a stroke goes on."""
     mask = ink.astype(np.uint8)
     length = max(9, int(round(1.5 * spacing)))
     long_runs = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (length, 1)))
@@ -292,6 +312,9 @@ def _without_staff_lines(ink: np.ndarray, lines: list[float], spacing: float) ->
     for line in lines:
         row = int(round(line))
         band[max(0, row - reach) : row + reach + 1] = 1
+        for beside, beyond in ((row - reach - 1, row - reach - 2), (row + reach + 1, row + reach + 2)) if spill else ():
+            if 0 <= min(beside, beyond) and max(beside, beyond) < mask.shape[0] and long_runs[beside].mean() >= 0.8:
+                band[beside] = 1 - mask[beyond]
     # Ledger lines: shorter horizontal runs at 1 Sp intervals outside the staff, erased only on those rows.
     ledger = cv2.morphologyEx(
         mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(5, int(round(1.1 * spacing))), 1))
@@ -414,7 +437,36 @@ def _drop_flag_heads(
         if flags and not upward and any(abs(head[1] - y0) <= 0.6 * spacing for head in beside):
             fake_heads.update(flags)
             fake_stems.update(stem for stem in stems if 0.8 * spacing <= stem[0] - x <= 1.5 * spacing and y0 <= stem[1] and stem[2] <= y1)
+        elif upward:
+            # The flag of an upward stem hangs inside the stem's span as well; unlike a neighbor's stem it carries no head at either end.
+            fake_stems.update(
+                (sx, s0, s1) for sx, s0, s1 in stems
+                if 0.8 * spacing <= sx - x <= 1.5 * spacing and y0 + spacing <= s0 and s1 <= y1
+                and not any(abs(hx - sx) <= spacing and min(abs(hy - s0), abs(hy - s1)) <= 0.6 * spacing for hx, hy, _hollow in heads)
+            )
     return [head for head in heads if head not in fake_heads], [stem for stem in stems if stem not in fake_stems]
+
+
+def _drop_sweeps(
+    beams: np.ndarray, heads: list[tuple[float, float, bool]], stems: list[tuple[int, int, int]], spacing: float
+) -> tuple[list[tuple[float, float, bool]], list[tuple[int, int, int]]]:
+    """In an enlarged small score a thin stem can fade and leave its bold flag: replace a flag's sweep that passes for an upward stem, with the flag's foot as its head, by the downward stem it belongs to.
+    An upward stem rises far above its top head and a downward one hangs on the head's left: a stroke starting beside the right of a head is that head's flag,
+    ending where the real stem ends. The end of a beam beside the top of an upward stem can look the same: `beams` (thick ink, see `_beam_from`) tells them apart."""
+    fake_heads: set[tuple[float, float, bool]] = set()
+    fake_stems: set[tuple[int, int, int]] = set()
+    real: list[tuple[int, int, int]] = []
+    for x, y0, y1 in stems:
+        left = [head for head in heads if 0.3 * spacing <= x - head[0] <= 0.9 * spacing]
+        top = next((head for head in left if abs(head[1] - y0) <= 0.7 * spacing), None)
+        foot = next((head for head in left if y1 - 0.6 * spacing <= head[1] <= y1 + spacing), None)
+        if top is None or foot is None or foot[1] - top[1] < 1.8 * spacing or _beam_from(beams, x, y0, spacing):
+            continue
+        fake_heads.add(foot)
+        fake_stems.add((x, y0, y1))
+        if not any(0 < top[0] - stem[0] <= 0.8 * spacing and stem[1] <= top[1] + 0.6 * spacing and stem[2] >= foot[1] for stem in stems):
+            real.append((int(round(top[0] - 0.4 * spacing)), int(top[1]), int(round(foot[1] + 0.5 * spacing))))
+    return [head for head in heads if head not in fake_heads], sorted([stem for stem in stems if stem not in fake_stems] + real)
 
 
 def _drop_beam_heads(

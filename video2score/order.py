@@ -8,7 +8,7 @@ from __future__ import annotations
 import bisect
 import itertools
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -49,9 +49,15 @@ def arrange(slots: list[Slot], rows: Iterable[tuple[int, ...]] = ()) -> tuple[li
         return slots, Summary(0, 0, 0, 0, 0, 0)
     readings = _heed_right(slots, _read_all(slots, generic_bank()))
     _vote_all(slots, readings)
-    samples = _trusted_samples(slots, readings)
+    samples = _trusted_samples(slots, readings, harvest)
     if samples:
         readings = _heed_right(slots, _read_all(slots, adapted_bank(samples)))
+        _vote_all(slots, readings)
+    # Numbers at system starts only are few: the digits they teach correct more of them, which may teach the digits still missing.
+    learned: set[int] = set()
+    while not samples and (counted := _trusted_samples(slots, readings, harvest_counted)).keys() - learned:
+        learned |= counted.keys()
+        readings = _heed_right(slots, _read_all(slots, adapted_bank(counted, 2)))
         _vote_all(slots, readings)
     if _unnumbered(slots):
         for slot in slots:
@@ -68,10 +74,12 @@ def arrange(slots: list[Slot], rows: Iterable[tuple[int, ...]] = ()) -> tuple[li
     slots, absorbed = _absorb(slots, readings)
     slots, tucked = _tuck_tail(slots)
     slots, faded = _drop_faded(slots)
+    slots, blank = _drop_blank_tail(slots)
     slots, dropped = _drop_redundant(slots, proven)
-    merged += absorbed + tucked + faded + dropped
+    merged += absorbed + tucked + faded + blank + dropped
     _fill_from_neighbours(slots, readings)
     cleared += _clear_outliers(slots)
+    _count_ends(slots)
     read = sum(1 for slot in slots if slot.number is not None)
     return slots, Summary(read, len(slots), moved, merged, split, cleared + misread + misread_first)
 
@@ -91,8 +99,11 @@ _FIRST_WITHIN = 3.0
 
 
 def _clear_late_first(slots: list[Slot]) -> int:
-    """Clear slots misread as 1 from truncated numbers: either appearing late, or visually identical to a nearby slot whose number starts/ends with 1 (e.g., 17)."""
+    """Clear slots misread as 1 from truncated numbers: appearing late, below another system, or visually identical to a nearby slot whose number starts/ends with 1 (e.g., 17)."""
     earliest = min(slot.first_seconds for slot in slots)
+    highest: dict[int, int] = {}
+    for item in (item for slot in slots for item in slot.observations):
+        highest[item.frame] = min(item.row, highest.get(item.frame, item.row))
     cleared = 0
     for index, slot in enumerate(slots):
         if slot.number != 1:
@@ -104,7 +115,9 @@ def _clear_late_first(slots: list[Slot]) -> int:
             and same_measure(slot.latest, other.latest)
             for other in nearby
         )
-        if twin or slot.first_seconds > earliest + _FIRST_WITHIN:
+        # Measure 1 has no system above it; a "1" down there is the stem of a tempo mark's note.
+        lower = all(item.row > highest[item.frame] for item in slot.observations)
+        if twin or lower or slot.first_seconds > earliest + _FIRST_WITHIN:
             slot.number, slot.number_score = None, 0.0
             cleared += 1
     return cleared
@@ -181,6 +194,9 @@ def rescue(slots: list[Slot], fragments: list[Slot], opening: Slot | None = None
     if not fragments:
         return slots, 0
     fragments, whole = _replace_covered(slots, fragments)
+    count = len(slots)
+    slots, fragments = _place_stitched(slots, fragments)
+    whole += len(slots) - count
     bank = generic_bank()
     found: dict[int, list[Slot]] = {}
     # Trailing sequential numbers corroborate themselves, so allow a slightly lower confidence threshold (observed 0.6997).
@@ -260,9 +276,36 @@ def rescue(slots: list[Slot], fragments: list[Slot], opening: Slot | None = None
     return result, added
 
 
+def _place_stitched(slots: list[Slot], fragments: list[Slot]) -> tuple[list[Slot], list[Slot]]:
+    """Insert stitched measures whose place the pictures prove (`Slot.proven`): the slots seen right before and after them (`Slot.between`)
+    ended up next to each other. Works without measure numbers; numbers that were read must leave exactly that much room and not disagree.
+    Returns `(slots, remaining_fragments)`."""
+    result = list(slots)
+    proven = (item for item in fragments if item.proven and item.between is not None and None not in item.between)
+    for (before, after), group in itertools.groupby(proven, key=lambda item: item.between):
+        pieces = list(group)
+        index = next((index for index, (left, right) in enumerate(zip(result, result[1:]), start=1) if left.holds(before) and right.holds(after)), None)
+        if index is None:
+            continue
+        # A multirest covers an unknown count of numbers.
+        first, last = None if is_multirest(result[index - 1].latest) else result[index - 1].number, result[index].number
+        if first is not None and last is not None and last - first != len(pieces) + 1:
+            continue
+        start = first + 1 if first is not None else last - len(pieces) if last is not None else None
+        if start is not None:
+            read = [_vote([read_measure(item, generic_bank()) for item in piece.observations]) for piece in pieces]
+            if any(score >= CONFIDENT and number != start + offset and not _truncated(number, start + offset) for offset, (number, score) in enumerate(read)):
+                continue
+            for offset, piece in enumerate(pieces):
+                piece.number, piece.number_score = start + offset, 0.5
+        result[index:index] = pieces
+    placed = {id(slot) for slot in result}
+    return result, [fragment for fragment in fragments if id(fragment) not in placed]
+
+
 def _replace_covered(slots: list[Slot], fragments: list[Slot]) -> tuple[list[Slot], int]:
     """Replace any slot whose left side was covered by a fixed header panel after a page turn (always at the left edge, see `_is_tail`)
-    with its stitched full measure from `fragments` (produced by `measures.join_turn`).
+    with its stitched full measure from `fragments` (produced by `measures.join_screens`).
     Matched by aligning its left barline to the preceding measure's right barline, since its number often falls on the seam/cursor.
     Returns `(remaining_fragments, replaced_count)`."""
     edge = min(item.left for slot in slots for item in slot.observations)
@@ -322,8 +365,9 @@ def _vote(readings: list[Reading | None]) -> tuple[int | None, float]:
 def _trusted_samples(
     slots: list[Slot],
     readings: dict[int, list[Reading | None]],
+    gather: Callable[..., dict[int, list[np.ndarray]]],
 ) -> dict[int, list[np.ndarray]]:
-    return harvest([slot.number for slot in slots], [readings[id(slot)] for slot in slots])
+    return gather([slot.number for slot in slots], [readings[id(slot)] for slot in slots])
 
 
 def harvest(
@@ -339,25 +383,43 @@ def harvest(
     """
     samples: dict[int, list[np.ndarray]] = {}
 
-    def add(number: int, found: list[Reading | None]) -> None:
-        text = str(number)
-        for item in found:
-            if item is None or len(item.canvases) != len(text):
-                continue
-            for digit, canvas in zip(text, item.canvases):
-                samples.setdefault(int(digit), []).append(canvas)
-
     for index, number in enumerate(numbers):
         before = numbers[index - 1] if index > 0 else None
         after = numbers[index + 1] if index + 1 < len(numbers) else None
         if before is not None and after is not None and after - before == 2:
-            add(before + 1, readings[index])
+            _add_glyphs(samples, before + 1, readings[index])
             continue
         if number is None:
             continue
         if before == number - 1 or after == number + 1:
-            add(number, [item for item in readings[index] if item is not None and item.number == number])
+            _add_glyphs(samples, number, [item for item in readings[index] if item is not None and item.number == number])
     return samples
+
+
+def harvest_counted(
+    numbers: list[int | None],
+    readings: list[list[Reading | None]],
+) -> dict[int, list[np.ndarray]]:
+    """`harvest` for numbers printed at system starts only, which never stand next to each other: two of them corroborate each other when
+    they are exactly as many slots apart as their numbers say, and then every slot in between must be the number the count gives."""
+    samples: dict[int, list[np.ndarray]] = {}
+    offsets = [None if number is None else number - index for index, number in enumerate(numbers)]
+    for index, number in enumerate(numbers):
+        before, after = (set(part) - {None} for part in (offsets[:index], offsets[index + 1 :]))
+        if len(before & after) == 1:
+            _add_glyphs(samples, index + (before & after).pop(), readings[index])
+        elif offsets[index] in before | after:
+            _add_glyphs(samples, number, [item for item in readings[index] if item is not None and item.number == number])
+    return samples
+
+
+def _add_glyphs(samples: dict[int, list[np.ndarray]], number: int, found: list[Reading | None]) -> None:
+    text = str(number)
+    for item in found:
+        if item is None or len(item.canvases) != len(text):
+            continue
+        for digit, canvas in zip(text, item.canvases):
+            samples.setdefault(int(digit), []).append(canvas)
 
 
 def _heed_right(slots: list[Slot], readings: dict[int, list[Reading | None]]) -> dict[int, list[Reading | None]]:
@@ -483,11 +545,14 @@ def _agree_in_rows(slots: list[Slot], rows: Iterable[tuple[int, ...]]) -> set[in
         ranked = [(*found, run) for run in waiting if (found := base_of(run)) is not None]
         if not ranked:
             break
-        _votes, _exact, base, run = max(ranked)
+        _votes, exact, base, run = max(ranked)
         waiting.discard(run)
         due = dict(zip(run, itertools.count(base)))
+        # Neighbors can back each other up with the same digit confused (18, 19 beside 50, 51, 52): one mistake repeated, which gives way to a larger exact majority.
+        odd = {key for key in run if key in known and known[key].number not in (None, due[key])}
+        repeated = exact > len(odd) > 1 and len(slips := {_slip(known[key].number, due[key]) for key in odd}) == 1 and None not in slips
         # Don't treat a misread about to be overwritten as holding its number (e.g., 4 misread as 1 frees 1 for the real measure 1).
-        held = {known[key].number for key in run if key in known and not misread(key, due[key])}
+        held = {known[key].number for key in run if key in known and not misread(key, due[key]) and not (repeated and key in odd)}
         for number, key in enumerate(run, start=base):
             slot = known.get(key)
             # Don't number slots that only have truncated observations; doing so would displace the full copy appearing later.
@@ -501,7 +566,7 @@ def _agree_in_rows(slots: list[Slot], rows: Iterable[tuple[int, ...]]) -> set[in
             if slot.number != number:
                 if number in held:
                     continue
-                if slot.number is not None and not misread(key, number):
+                if slot.number is not None and not misread(key, number) and not repeated:
                     continue
                 slot.number, slot.number_score = number, _SURE_MERGE
             # Self-read and row-corroborated numbers rank above pure neighbor-inferred ones (`_longest_increasing` prefers > `_SURE_MERGE`).
@@ -509,6 +574,13 @@ def _agree_in_rows(slots: list[Slot], rows: Iterable[tuple[int, ...]]) -> set[in
                 slot.number_score = _SURE_MERGE + 0.05
             settled.add(key)
     return settled
+
+
+def _slip(read: int, number: int) -> tuple[int, str, str] | None:
+    """The only digit in which two numbers of equal length differ, as (place, read, printed); None if they differ otherwise."""
+    pairs = list(zip(str(read), str(number)))
+    slips = [(place, a, b) for place, (a, b) in enumerate(pairs) if a != b]
+    return slips[0] if len(slips) == 1 and len(str(read)) == len(str(number)) else None
 
 
 def _ends_of(read: int, number: int) -> bool:
@@ -616,6 +688,29 @@ def _drop_faded(slots: list[Slot]) -> tuple[list[Slot], int]:
         return starts and any(abs(item.right - piece.right) <= near and item.left > piece.left + near for item in page)
 
     kept = [slot for index, slot in enumerate(slots) if index <= last or not runs_together(slot.latest)]
+    return kept, len(slots) - len(kept)
+
+
+def _numbered_throughout(slots: list[Slot]) -> bool:
+    """Return True if most slots read a number of their own; otherwise the score prints numbers at system starts only."""
+    return 2 * sum(slot.number_score > 0.5 for slot in slots) > len(slots)
+
+
+def _drop_blank_tail(slots: list[Slot]) -> tuple[list[Slot], int]:
+    """In a score numbering every measure, drop trailing unnumbered slots that hold bare staff lines only: the stretch between the final barline
+    and the edge of a score panel sliding out of view. Returns `(kept_slots, dropped_count)`."""
+    if not _numbered_throughout(slots):
+        return slots, 0
+    last = max(index for index, slot in enumerate(slots) if slot.number is not None)
+
+    def blank(piece: Measure) -> bool:
+        spacing, (x, y) = piece.spacing, piece.origin
+        inside = piece.darkness[:, int(piece.left - x + 1.2 * spacing) : max(0, int(piece.right - x - 1.2 * spacing))] >= 110
+        top = piece.top - y
+        rows = [row for row in range(int(top), min(len(inside), int(top + max(piece.lines)))) if all(abs(row - top - line) > 0.2 * spacing for line in piece.lines)]
+        return bool(inside.shape[1]) and float(inside[rows].sum()) < 0.1 * spacing**2
+
+    kept = [slot for index, slot in enumerate(slots) if index <= last or not blank(slot.latest)]
     return kept, len(slots) - len(kept)
 
 
@@ -777,6 +872,24 @@ def _fill_from_neighbours(
                 slot.number = before + offset
                 slot.number_score = 0.5
         index = end
+
+
+def _count_ends(slots: list[Slot]) -> None:
+    """With numbers printed at system starts only (few slots read their own), nothing beyond the first and last read number
+    lets `_fill_from_neighbours` number the opening and closing measures: count them off instead. An opening multirest is measure 1."""
+    numbered = [index for index, slot in enumerate(slots) if slot.number is not None]
+    if len(numbered) < 4 or _numbered_throughout(slots):
+        return
+    first, last = numbered[0], numbered[-1]
+    if slots[first].number > first and not any(is_multirest(slot.latest) for slot in slots[1:first]):
+        for index in range(first):
+            slots[index].number, slots[index].number_score = slots[first].number - first + index, 0.5
+        if is_multirest(slots[0].latest):
+            slots[0].number = 1
+    for index in range(last + 1, len(slots)):
+        if is_multirest(slots[index - 1].latest):
+            break
+        slots[index].number, slots[index].number_score = slots[index - 1].number + 1, 0.5
 
 
 def _merge(slots: list[Slot]) -> tuple[list[Slot], int, int]:

@@ -168,11 +168,11 @@ def find_staves(gray: np.ndarray, cover: float = 0.40) -> list[Staff]:
             used[index] = True
         found.append(tuple(lines))
     found.sort(key=lambda lines: lines[0])
-    for index, (upper, lower) in enumerate(zip(found, found[1:])):
+    for index, upper in enumerate(found):
         spacing = (upper[-1] - upper[0]) / (len(upper) - 1)
-        if len(upper) != 4 or lower[0] - upper[-1] > _TAB_APART * spacing or (lower[-1] - lower[0]) / (len(lower) - 1) < 1.15 * spacing:
+        if len(upper) != 4 or not _beside_tab(found, index):
             continue
-        # Paired directly above a wider-spaced TAB, this group must be a 5-line standard staff: if its top or bottom line
+        # Paired with a wider-spaced TAB right below or above, this group must be a 5-line standard staff: if its top or bottom line
         # was obscured by ties/notes slightly below `cover` (common near the end of horizontal scrolling scores where lines
         # span only ~40% of frame width), recover it at a lower threshold. Ledger lines are much sparser and excluded.
         if faint is None:
@@ -189,11 +189,10 @@ def find_staves(gray: np.ndarray, cover: float = 0.40) -> list[Staff]:
             ends = [(filled, y) for y in line_centers(gray, cover * 0.5, thin) if at_end(y) and (filled := _row_filled(gray, thin, y)) >= 0.9]
         if ends:
             found[index] = tuple(sorted(upper + (max(ends)[1],)))
-    for index, (upper, lower) in enumerate(zip(found, found[1:])):
-        # Paired directly above a noticeably wider-spaced group (TAB, same ratio as _mark_five_string_tab), this upper group
+    for index, upper in enumerate(found):
+        # Paired directly with a noticeably wider-spaced group (TAB, same ratio as _mark_five_string_tab), this group
         # must be a 5-line standard staff: one outer line of the 6 is a row of beams one staff space away; drop the sparser outer line.
-        spacing = (upper[-1] - upper[0]) / (len(upper) - 1)
-        if len(upper) == 6 and lower[0] - upper[-1] <= _TAB_APART * spacing and (lower[-1] - lower[0]) / (len(lower) - 1) >= 1.15 * spacing:
+        if len(upper) == 6 and _beside_tab(found, index):
             found[index] = upper[1:] if _row_extent(thin, upper[0])[0] < _row_extent(thin, upper[-1])[0] else upper[:-1]
     staves: list[Staff] = []
     for lines in found:
@@ -201,6 +200,16 @@ def find_staves(gray: np.ndarray, cover: float = 0.40) -> list[Staff]:
         left, right = _line_extent(thin, lines, spacing)
         staves.append(Staff(lines=lines, spacing=spacing, left=left, right=right))
     return staves
+
+
+def _beside_tab(found: list[tuple[float, ...]], index: int) -> bool:
+    """Return True if the next group below or above this one is close and noticeably wider-spaced, i.e. its TAB."""
+    lines = found[index]
+    spacing = (lines[-1] - lines[0]) / (len(lines) - 1)
+    return any(
+        max(other[0] - lines[-1], lines[0] - other[-1]) <= _TAB_APART * spacing and (other[-1] - other[0]) / (len(other) - 1) >= 1.15 * spacing
+        for other in found[max(0, index - 1) : index] + found[index + 1 : index + 2]
+    )
 
 
 def _row_extent(thin: np.ndarray, y: float) -> tuple[float, int]:
@@ -263,8 +272,9 @@ def find_systems(
 
     def staff_bars(staff: Staff) -> tuple[list[int], list[int]]:
         """Return 85%-span and 50%-span barline candidates. Darkness and hue are evaluated per line, so filter their union once before splitting."""
-        full = strong_bars(ink, staff.top, staff.bottom, 0.85)
-        part = strong_bars(ink, staff.top, staff.bottom, 0.5)
+        dark = _dark_share(gray, staff)
+        full = strong_bars(ink, staff.top, staff.bottom, 0.85, dark)
+        part = strong_bars(ink, staff.top, staff.bottom, 0.5, dark)
         kept = set(_line_coloured(rgb, gray, staff, _dark_bars(gray, staff, sorted(set(full) | set(part)))))
         return [x for x in full if x in kept], [x for x in part if x in kept]
 
@@ -273,7 +283,7 @@ def find_systems(
     # When the paired staff has a full barline, 50% coverage on the other staff suffices (a fixed corner watermark can occlude part of a barline).
     partial = [part for _full, part in found_bars]
     systems: list[System] = []
-    for members in _system_groups(staves, bars):
+    for members in _system_groups(staves, bars, ink):
         chosen = [staves[index] for index in members]
         tab = [index for index in members if staves[index].kind == "tab"]
         bar_index = tab[0] if tab else members[0]
@@ -323,6 +333,9 @@ def find_systems(
                 if thin is not None and float(thin[gap_top:gap_bottom, max(0, x - 1) : x + 2].any(axis=1).mean()) > 0.3:
                     continue
                 found.append(x)
+            # A score fading in or out has no barlines of full strength.
+            if len(found) >= 2:
+                found += _hairline_bars(rgb, gray, ordered, columns3, found)
             found.sort()
         if found:
             found = [_beside_outline(ink, chosen, x) for x in found]
@@ -344,15 +357,17 @@ def _through_band(thin: np.ndarray, gray: np.ndarray, staves: list[Staff], x: in
     for merged double barlines). Large background luminance differences across `x` indicate a box/page edge rather than a cursor."""
     first = min(staves, key=lambda staff: staff.top)
     last = max(staves, key=lambda staff: staff.bottom)
+    # Cursors reach out by standard staff spaces, also above a wider-spaced TAB on top.
+    unit = next((staff.spacing for staff in staves if staff.kind == "staff"), first.spacing)
     spans = (
-        (first.top - 2.5 * first.spacing, first.top - 0.5 * first.spacing),
+        (first.top - 2.5 * unit, first.top - 0.5 * unit),
         (last.bottom + 0.5 * last.spacing, last.bottom + 2.5 * last.spacing),
     )
     columns = slice(max(0, x - 7), x + 8)
     outside = []
     for below, (low, high) in enumerate(spans):
         y0, y1 = max(0, int(round(low))), min(thin.shape[0], int(round(high)))
-        if y1 - y0 < 0.9 * first.spacing:
+        if y1 - y0 < 0.9 * unit:
             return False
         line = thin[y0:y1, max(0, x - 2) : x + 3].any(axis=1)
         covered = gray[y0:y1, max(0, x - 1) : x + 2].max(axis=1) < 140
@@ -363,13 +378,14 @@ def _through_band(thin: np.ndarray, gray: np.ndarray, staves: list[Staff], x: in
             y0 = int(round(last.bottom)) + 3
             line = thin[y0:y1, max(0, x - 2) : x + 3].any(axis=1)
             y1 = y0 + (len(line) if line.all() else int(np.argmin(line)))
-            if y1 - y0 < 0.9 * first.spacing:
+            if y1 - y0 < 0.9 * unit:
                 return False
             line = line[: y1 - y0]
         # Inspect only rows where the thin line is visible (rows covered by noteheads have ink on both sides).
         shown = gray[y0:y1][line]
         left, right = shown[:, max(0, x - 12) : max(1, x - 5)], shown[:, x + 6 : x + 13]
-        if right.size and abs(float(np.median(left)) - float(np.median(right))) > 40:
+        # Above the staves, a number printed on one side of the cursor darkens that side but leaves some of its paper.
+        if right.size and all(abs(float(np.percentile(left, part)) - float(np.percentile(right, part))) > 40 for part in ((50,) if below else (50, 90))):
             return False
         outside.append(shown[:, columns].min(axis=1))
     rows = [row for staff in staves for row in range(int(staff.top) + 1, int(staff.bottom)) if all(abs(row - line) > 2 for line in staff.lines)]
@@ -431,6 +447,7 @@ def _dashed_bars(gray: np.ndarray, staff: Staff, columns3: np.ndarray | None = N
         return []
     thin = _thin_dark(gray, axis=1) if columns3 is None else columns3
     band = thin[rows, staff.left : staff.right] & (gray[rows, staff.left : staff.right] < 160)
+    dark = _dark_share(gray, staff)
     fraction = band.mean(axis=0)
     starts = np.diff(np.vstack([np.zeros((1, band.shape[1]), bool), band]).astype(np.int8), axis=0) == 1
     runs = starts.sum(axis=0)
@@ -458,15 +475,27 @@ def _dashed_bars(gray: np.ndarray, staff: Staff, columns3: np.ndarray | None = N
         if any(space and not 0.05 < float(column[space].mean()) < 0.95 for space in spaces):
             continue
         # A dashed barline is an isolated thin line with empty flanks a few pixels away (unlike clefs or vertical strokes of 'T'/'A'/'B').
-        side = [column for offset in range(3, 7) for column in (group[0] - offset, group[-1] + offset) if 0 <= column < band.shape[1]]
-        if side and float(band[:, side].mean()) > 0.08:
+        # Count thick strokes too: the stacked "4"s of a meter printed on both staves are otherwise broken stems with thin flanks.
+        side = [staff.left + column for offset in range(3, 7) for column in (group[0] - offset, group[-1] + offset) if 0 <= column < band.shape[1]]
+        if side and float(dark[side].mean()) > 0.08:
             continue
         found.append(staff.left + int(round(sum(group) / len(group))))
     return found
 
 
+def _dark_share(gray: np.ndarray, staff: Staff) -> np.ndarray:
+    """Per image column, the share of the rows between the staff lines that is ink of any thickness."""
+    lines = [int(round(y)) for y in staff.lines]
+    between = [row for row in range(max(0, lines[0]), min(gray.shape[0], lines[-1] + 1)) if all(abs(row - line) > 2 for line in lines)]
+    if not between:
+        return np.zeros(gray.shape[1])
+    paper = float(np.percentile(gray[lines[0] : lines[-1] + 1, staff.left : staff.right], 75))
+    level = float(np.median(gray[lines, staff.left : staff.right]))
+    return (gray[between] < min(160.0, (level + paper) / 2.0)).mean(axis=0)
+
+
 def _mark_five_string_tab(staves: list[Staff]) -> list[Staff]:
-    """When two 5-line staves are stacked closely and the lower one has noticeably wider spacing, mark the lower one as a 5-string bass TAB (GP TAB spacing is ~1.5x standard staff)."""
+    """When two 5-line staves are stacked closely and one has noticeably wider spacing, mark that one as a 5-string bass TAB (GP TAB spacing is ~1.5x standard staff)."""
     from dataclasses import replace
 
     marked = list(staves)
@@ -475,9 +504,11 @@ def _mark_five_string_tab(staves: list[Staff]) -> list[Staff]:
         a, b = marked[upper], marked[lower]
         if a.count != 5 or b.count != 5 or a.tab_hint:
             continue
-        close = b.top - a.bottom <= _TAB_APART * a.spacing
+        close = b.top - a.bottom <= _TAB_APART * min(a.spacing, b.spacing)
         if close and b.spacing >= 1.15 * a.spacing:
             marked[lower] = replace(b, tab_hint=True)
+        elif close and a.spacing >= 1.15 * b.spacing:
+            marked[upper] = replace(a, tab_hint=True)
     return marked
 
 
@@ -656,6 +687,42 @@ def bar_ink(
     return np.where(ink, np.uint8(255), np.uint8(0))
 
 
+def _hairline_bars(rgb: np.ndarray, gray: np.ndarray, staves: list[Staff], columns3: np.ndarray, found: list[int]) -> list[int]:
+    """Barlines no darker than the staff lines, besides those `found`: low-resolution scores print both as a gray hairline, whose shade depends on
+    where it falls between pixels. `staves`: standard staff and TAB of one system, from top to bottom."""
+    lines = [[int(round(y)) for y in staff.lines] for staff in staves]
+    level = max(140.0, *(float(np.median(gray[rows, staff.left : staff.right])) + 8.0 for rows, staff in zip(lines, staves)))
+    faint = columns3 & (gray < level)
+    gap = faint[int(staves[0].bottom + staves[0].spacing) : int(staves[-1].top - staves[0].spacing)]
+    columns = []
+    for rows, staff in zip(lines, staves):
+        ink = faint.copy()
+        for row in rows:
+            ink[max(0, row - 2) : row + 3] |= gray[max(0, row - 2) : row + 3] < 140
+        # As with darker barlines, half of the closer-spaced standard staff is enough when the line crosses all of TAB.
+        cover = 0.85 if staff.kind == "tab" else 0.5
+        bars = strong_bars(np.where(ink, np.uint8(255), np.uint8(0)), staff.top, staff.bottom, cover, _dark_share(gray, staff))
+        columns.append(_line_coloured(rgb, gray, staff, bars))
+    # Within 2 Sp of a barline it is another stroke or the rim of that barline.
+    apart = 2.0 * min(staff.spacing for staff in staves)
+    between = [row for staff in staves for row in range(int(staff.top) + 1, int(staff.bottom)) if all(abs(row - line) > 2 for line in staff.lines)]
+
+    def shade(x: int) -> float:
+        return float(np.median(gray[between, max(0, x - 2) : x + 3].min(axis=1)))
+
+    # Such a score has light barlines throughout: a single light one among black ones lies under an overlay fading in or out.
+    lightest = float(np.median([shade(bar) for bar in found])) + 50.0
+    return [
+        x
+        for x in columns[0]
+        if all(any(abs(x - other) <= 3 for other in column) for column in columns[1:])
+        and all(abs(x - bar) > apart for bar in found)
+        and shade(x) <= lightest
+        # A cursor is as dark between the staves as on them; next to a stem, the center found lies a few pixels off the cursor.
+        and not (len(gap) and float(gap[:, max(0, x - 6) : x + 7].any(axis=1).mean()) > 0.3)
+    ]
+
+
 def chroma(rgb: np.ndarray) -> np.ndarray:
     """Max RGB channel minus min RGB channel: near 0 for neutrals/grays, high for colored highlights and playheads."""
     red, green, blue = cv2.split(rgb)
@@ -739,11 +806,18 @@ def _line_extent(thin: np.ndarray, lines: tuple[float, ...], spacing: float) -> 
     return int(columns[starts[best]]), int(columns[ends[best]]) + 1
 
 
-def _system_groups(staves: list[Staff], bars: list[list[int]]) -> list[list[int]]:
-    """Pair each standard staff with its nearest TAB. Standalone TAB staves are never merged with each other."""
+def _system_groups(staves: list[Staff], bars: list[list[int]], ink: np.ndarray) -> list[list[int]]:
+    """Pair each standard staff with the TAB sharing its system line, else with its nearest TAB below or above.
+    Standalone TAB staves are never merged with each other."""
     partner: dict[int, int] = {}
+    # In page view the TAB of the next system can be nearer than a staff's own TAB, so settle pairs proven by the system line first.
+    for index in range(len(staves) - 1):
+        if {staves[index].kind, staves[index + 1].kind} == {"staff", "tab"} and _linked(ink, staves[index], staves[index + 1]):
+            tab, staff = sorted((index, index + 1), key=lambda item: staves[item].kind == "staff")
+            if tab not in partner and staff not in partner.values() and len(bars[tab]) >= 2:
+                partner[tab] = staff
     for index, staff in enumerate(staves):
-        if staff.kind != "staff":
+        if staff.kind != "staff" or index in partner.values():
             continue
         best: int | None = None
         best_distance: float | None = None
@@ -754,7 +828,7 @@ def _system_groups(staves: list[Staff], bars: list[list[int]]) -> list[list[int]
                 continue
             distance = max(0.0, max(staff.top, candidate.top) - min(staff.bottom, candidate.bottom))
             limit = max((staff.bottom - staff.top) * 2.2, staff.spacing * 8.0)
-            if candidate.spacing >= 1.15 * staff.spacing and candidate.top > staff.bottom:
+            if candidate.spacing >= 1.15 * staff.spacing:
                 limit = max(limit, staff.spacing * _TAB_APART)
             if distance <= limit and (best_distance is None or distance < best_distance):
                 best = other
@@ -771,8 +845,19 @@ def _system_groups(staves: list[Staff], bars: list[list[int]]) -> list[list[int]
     return groups
 
 
-def strong_bars(ink: np.ndarray, top: float, bottom: float, cover: float = 0.85) -> list[int]:
-    """Detect thin vertical lines spanning at least `cover` of the staff height; on TAB these are barlines, as stems rarely span the full height."""
+def _linked(ink: np.ndarray, upper: Staff, lower: Staff) -> bool:
+    """Return True if a vertical line at the left end of both staves runs on through the gap between them: the system line."""
+    reach = max(3, int(round(0.3 * min(upper.spacing, lower.spacing))))
+    if abs(upper.left - lower.left) > 2 * reach:
+        return False
+    left = min(upper.left, lower.left)
+    gap = ink[int(upper.bottom) + 3 : int(lower.top) - 2, max(0, left - reach) : max(upper.left, lower.left) + reach + 1] > 0
+    return bool(gap.size and gap.any(axis=1).mean() >= 0.9)
+
+
+def strong_bars(ink: np.ndarray, top: float, bottom: float, cover: float = 0.85, dark: np.ndarray | None = None) -> list[int]:
+    """Detect thin vertical lines spanning at least `cover` of the staff height; on TAB these are barlines, as stems rarely span the full height.
+    `dark` (`_dark_share`): keeps the strokes of a meter printed right after a barline from being averaged into it."""
     y0 = int(round(top))
     y1 = int(round(bottom))
     if y1 - y0 < 8 or ink.shape[1] < 8:
@@ -789,11 +874,21 @@ def strong_bars(ink: np.ndarray, top: float, bottom: float, cover: float = 0.85)
             groups.append([column])
     # Solid filled blocks span many columns; even a thick final barline is narrower than 25% of the staff height.
     widest = max(4, int((y1 - y0) * 0.25))
-    centers = [
-        int(round(sum(group) / len(group)))
-        for group in groups
-        if len(group) <= widest
-    ]
+    groups = [group for group in groups if len(group) <= widest]
+    centers = [int(round(sum(group) / len(group))) for group in groups]
+    if dark is not None:
+        # A digit's stem stops short of the outer lines and has the rest of the digit beside it (ink from top to bottom there is another barline stroke or a dark background).
+        full = [float(fraction[group].max()) >= 0.95 for group in groups]
+        bars = [center for center, whole in zip(centers, full) if whole]
+
+        def is_glyph(group: list[int]) -> bool:
+            sides = [side for side in (dark[max(0, group[0] - 6) : max(0, group[0] - 2)], dark[group[-1] + 3 : group[-1] + 7]) if side.size]
+            return any(side.mean() > 0.25 for side in sides) and all(side.max() < 0.95 for side in sides)
+
+        centers = [
+            center for center, whole, group in zip(centers, full, groups)
+            if whole or not any(abs(center - bar) <= 32 for bar in bars) or not is_glyph(group)
+        ]
     merged: list[int] = []
     for center in centers:
         if merged and center - merged[-1] <= 14:

@@ -17,6 +17,7 @@ from __future__ import annotations
 import copy
 import hashlib
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -61,6 +62,13 @@ class Slot:
     # Key and time signature read from the pinned header while this was the first full measure beside it (FrameMeasures.pinned_key/pinned_meter), one vote per frame.
     pinned_keys: Counter = field(default_factory=Counter)
     pinned_meters: Counter = field(default_factory=Counter)
+    # Stitched measures only (measures.join_screens): ids of the slots right before and after the stitched stretch (None if that frame was never tracked), and whether the pictures alone prove it.
+    between: tuple[int | None, int | None] | None = None
+    proven: bool = False
+
+    def holds(self, slot_id: int) -> bool:
+        """Return True if this slot is, or has merged, the tracked slot `slot_id`."""
+        return self.id == slot_id or any(item.slot == slot_id for item in self.observations)
 
     def absorb(self, other: "Slot") -> None:
         """Merge a duplicate slot into this one. A slot with only motion-blurred glimpse frames never donates images to a steady slot, while a glimpse-only slot adopts the other's steady frames."""
@@ -152,6 +160,8 @@ class Tracker:
         self._pinned_before: int | None = None
         # Timestamps of frames where the playback box sits on an uncollected (half-visible) measure; see unseen_bars.
         self._unseen: list[float] = []
+        # Slot ids of the measures left and right of that uncollected measure, per timestamp.
+        self._beside: dict[float, tuple[int | None, int | None]] = {}
         # Timestamps of page-view frames with complete staff rows still uncollected; see uncollected_page_rows.
         self._uncollected_rows: list[float] = []
         self._spacings: list[float] = []
@@ -188,8 +198,6 @@ class Tracker:
                     break
             else:
                 current.pinned = None
-        if current.beat is not None and not glimpse and not any(measure.left <= current.beat < measure.right for measure in measures):
-            self._unseen.append(current.frame.seconds)
         if current.uncollected_rows and not glimpse:
             self._uncollected_rows.append(current.frame.seconds)
         for measure in measures:
@@ -248,6 +256,7 @@ class Tracker:
         if not glimpse and current.pinned_meter is not None:
             final[0].pinned_meters[current.pinned_meter] += 1
         for measure, slot in zip(measures, final):
+            measure.slot = slot.id
             if glimpse and slot.seen and not slot.glimpsed:
                 slot.seen += 1
                 continue
@@ -257,6 +266,11 @@ class Tracker:
             slot.observe(measure)
             if measure.playing:
                 self._playing = slot
+        if current.beat is not None and not glimpse and not any(measure.left <= current.beat < measure.right for measure in measures):
+            self._unseen.append(current.frame.seconds)
+            left = [measure.slot for measure in measures if measure.right <= current.beat]
+            right = [measure.slot for measure in measures if measure.left > current.beat]
+            self._beside[current.frame.seconds] = (left[-1] if left else None, right[0] if right else None)
         self._history.append((current, final, offset if kind == "motion" and glimpse else None))
         self._places.append(place)
         del self._history[:-_HISTORY], self._places[:-_HISTORY]
@@ -517,6 +531,12 @@ def _match_motion(
     # If both leftmost measure numbers are confident and differ by `jump`, the new leftmost measure should align with bar index `jump` of the previous screen.
     jump = new[0].number - old[0].number if numbers_conflict(old[0], new[0]) else 0
     run_old, run_new = _number_run(old), _number_run(new)
+    # Rows whose number goes on counting exactly where the previous screen ended are new, however much they look like the row they would be laid over
+    # (with numbers at system starts only, a page turn leaves no second number to outvote the looks). A number on both screens means a scroll instead.
+    read_old, read_new = ([(i, m) for i, m in enumerate(cells) if m.number is not None and m.number_score >= _READ] for cells in (old, new))
+    onward = [
+        b.top - a.top for i, a in read_old for j, b in read_new if b.number == a.number + len(old) - i + j
+    ] if not {m.number for _i, m in read_old} & {m.number for _i, m in read_new} else []
     # Deduplicate near-identical candidate offsets.
     offsets: list[tuple[float, float]] = []
     for candidate in sorted(candidates, key=lambda item: abs(item[0]) + abs(item[1])):
@@ -535,6 +555,8 @@ def _match_motion(
         # a wrong offset makes the playback position move backward.
         # shortcut: does not handle in-screen backward repeats; check repeat barlines if an unnumbered panel video with repeats is encountered.
         if beat is not None and current.beat is not None and current.beat < beat + dx - 2.0 * spacing:
+            continue
+        if abs(dy) > tol_y and any(abs(dy - step) <= tol_y for step in onward):
             continue
         still = abs(dx) <= tol_x and abs(dy) <= tol_y
         support = 0
@@ -753,11 +775,16 @@ def _was_visible(previous: FrameMeasures, left: float, right: float, top: float,
     return any(abs(row - top) <= tol_y for row in previous.rows)
 
 
-def unseen_bars(tracker: Tracker) -> list[float]:
+def unseen_bars(tracker: Tracker, slots: Iterable[Slot] = ()) -> list[float]:
     """Timestamps (seconds) where the active playback bar was never fully visible (e.g., a measure wider than the screen whose halves never appear together).
-    Requires >= 3 consecutive frames to ignore brief 1–2 frame page flips."""
+    Requires >= 3 consecutive frames to ignore brief 1–2 frame page flips. Skips measures stitched back together among the final `slots`."""
+    stitched = [slot.between for slot in slots if slot.between is not None]
+    before, after = ({pair[side] for pair in stitched} - {None} for side in (0, 1))
     runs: list[list[float]] = []
     for seconds in tracker._unseen:
+        left, right = tracker._beside.get(seconds, (None, None))
+        if left in before or right in after:
+            continue
         if runs and seconds - runs[-1][-1] <= 0.7:
             runs[-1].append(seconds)
         else:

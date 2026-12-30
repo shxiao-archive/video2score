@@ -377,6 +377,18 @@ def time_signature(
     region = ink[y0:y1, x0:x1]
     if region.size == 0:
         return None, None
+    meter, span, score = _signature_in(region, staff, x0, y0, tall, x1 < ink.shape[1])
+    if (bare := _without_ties(region, [line - y0 for line in staff.lines], spacing)) is not None:
+        again = _signature_in(bare, staff, x0, y0, tall, x1 < ink.shape[1])
+        # Only a different meter replaces the first reading, whose span may also cover the parentheses of a cautionary signature.
+        if again[0] != meter and again[2] >= (_SURE_NUMBER if meter is None else score):
+            meter, span = again[:2]
+    return meter, span
+
+
+def _signature_in(region: np.ndarray, staff, x0: int, y0: int, tall: float, cut: bool) -> tuple[Fraction | None, tuple[int, int] | None, float]:
+    """Read the signature in `region` (top-left corner at `x0`, `y0`; `cut` when the image goes on to its right); returns `(meter, x_span, correlation of the weaker digit)`."""
+    spacing = staff.spacing
     size = max(3, int(round(0.2 * spacing)))
     eroded = cv2.erode(region, cv2.getStructuringElement(cv2.MORPH_RECT, (size, size)))
     middle = (staff.lines[0] + staff.lines[-1]) / 2.0 - y0
@@ -414,12 +426,12 @@ def time_signature(
         return x0 + max(0, left - size), x0 + min(region.shape[1], right + size)
 
     # If the right edge of `reach` slices through the digit, the half-digit would be misread (e.g. 12/8 cut into 4/4); return None so callers can widen `reach`.
-    if found is not None and found[1] >= region.shape[1] - 1 and x1 < ink.shape[1]:
-        return None, None
+    if found is not None and found[1] >= region.shape[1] - 1 and cut:
+        return None, None, 0.0
     if found is not None:
         upper, lower = halves(*found)
         if _stem_half(upper, spacing) or _stem_half(lower, spacing) or _stem_through(region[:, max(size, found[0] - size) : found[1] + size], middle):
-            return None, None
+            return None, None, 0.0
         beats, beat_type = _scored_number(upper, _NUMERATORS), _scored_number(lower, _DENOMINATORS)
         if beats is not None and beat_type is not None:
             # A digit whose top was erased along with the line resembles a '4', the only one without a top stroke: let the fuller cut correct it.
@@ -436,14 +448,69 @@ def time_signature(
                 if None not in clearer and min(clearer[0][1], clearer[1][1]) >= _SURE_NUMBER:
                     beats, beat_type = clearer
         if beats is not None and beat_type is not None:
-            return Meter(beats[0], beat_type[0]), span(*found)
+            return Meter(beats[0], beat_type[0]), span(*found), min(beats[1], beat_type[1])
     twelve = _signature_span(eroded, staff, y0, middle, size, tall, wide=True)
     if twelve is not None:
         upper, lower = halves(*twelve)
         # The wider numerator's bottom foot can bleed into the top rows of the lower half; skip `size` rows when reading the denominator.
         if _is_twelve(upper[max(0, int(staff.lines[0]) - y0) :]) and _read_number(lower[size:], _DENOMINATORS) == 8:
-            return Meter(12, 8), span(*twelve)
-    return None, span(*found) if found is not None else None
+            return Meter(12, 8), span(*twelve), 1.0
+    return None, span(*found) if found is not None else None, 0.0
+
+
+def _without_ties(region: np.ndarray, lines: list[float], spacing: float) -> np.ndarray | None:
+    """Erase tie arcs that enter from the left edge (the barline), following each one column by column across whatever it crosses;
+    returns None when no arc comes in.
+
+    Where the arc runs on its own the ink under its path is one thin vertical run: erase it. Where it crosses a digit stroke or a stem the
+    run is longer: leave it alone and carry the path on in a straight line until the arc shows again.
+
+    shortcut: an arc lying right on the crossbar of a '4' takes the crossbar with it and the signature stays unread; tell the two apart if such scores turn up.
+    """
+    ink = region.astype(bool).copy()
+    height, width = ink.shape
+    for line in lines:
+        # Staff lines alone are not arcs; an arc riding on one sticks out of it.
+        row = int(round(line))
+        top, bottom = max(0, row - 1), min(height, row + 2)
+        beside = ink[max(0, top - 1)] | ink[min(height - 1, bottom)]
+        ink[top:bottom] &= beside
+    thick, reach = 0.45 * spacing, int(round(spacing))
+    # Start right after the barline (possibly thick or double).
+    whole = np.flatnonzero(region[int(lines[0]) : int(lines[-1]) + 1, : reach].mean(axis=0) >= 0.9)
+    first = int(whole[-1]) + 2 if whole.size else 0
+    if first >= width:
+        return None
+    out = region.copy()
+    crossed = False
+    for start in _column_runs(ink[:, first]):
+        if start[1] - start[0] > thick:
+            continue
+        xs, ys, runs = [first], [(start[0] + start[1] - 1) / 2.0], [start]
+        for x in range(first + 1, width):
+            if x - xs[-1] > 2 * reach:
+                break
+            recent = [index for index in range(len(xs)) if xs[index] >= xs[-1] - reach]
+            slope = float(np.polyfit([xs[index] for index in recent], [ys[index] for index in recent], 1)[0]) if len(recent) >= 0.3 * spacing else 0.0
+            expected = ys[-1] + slope * (x - xs[-1])
+            found = min(_column_runs(ink[:, x]), key=lambda run: abs((run[0] + run[1] - 1) / 2.0 - expected), default=None)
+            if found is None or found[1] - found[0] > thick or abs((found[0] + found[1] - 1) / 2.0 - expected) > 0.15 * spacing + 0.1 * (x - xs[-1]):
+                continue
+            xs.append(x)
+            ys.append((found[0] + found[1] - 1) / 2.0)
+            runs.append(found)
+        if xs[-1] - first < 1.5 * spacing:
+            continue
+        crossed = True
+        for x, (top, bottom) in zip(xs, runs):
+            out[top:bottom, x] = 0
+    return out if crossed else None
+
+
+def _column_runs(column: np.ndarray) -> list[tuple[int, int]]:
+    """Return the `(start, stop)` rows of each run of ink in one column."""
+    edges = np.flatnonzero(np.diff(np.concatenate(([0], column.astype(np.int8), [0]))))
+    return [(int(a), int(b)) for a, b in zip(edges[::2], edges[1::2])]
 
 
 def _signature_span(bold: np.ndarray, staff, y0: int, middle: float, size: int, tall: float, parens: bool = False, wide: bool = False) -> tuple[int, int] | None:

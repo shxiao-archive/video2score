@@ -27,7 +27,7 @@ from video2score.tab_glyph import (  # noqa: F401
 )
 from video2score.tab_segment import (  # noqa: F401
     _MAX_SPLITS, _arc_side, _below_arc, _by_shape, _crop, _even_split, _join_slash, _largest_part, _looks_like_rest,
-    _cut_digit, _in_symbol, _looks_like_x, _mend, _narrow, _paren_side, _read_glyph, _segment_note, _segments, _single_stroke,
+    _cut_digit, _hole_shapes, _in_symbol, _looks_like_x, _mend, _narrow, _paren_side, _read_glyph, _segment_note, _segments, _single_stroke,
     _slash_direction, _slash_prefix, _split_count, _split_run, _split_slash, _thick_stroke, _top_bar,
     _trim_sparse_edges, _without_tails, _x_beside,
 )

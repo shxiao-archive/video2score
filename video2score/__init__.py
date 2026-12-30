@@ -1,3 +1,3 @@
 """Convert scrolling-score videos to bitmap PDFs, and convert staff/TAB scores to MusicXML."""
 
-__version__ = "1.13.7"
+__version__ = "1.13.8"

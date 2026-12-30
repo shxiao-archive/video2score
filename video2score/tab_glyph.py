@@ -107,6 +107,8 @@ class _Glyph:
     string: int = -1
     # Variant with trailing string-line stubs trimmed from the sides; tried if raw classification fails (common on parentheses).
     trimmed: "_Glyph | None" = None
+    # End of a tie arc or a flag passing this string (set by `_glyphs`): never a slide slash.
+    stray: bool = False
 
     @property
     def width(self) -> int:
@@ -293,6 +295,22 @@ def _glyphs(region: np.ndarray, lines: list[float], spacing: float, size: float 
             continue
         glyph.string = string
         kept.append(glyph)
+    # A slide slash is centred on its own string. A stroke on one side only is the end of a tie arc drawn over the digits of the next string when it
+    # comes down (or up) right onto one of them, and a flag when it runs out of the strip.
+    for glyph in kept:
+        rows = np.flatnonzero(glyph.mask.any(axis=1))
+        line, top, bottom = lines[glyph.string], glyph.y0 + int(rows[0]), glyph.y0 + int(rows[-1])
+        if min(line - top, bottom - line) > 0.2 * size:
+            continue
+        below = bottom - line > line - top
+        end = glyph.x0 + float(np.flatnonzero(glyph.mask[rows[-1 if below else 0]]).mean())
+        glyph.stray = (bottom >= region.shape[0] - 1 if below else top <= 0) or any(
+            other.string == glyph.string + (1 if below else -1)
+            and other.height >= 0.7 * size
+            and other.x0 - 0.15 * size <= end <= other.x1 + 0.15 * size
+            and 0 <= (other.y0 - bottom if below else top - other.y1) <= 0.4 * size
+            for other in kept
+        )
     return kept
 
 
@@ -817,15 +835,21 @@ def adapted_tab_bank(
 
 
 def _shifted_corr(left: np.ndarray, right: np.ndarray) -> float:
-    """Best correlation within a +/-1 column horizontal shift (a 1 px glyph width difference shifts the 12-col canvas by 1 column, dropping unshifted correlation to ~0.6)."""
+    """Best correlation over one-pixel rasterization differences: a 1 px width difference shifts the 12-col canvas by 1 column, and an anti-aliased top or
+    bottom row just above the ink threshold makes the box 1 px taller, rescaling the whole glyph (unaligned correlation drops to ~0.6)."""
     best = _glyph_corr(left, right)
-    for shift in (-1, 1):
-        moved = np.zeros_like(right)
-        if shift > 0:
-            moved[:, shift:] = right[:, :-shift]
-        else:
-            moved[:, :shift] = right[:, -shift:]
-        best = max(best, _glyph_corr(left, moved))
+    for fixed, other in ((left, right), (right, left)):
+        for top, bottom in ((0, 20), (2, 19), (1, 18), (2, 18)):
+            posed = other
+            if bottom - top < 20:
+                columns = np.flatnonzero((other[top:bottom] > 0.1).any(axis=0))
+                if not columns.size:
+                    continue
+                posed = fit_gray(other[top:bottom, columns[0] : columns[-1] + 1])
+            for shift in (-1, 0, 1):
+                moved = np.zeros_like(posed)
+                moved[:, max(0, shift) : 12 + min(0, shift)] = posed[:, max(0, -shift) : 12 + min(0, -shift)]
+                best = max(best, _glyph_corr(fixed, moved))
     return best
 
 

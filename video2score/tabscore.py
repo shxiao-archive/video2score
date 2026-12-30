@@ -10,6 +10,7 @@ from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
+from functools import partial
 from pathlib import Path
 from typing import Callable, Sequence
 from xml.sax.saxutils import escape
@@ -82,6 +83,18 @@ class _LoadedMeasure:
     tab: object
     staff: object
     clean: np.ndarray | None
+    # The record as printed when TAB stands above the standard staff in the video; everything above was then rearranged by `_staff_first`.
+    printed: dict | None = None
+
+    @property
+    def upper(self):
+        """The staff printed on top: tempo, endings, and repeat counts stand above it."""
+        return self.tab if self.printed is not None or self.staff is None else self.staff
+
+    @property
+    def head(self) -> int:
+        """First image row that belongs to `upper`: what is above it was moved there by `_staff_first`."""
+        return 0 if self.printed is None else int(round(self.tab.top - float(self.printed["staff_top"])))
 
 
 @dataclass
@@ -111,6 +124,40 @@ def _clean_measure_view(image: np.ndarray, record: dict, left: int | None = None
         left_bar=int(record["bars"][0]) if left is None else left,
         right_bar=int(record["bars"][-1]) if right is None else right,
     )
+
+
+# Blank gap (in staff spaces) between the two halves put together by `_staff_first`: with the margin kept below a staff it exceeds every search below the staff.
+_HALVES_APART = 2.0
+
+
+def _tab_above(record: dict) -> bool:
+    staff, tab = staff5(record), tab_staff(record)
+    return staff is not None and tab is not None and tab.top < staff.top
+
+
+def _staff_first(record: dict, images: Sequence[np.ndarray]) -> tuple[dict, list[np.ndarray]]:
+    """Rearrange a measure whose TAB is printed above the standard staff into the usual order (staff, then TAB), so that everything known about
+    what stands above and below each staff applies unchanged. Both halves keep the whole gap between the staves, but only their own ink in it:
+    rhythm stems hanging below TAB would otherwise be read as stems, flags, and tuplets of the notes underneath."""
+    staff, tab = staff5(record), tab_staff(record)
+    edge = max(2, int(round(0.12 * staff.spacing)))  # Half a staff line with its soft rim
+    first, last = int(round(tab.bottom)) + edge, int(round(staff.top)) - edge
+    blank = int(round(_HALVES_APART * staff.spacing))
+    swapped = []
+    for image in images:
+        upper, lower = image[:last].copy(), image[first:].copy()
+        count, labels, stats, _centroids = cv2.connectedComponentsWithStats((image[first:last] < 200).astype(np.uint8), connectivity=8)
+        for index in range(1, count):
+            top, bottom = int(stats[index, cv2.CC_STAT_TOP]), last - first - int(stats[index, cv2.CC_STAT_TOP] + stats[index, cv2.CC_STAT_HEIGHT])
+            # Rhythm stems start right below the TAB and may end just as close to the staff; a cursor or system line touching both stays in both.
+            if top > 0 or bottom > 0:
+                hangs = bottom > 0 and (top <= tab.spacing or top < bottom)
+                (lower if hangs else upper[first:])[: last - first][labels == index] = 255
+        swapped.append(np.vstack([lower, np.full((blank, image.shape[1]), 255, np.uint8), upper]))
+    down = image.shape[0] - first + blank
+    layout = [[len(staff.lines), 0.0, "staff"], [len(tab.lines), round((tab.top + down - staff.top + first) / staff.spacing, 1), "tab"]]
+    lines = [y - staff.top for y in staff.lines] + [y + down - staff.top + first for y in tab.lines]
+    return {**record, "staff_top": staff.top - first, "lines": lines, "layout": layout}, swapped
 
 
 def job_bass(job_dir: Path) -> bool | None:
@@ -165,29 +212,31 @@ def score_marks(job_dir: Path) -> Marks:
         marks.key = key_fifths(heads)
         marks.key_guessed = marks.key is not None
     # The thin bars of "=" are sometimes voted away in the cleaned image: read raw frames too and take the mode.
-    top = float(first["staff_top"]) + float(first["lines"][0])
+    top = float(first["staff_top"]) + float(min(first["lines"]))
+    # Marks above a TAB on top are printed to its scale, not to that of the standard staff underneath.
+    unit = tab.spacing if _tab_above(first) else float(first["spacing"])
     paths = [first["image"], first.get("raw"), *(first.get("raws") or [])]
     images = [read_gray(job_dir / path) for path in paths if path]
     spacing = float(first["spacing"])
-    tempos = [found for image in images if image is not None and (found := read_tempo(image, top, spacing, tuple(first["bars"][:2]))) is not None]
+    tempos = [found for image in images if image is not None and (found := read_tempo(image, top, unit, tuple(first["bars"][:2]))) is not None]
     above_path = job_dir / "measures" / "tempo.png"
     if not tempos and above_path.is_file():
         # Tempo printed high above the staff and clipped by the measure crop: read the dedicated strip spanning the top edge (absent in legacy jobs), whose bottom overlaps the measure crop by ABOVE_OVERLAP Sp.
         above = read_gray(above_path)
         extra = above.shape[0] - round(ABOVE_OVERLAP * spacing) if above is not None else 0
-        found = read_tempo(above, top + extra, spacing, tuple(first["bars"][:2]), reach=above.shape[0] / spacing + 6.0) if above is not None else None
+        found = read_tempo(above, top + extra, unit, tuple(first["bars"][:2]), reach=above.shape[0] / unit + 6.0) if above is not None else None
         tempos = [found] if found is not None else []
     if not tempos and len(library) > 1:
         # Wide markings like "Moderate ♩ = 181" spill past bar 1 into bar 2: stitch the two cells at the barline and retry.
         second = library[1]
         right = [read_gray(job_dir / path) for path in (second["image"], second.get("raw"), *(second.get("raws") or [])) if path]
-        shift = round(float(second["staff_top"]) + float(second["lines"][0]) - top)
+        shift = round(float(second["staff_top"]) + float(min(second["lines"])) - top)
         for image, other in zip(images, right):
             if image is None or other is None or shift:
                 continue
             height = min(image.shape[0], other.shape[0])
             joined = np.hstack([image[:height, : int(first["bars"][1])], other[:height, int(second["bars"][0]) :]])
-            found = read_tempo(joined, top, spacing, (int(first["bars"][0]), joined.shape[1]))
+            found = read_tempo(joined, top, unit, (int(first["bars"][0]), joined.shape[1]))
             tempos += [found] if found is not None else []
     marks.tempo = Counter(tempos).most_common(1)[0][0] if tempos else None
     return marks
@@ -265,6 +314,8 @@ def _extract_facts(
         if clean is None:
             facts.append(MeasureFacts())
             continue
+        if item.printed is not None:
+            _record, (clean,) = _staff_first(item.printed, [clean])
         spacing = float(record["spacing"])
         top = float(record["staff_top"]) + float(record["lines"][0])
         bars = (int(record["bars"][0]), int(record["bars"][-1]))
@@ -385,7 +436,12 @@ def read_job(
         images = [read_gray(job_dir / path) for path in paths]
         images = [image for image in images if image is not None]
         clean = read_gray(job_dir / record["image"]) if record.get("raw") else None
-        loaded.append(_LoadedMeasure(record, images, tab_staff(record), staff5(record), clean))
+        printed = None
+        if images and _tab_above(record):
+            printed, frames = record, images + ([clean] if clean is not None else [])
+            record, frames = _staff_first(printed, frames)
+            images, clean = frames[: len(images)], frames[-1] if clean is not None else None
+        loaded.append(_LoadedMeasure(record, images, tab_staff(record), staff5(record), clean, printed))
     loaded = [
         replace(item, images=[_without_cursor(image, item.staff, item.tab, item.record["bars"]) for image in item.images], clean=_without_cursor(item.clean, item.staff, item.tab, item.record["bars"]) if item.clean is not None else None)
         if item.staff is not None and item.tab is not None
@@ -420,14 +476,14 @@ def read_job(
         image = clean if clean is not None else (images[0] if images else None)
         measure.repeat_start, end = repeat_signs(image, staves, tuple(record["bars"])) if image is not None else (False, False)
         measure.repeat_times = 2 if end else 0
-        if image is not None and staff is not None and ending_bracket(image, staff.lines[0], staff.spacing, tuple(record["bars"])):
+        if image is not None and staff is not None and ending_bracket(image[item.head :], item.upper.top - item.head, staff.spacing, tuple(record["bars"])):
             measure.issues.append("上方印着房子记号（1.、2. 各走各的结尾），没写进谱里，请核对")
         later = loaded[index + 1] if index + 1 < len(loaded) else None
         if end and later is not None and images and later.images:
             from video2score.marks import read_repeat_times
 
             # Vote across frame pairs; absence of an "Nx" label means 2 plays.
-            tops = (float(record["staff_top"]), float(later.record["staff_top"]))
+            tops = (item.upper.top, later.upper.top)
             seam = (int(record["bars"][1]), int(later.record["bars"][0]))
             found = [read_repeat_times(left, right, tops, float(record["spacing"]), seam) for left in images for right in later.images]
             read = [value for value in found if value is not None]
@@ -612,11 +668,14 @@ def _read_measure(
     thick: bool = False,
     opening: int | None = None,
     bass: bool = True,
+    dark: bool = True,
 ) -> list[tuple[int, ScoreMeasure]]:
     """Read a measure across multiple frames and return distinct candidate readings with vote counts (reference frame first).
 
     Frets are merged first via positional voting; rhythm is read per frame so `_choose` can select the best candidate using neighboring-measure context.
+    `dark`: also look for a time signature among the darkest strokes only (`thick` scores).
     """
+    again = partial(_read_measure, record, images, tab, staff, bank, clean, start, thick, opening, bass, dark=False)
     bars = tuple(record["bars"])
     number = record.get("number")
     if tab is None or not images:
@@ -662,19 +721,26 @@ def _read_measure(
             out.append((votes, measure))
         return out
     # Time signature at the start of the staff: bold digits are often misread as hollow whole noteheads; accept only when readable in >=50% of frames.
-    readings = [time_signature(((255 - frame) >= 110).astype(np.uint8), staff, bars, reach=9.0, tall=1.0) for frame in images]
-    if all(found is None for found, _span in readings) and (
-        _header_end_of(record, image) is not None or key_signature(image, list(staff.lines), staff.spacing, bars[0], bars[-1], bass) is not None
-    ):
-        # On system-opening measures, the time signature sits behind clef and key signature (up to ~10 Sp past the barline after 4 sharps, or with clef cropped off-screen): search further right.
-        readings = [time_signature(((255 - frame) >= 110).astype(np.uint8), staff, bars, reach=13.0, tall=1.0) for frame in images]
-    meters = [found for found, _span in readings]
-    votes_for = [found for found in meters if found is not None and found <= Fraction(7, 4)]
-    meter = None
-    if votes_for and len(votes_for) * 2 >= len(meters):
+    def signature(level: int) -> tuple[Fraction | None, tuple[int, int] | None]:
+        readings = [time_signature(((255 - frame) >= level).astype(np.uint8), staff, bars, reach=9.0, tall=1.0) for frame in images]
+        if all(found is None for found, _span in readings) and (
+            _header_end_of(record, image) is not None or key_signature(image, list(staff.lines), staff.spacing, bars[0], bars[-1], bass) is not None
+        ):
+            # On system-opening measures, the time signature sits behind clef and key signature (up to ~10 Sp past the barline after 4 sharps, or with clef cropped off-screen): search further right.
+            readings = [time_signature(((255 - frame) >= level).astype(np.uint8), staff, bars, reach=13.0, tall=1.0) for frame in images]
+        meters = [found for found, _span in readings]
+        votes_for = [found for found in meters if found is not None and found <= Fraction(7, 4)]
+        if not votes_for or len(votes_for) * 2 < len(meters):
+            return None, None
         # Tie-break in favor of the reference frame (index 0).
-        meter = max(votes_for, key=lambda found: (votes_for.count(found), found == meters[0]))
-    span = next((found_span for found, found_span in readings if found == meter), None)
+        best = max(votes_for, key=lambda found: (votes_for.count(found), found == meters[0]))
+        return best, next(found_span for found, found_span in readings if found == best)
+
+    meter, span = signature(110)
+    dark = dark and thick and meter is None
+    if dark:
+        # Blur closes the counters of small bold digits; the darkest strokes alone keep their shape.
+        meter, span = signature(190)
     margin = 0.5 * staff.spacing
     if meter is not None and span is not None:
         groups = [group for group in groups if not span[0] - margin <= group.x <= span[1] + margin]
@@ -685,9 +751,9 @@ def _read_measure(
     key = key_signature(clean if clean is not None and clean.shape == image.shape else image, list(staff.lines), staff.spacing, bars[0], bars[-1], bass)
     if start is None and key is not None and key[0] == opening:
         # System-header template missed, yet the opening key signature and a clef to its left are present: still a system start where bold T/A/B letters can be misread as 1/8.
-        # Ignore a clef detected to the right of the key signature (background lines touching notes can mimic a clef).
+        # Ignore a clef detected to the right of the key signature (background lines touching notes can mimic a clef); a clef is wider than 1 Sp, so an end within that of the key's is the header's own.
         clef = _header_end_of(record, clean if clean is not None and clean.shape == image.shape else image)
-        start = clef if clef is not None and clef <= key[1] else None
+        start = clef if clef is not None and clef <= key[1] + staff.spacing else None
     if key is None and clean is not None and opening is not None:
         # Cleaned image missed the key signature (sharp vertical strokes occasionally misalign during multi-frame averaging): accept the opening key if >50% of raw frames detect it.
         # Do not recover other keys this way, as an eighth note flush against the barline (stem + flag) can mimic a flat in raw frames.
@@ -701,6 +767,9 @@ def _read_measure(
         found = [key_signature(frame, list(staff.lines), staff.spacing, bars[0], bars[-1], bass) for frame in images]
         if sum(item is not None and item[0] == key[0] for item in found) * 2 <= len(images):
             key = None
+    if start is not None and key is not None and meter is None and start - key[1] >= 2 * staff.spacing:
+        # The header template comes from the opening system, where the time signature follows the key: without one the notes begin right behind the key.
+        start = key[1]
     if start is not None:
         # Exclude system-header T/A/B clef letters on TAB; exclude only up to `start` (not key span) so a false-positive key cannot swallow real frets.
         groups = [group for group in groups if group.x > start]
@@ -722,7 +791,10 @@ def _read_measure(
                 near = [next((value for x, value in frame if abs(x - event.x) < 0.5 * staff.spacing), None) for frame in marked]
                 seen = [value for value in near if value]
                 # X-noteheads are sometimes missed entirely: exclude frames that did not detect a note at this x from voting.
-                voters = len(results) if attribute != "x_head" else sum(any(abs(other.x - event.x) < 0.5 * staff.spacing and not other.rest for other in frame) for frame in results)
+                # A staccato dot is looked for opposite the stem: also exclude frames where a watermark hides the stem.
+                voters = len(results) if attribute == "accent" else sum(
+                    any(abs(other.x - event.x) < 0.5 * staff.spacing and not other.rest and (attribute == "x_head" or other.stem is not None) for other in frame) for frame in results
+                )
                 setattr(event, attribute, Counter(seen).most_common(1)[0][0] if len(seen) * 2 > voters else absent)
     # Chord notehead count: vote only among frames that assigned the same duration (other frames may have picked up flags or background); tie-break toward fewer heads.
     counts = [
@@ -771,6 +843,13 @@ def _read_measure(
         measure.bends = [(x, amount, tab.spacing) for x, amount in arrows]
         direct[id(measure)] = sum(any(not event.rest and abs(event.x - group.x) <= 0.5 * tab.spacing for event in events) for group in groups)
         out.append((votes, measure))
+    if thick and meter is not None and all(measure.meter != meter for _votes, measure in out):
+        # Blurred digits look alike (3 / 9 / 5): of the readings at other darkness levels, believe the one that the notes fill exactly.
+        fits = next((found for level in (190, 170, 150, 130) if (found := signature(level)[0]) is not None and any(measure.meter == found for _votes, measure in out)), None)
+        if fits is None and dark:
+            return again()  # The darkest strokes of a note can pass for digits as well: the notes contradict this meter.
+        for _votes, measure in out:
+            measure.signature = fits or meter
     # If a dead-note X lacked a measured staff_y in one candidate reading, borrow it from another reading at the same x.
     for _votes, measure in out:
         for note in measure.notes:
@@ -857,11 +936,11 @@ def _tempo_changes(measures: list[ScoreMeasure], loaded: list[_LoadedMeasure], t
     from video2score.marks import read_tempo
 
     for index, (measure, item) in enumerate(zip(measures, loaded)):
-        staff = item.staff or item.tab
+        staff = item.upper
         if index == 0 or staff is None or not item.images:
             continue
-        spacing = float(item.record["spacing"])
-        read = Counter(read_tempo(image, staff.top, spacing, tuple(item.record["bars"])) for image in item.images)
+        spacing = staff.spacing if item.printed is not None else float(item.record["spacing"])
+        read = Counter(read_tempo(image[item.head :], staff.top - item.head, spacing, tuple(item.record["bars"])) for image in item.images)
         value, votes = read.most_common(1)[0]
         if value is None or 2 * votes <= len(item.images) or value == tempo:
             continue
@@ -969,7 +1048,7 @@ def _cut_merged(loaded: list[_LoadedMeasure]) -> list[_LoadedMeasure]:
     typical = float(np.median(widths))
     out: list[_LoadedMeasure] = []
     for index, item in enumerate(loaded):
-        record, images, tab, staff, clean = item.record, item.images, item.tab, item.staff, item.clean
+        record, images, tab, clean = item.record, item.images, item.tab, item.clean
         following = loaded[index + 1].record if index + 1 < len(loaded) else None
         number = record.get("number")
         if (
@@ -985,7 +1064,7 @@ def _cut_merged(loaded: list[_LoadedMeasure]) -> list[_LoadedMeasure]:
                 record = {**record, "bars": [record["bars"][0], inner]}
                 images = [image[:, : inner + 3] for image in images]
                 clean = clean[:, : inner + 3] if clean is not None else None
-        out.append(_LoadedMeasure(record, images, tab, staff, clean))
+        out.append(replace(item, record=record, images=images, clean=clean))
     return out
 
 
