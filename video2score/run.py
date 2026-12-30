@@ -18,7 +18,7 @@ import numpy as np
 
 from video2score.images import read_gray, write_image
 from video2score.clean import CleanMeasure, render_above, render_prefix, render_slot
-from video2score.frames import frames_between, iter_frames, video_info
+from video2score.frames import frames_between, iter_frames, spread_frames, video_info
 from video2score.header import Header, content_start, erase_label_after_header, extract_header
 from video2score.issues import build_entry, classify_issue
 from video2score.tidy import geometry, has_multirest
@@ -27,7 +27,7 @@ from video2score.layout import layout_rows, paginate, write_pdf
 from video2score.measures import PAD_ABOVE, FrameMeasures, MeasureFinder, join_turn
 from video2score.paths import UPLOADS_DIR
 from video2score.ocr import read_measure
-from video2score.order import arrange, gaps, rescue
+from video2score.order import arrange, gaps, pinned_choice, rescue
 from video2score.tabscore import ScoreMeasure, estimate_tempo, read_job, score_marks, write_musicxml, written_numbers
 from video2score.tabscore import summary as tab_summary
 from video2score.source import classify_source, fetch_video
@@ -196,6 +196,9 @@ def _run_video(job_dir: Path, manifest: dict[str, Any], source: str, kind: str, 
     say(f"  {mode.describe()}")
     tracker = Tracker()
     finder = MeasureFinder(options.ratios, mode.scale, mode.layout == "page")
+    if mode.layout == "band":
+        with contextlib.closing(spread_frames(video, 24, options.start_sec, options.end_sec)) as spread:
+            finder.learn_paper(spread)
     sampled = 0
     # Last sampled frame with a detected score and the first subsequent sampled frame without one.
     last_seen: int | None = None
@@ -804,6 +807,10 @@ def _save_library(job_dir: Path, slots: list[Slot], cleaned: list[CleanMeasure])
                 "first_seconds": round(slot.first_seconds, 2),
             }
         )
+        # State in force where the pinned header ends, i.e. before anything printed in this measure itself.
+        for name, votes in (("pinned_key", slot.pinned_keys), ("pinned_meter", slot.pinned_meters)):
+            if (choice := pinned_choice(votes)) is not None:
+                records[-1][name] = choice
     path = job_dir / "measures.json"
     path.write_text(json.dumps(records, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     return path

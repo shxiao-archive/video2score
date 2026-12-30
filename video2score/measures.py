@@ -121,8 +121,11 @@ class FrameMeasures:
     measures: list[Measure]
     # Pinned "#29" badge above the header (`ocr.read_pinned`): number of the leftmost visible measure, or None.
     pinned: int | None = None
-    # True when the first full measure immediately follows a dimmed header's right edge (`_dim_header`) with no partial measure in between, so `pinned` labels it directly.
+    # True when the first full measure immediately follows a dimmed header's right edge (`_dim_header`, `_name_end`) with no partial measure in between, so `pinned` labels it directly.
     pinned_whole: bool = False
+    # Key (fifths) and time signature `(beats, beat_type)` in force where a dimmed header ends (`_header_state`); None where absent or unreadable.
+    pinned_key: int | None = None
+    pinned_meter: tuple[int, int] | None = None
     # Fixed header panel covering the left edge (`_panel_edge`).
     panel: bool = False
     # Left x-coordinate of the active-beat highlight box (`_beat_box`) in single-system panel mode, or None.
@@ -131,6 +134,8 @@ class FrameMeasures:
     tinted_lines: tuple[float, ...] = ()
     # Count of complete systems in page view that were detected or left uncollected (used only for song-level warnings; does not alter recognition).
     uncollected_rows: int = 0
+    # Paper level behind the band (`still_paper`) this frame was read with, in full-frame pixels, or None.
+    paper: np.ndarray | None = field(repr=False, default=None)
 
 
 def frame_measures(
@@ -139,17 +144,21 @@ def frame_measures(
     scale: float = 1.0,
     page: bool = False,
     open_end: bool = False,
+    paper: np.ndarray | None = None,
 ) -> FrameMeasures | None:
     """Detect systems and slice measures in `frame`.
     `scale > 1`: upscale the detected score box when staff spacing is too small (see `survey`); all returned coordinates are in upscaled full-frame space.
-    `page`: page view where the score box spans the full sheet. See `staff.find_systems` for `open_end`."""
+    `page`: page view where the score box spans the full sheet. See `staff.find_systems` for `open_end`.
+    `paper`: known full-frame paper level behind the band (`still_paper`)."""
     box = score_box(frame.rgb, ratios, page)
     if box is None:
         return None
     x0, y0, x1, y1 = box
     crop = np.ascontiguousarray(frame.rgb[y0:y1, x0:x1])
+    level = None if paper is None else np.ascontiguousarray(paper[y0:y1, x0:x1])
     if scale != 1.0:
         crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        level = None if level is None else cv2.resize(level, (crop.shape[1], crop.shape[0]), interpolation=cv2.INTER_CUBIC)
         x0, y0 = int(round(x0 * scale)), int(round(y0 * scale))
         x1, y1 = x0 + crop.shape[1], y0 + crop.shape[0]
         box = (x0, y0, x1, y1)
@@ -170,13 +179,16 @@ def frame_measures(
         return None
     if page:
         systems += _short_last_row(crop, gray, color, systems[-1])
-    darkness, tinted = darkness_map(crop, with_tinted=True, gray=gray, color=color, veiled=max(system.spacing for system in systems))
+    darkness, tinted = darkness_map(crop, with_tinted=True, gray=gray, color=color, veiled=max(system.spacing for system in systems), level=level)
     measures: list[Measure] = []
+    pinned = beat = pinned_key = pinned_meter = None
     dim = _dim_header(darkness, tinted, systems[0]) if len(systems) == 1 else None
     if dim is not None:
         # Restore the dimmed header to normal ink darkness and treat it as a fixed header panel: skip the partial cell underneath and add its left staff end.
         start, edge, gain = dim
+        under = max(edge + 0.3 * systems[0].spacing, _name_end(darkness, systems[0], dim) + systems[0].spacing)
         darkness[:, :edge] = np.minimum(255.0, darkness[:, :edge] * gain).astype(np.uint8)
+        pinned_key, pinned_meter = _header_state(darkness, systems[0], start, edge)
         systems[0] = replace(systems[0], bars=(start, *systems[0].bars))
         panels = [edge]
     else:
@@ -189,8 +201,7 @@ def frame_measures(
             _system_measures(frame, system, box, upper + y0, lower + y0, darkness, row, tinted, scale, panels[row], dim is not None)
         )
     spacing = float(np.median([system.spacing for system in systems]))
-    pinned = beat = None
-    pinned_whole = dim is not None and bool(measures) and measures[0].left - box[0] <= dim[1] + 0.3 * spacing
+    pinned_whole = dim is not None and bool(measures) and measures[0].left - box[0] <= under
     if len(systems) == 1 and panels[0] is not None and (veil := _beat_box(tinted, systems[0])) is not None:
         beat = float(np.flatnonzero(veil)[0] + box[0])
     if len(systems) == 1:
@@ -211,10 +222,13 @@ def frame_measures(
         measures=measures,
         pinned=pinned,
         pinned_whole=pinned_whole,
+        pinned_key=pinned_key,
+        pinned_meter=pinned_meter,
         panel=any(edge is not None for edge in panels),
         beat=beat,
         tinted_lines=tuple(x + box[0] for x in _tinted_lines(tinted, systems[0])) if len(systems) == 1 else (),
         uncollected_rows=uncollected_rows,
+        paper=paper,
     )
 
 
@@ -269,6 +283,31 @@ class MeasureFinder:
         self.page = page
         self._order = [False, True]
         self.found = {False: 0, True: 0}
+        # Paper level behind the band per polarity (`learn_paper`); empty unless the band lies over a still picture.
+        self.papers: dict[bool, np.ndarray] = {}
+
+    def learn_paper(self, frames: Iterable[Frame]) -> None:
+        """Learn the paper level (`still_paper`) from frames spread over the video when a semi-transparent band lies over a bright picture.
+        Stops after `_PROBES` frames unless most of them have such a ground (`_veiled_ground`), so ordinary scores are read exactly as before."""
+        trial = MeasureFinder(self.ratios, self.scale, self.page)
+        seen: list[tuple[np.ndarray, tuple[int, int, int, int]]] = []
+        veiled = 0
+        spacing = 0.0
+        for count, frame in enumerate(frames, start=1):
+            found = trial(frame)
+            if found is not None:
+                gray = cv2.cvtColor(found.frame.rgb, cv2.COLOR_RGB2GRAY)
+                box = tuple(int(round(value / self.scale)) for value in found.box)
+                spacing = found.spacing / self.scale
+                seen.append((gray, box))
+                if count <= _PROBES:
+                    crop = gray[box[1] : box[3], box[0] : box[2]]
+                    veiled += _veiled_ground(crop, cv2.dilate(crop, np.ones((31, 31), np.uint8)), spacing) is not None
+            if count == _PROBES and 2 * veiled <= _PROBES:
+                return
+        paper = still_paper(seen, spacing)
+        if paper is not None:
+            self.papers[trial._order[0]] = paper
 
     def __call__(self, frame: Frame, open_end: bool = False, first: tuple[bool, FrameMeasures | None] | None = None) -> FrameMeasures | None:
         """`first`: optional `(invert, result)` precomputed by `scan` in a worker thread; reused if it matches the current primary polarity."""
@@ -276,7 +315,7 @@ class MeasureFinder:
             if first is not None and first[0] == invert:
                 found = first[1]
             else:
-                found = frame_measures(inverted(frame) if invert else frame, self.ratios, self.scale, self.page, open_end)
+                found = frame_measures(inverted(frame) if invert else frame, self.ratios, self.scale, self.page, open_end, self.papers.get(invert))
             if found is not None and found.measures:
                 if invert != self._order[0]:
                     self._order.reverse()
@@ -296,7 +335,7 @@ class MeasureFinder:
                     while len(queue) < ahead and (frame := next(source, None)) is not None:
                         invert = self._order[0]
                         image = inverted(frame) if invert else frame
-                        queue.append((frame, invert, pool.submit(frame_measures, image, self.ratios, self.scale, self.page)))
+                        queue.append((frame, invert, pool.submit(frame_measures, image, self.ratios, self.scale, self.page, paper=self.papers.get(invert))))
                     if not queue:
                         return
                     frame, invert, future = queue.popleft()
@@ -367,7 +406,8 @@ def join_turn(before: FrameMeasures, after: FrameMeasures, finder: MeasureFinder
     shift = best[1]
     seam = (start + shift + end) // 2
     rgb = np.concatenate([before.frame.rgb[:, :seam], after.frame.rgb[:, seam - shift :]], axis=1)
-    found = frame_measures(Frame(before.frame.index, before.frame.seconds, rgb), scale=scale)
+    paper = None if before.paper is None else np.concatenate([before.paper[:, :seam], before.paper[:, seam - shift :]], axis=1)
+    found = frame_measures(Frame(before.frame.index, before.frame.seconds, rgb), scale=scale, paper=paper)
     tolerance = max(3.0, 0.3 * spacing)
     for measure in found.measures if found is not None else []:
         if abs(measure.left / scale - last) <= tolerance and abs(measure.right / scale - (first + shift)) <= tolerance:
@@ -559,6 +599,56 @@ def _dim_header(darkness: np.ndarray, tinted: np.ndarray, system: System) -> tup
     if _clef_end(255 - whole, list(staff.lines), staff.spacing, start, edge) is None:
         return None
     return start, edge, gain
+
+
+def _name_end(darkness: np.ndarray, system: System, dim: tuple[int, int, float]) -> int:
+    """Right end of the half-strength instrument name printed right above a dimmed header (`_dim_header`), or 0 without one.
+    The panel is as wide as its widest row and its number names the measure at the panel's right end, so a name longer than
+    the clef and signatures below it moves that end past the staff's `edge`."""
+    from video2score.header import _segments
+
+    start, edge, gain = dim
+    spacing, shade = system.spacing, 255.0 / gain
+    rows = darkness[max(0, int(system.top - 2.3 * spacing)) : max(0, int(system.top - 0.15 * spacing)), start:]
+    if not rows.size:
+        return 0
+    # Page ink is full strength; skip it with its soft rim, which is as faint as the name.
+    page = cv2.dilate((rows > 1.3 * shade).astype(np.uint8), np.ones((5, 5), np.uint8))
+    name = ((rows >= 0.5 * shade) & (page == 0)).astype(np.uint8)
+    name = cv2.morphologyEx(name, cv2.MORPH_OPEN, np.ones((3, 1), np.uint8))
+    ends = [start + b for a, b in _segments(name.any(axis=0), int(round(spacing))) if start + a < edge]
+    return ends[-1] if ends else 0
+
+
+def _header_state(darkness: np.ndarray, system: System, start: int, edge: int) -> tuple[int | None, tuple[int, int] | None]:
+    """Read key (fifths) and time signature from a restored dimmed header spanning `start`..`edge` (see `_dim_header`).
+    No accidentals means key 0 only when a readable time signature follows the clef over blank paper; anything else unread is None."""
+    from video2score.header import _clef_end, _segments, key_signature
+    from video2score.tabrhythm import time_signature
+
+    staff, spacing = system.staves[0], system.spacing
+    lines, image = list(staff.lines), 255 - darkness[:, :edge]
+    clef = _clef_end(image, lines, spacing, start, edge)
+    if clef is None:
+        return None, None
+    keys = {found for bass in (True, False) if (found := key_signature(image, lines, spacing, start, edge, bass)) is not None}
+    key, after = keys.pop() if len(keys) == 1 else (None, clef)
+    # Digits fill the staff exactly, while the instrument name right above it would grow onto the upper one.
+    inside = darkness[:, :edge].copy()
+    inside[: int(round(lines[0] - 0.1 * spacing))] = 0
+    meter, span = time_signature((inside >= 110).astype(np.uint8), staff, (start, edge), reach=(edge - after) / spacing, tall=1.0, start=after)
+    if meter is None:
+        return key, None
+    if key is None and not keys:
+        ink = (inside[: int(lines[-1] + spacing) + 1, start : span[0]] >= 60).astype(np.uint8)
+        for line in lines:
+            ink[max(0, int(round(line - 0.2 * spacing))) : int(round(line + 0.2 * spacing)) + 1] = 0
+        columns = ink.any(axis=0)
+        # An accidental set close to the clef merges with it, so the paper must be blank from where a clef (2.8 spaces wide) ends.
+        left = max(_segments(columns[: clef - start], max(1, int(round(0.2 * spacing)))), key=lambda item: item[1] - item[0], default=(0, 0))[0]
+        if columns[left + int(round(3.3 * spacing)) :].sum() <= 0.2 * spacing:
+            key = 0
+    return key, (meter.beats, meter.beat_type)
 
 
 def _rest_left(darkness: np.ndarray, system: System, panel: int, right: int) -> int | None:
@@ -984,11 +1074,39 @@ def _veiled_ground(gray: np.ndarray, paper: np.ndarray, spacing: float) -> np.nd
     # Fast path: skip if even ink + background combined don't have >= 20% dark pixels (true for all white-paper scores).
     if (cv2.subtract(paper, gray) > _DEEP).mean() < 0.2:
         return None
-    side = 2 * int(round(1.5 * spacing)) + 1
-    closing = np.ones((side, side), np.uint8)
-    ground = cv2.erode(cv2.dilate(cv2.morphologyEx(gray, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8)), closing), closing)
+    ground = _closed_ground(gray, spacing)
     deep = (cv2.subtract(paper, ground) > _DEEP) & (ground >= _GROUND)
     return ground if deep.mean() >= 0.2 else None
+
+
+# Frames checked for a veiled ground before sampling the whole video, and brightness (gray levels) and share of pixels that prove the picture behind the band moves.
+_PROBES = 3
+_STIRRED = 20
+_STIRRED_SHARE = 0.01
+
+
+def still_paper(seen: list[tuple[np.ndarray, tuple[int, int, int, int]]], spacing: float) -> np.ndarray | None:
+    """Per-pixel paper level behind a semi-transparent band laid over a picture that never changes, from `(gray, score_box)` frames
+    spread over the video, or None if the picture moves. Bright hairlines of the picture crossing stems, rests, and staff lines cannot be
+    told from paper gaps within one frame, but notes change page by page while the picture stays: take the upper quartile over time.
+    Ink drawn in the same place all along (staff lines, clef) is still there, so close over it like `_veiled_ground`; ink only darkens,
+    so a still picture never gets much brighter than its median."""
+    if len(seen) < 8:
+        return None
+    ordered = np.sort(np.stack([gray for gray, _box in seen]), axis=0)
+    bright = ordered[len(ordered) // 2].astype(np.int16) + _STIRRED
+    stirred = [(gray[y0:y1, x0:x1] > bright[y0:y1, x0:x1]).mean() for gray, (x0, y0, x1, y1) in seen]
+    if np.mean(np.array(stirred) > _STIRRED_SHARE) > 0.2:
+        return None
+    level = ordered[(3 * len(ordered)) // 4]
+    return np.maximum(level, _closed_ground(level, spacing))
+
+
+def _closed_ground(gray: np.ndarray, spacing: float) -> np.ndarray:
+    """Remove bright lines < 5 px wide, then close over dark ink within 3 staff spaces."""
+    side = 2 * int(round(1.5 * spacing)) + 1
+    closing = np.ones((side, side), np.uint8)
+    return cv2.erode(cv2.dilate(cv2.morphologyEx(gray, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8)), closing), closing)
 
 
 def darkness_map(
@@ -997,6 +1115,7 @@ def darkness_map(
     gray: np.ndarray | None = None,
     color: np.ndarray | None = None,
     veiled: float = 0.0,
+    level: np.ndarray | None = None,
 ):
     """Map each pixel to ink darkness: 0 = paper, 255 = staff-line black. Colored pixels (cursors, highlights) map to 0.
 
@@ -1007,15 +1126,16 @@ def darkness_map(
     colored during playback aren't lost if colored on every frame.
     `gray`, `color`: optional precomputed grayscale and chroma maps.
     `veiled`: staff spacing (px) to enable semi-transparent background correction (`0` disables).
+    `level`: known paper level (`still_paper`), used as is.
     """
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY) if gray is None else gray
     # Paper level: local bright envelope; ink level: fixed near black (video-compressed lines sit around 20-70).
     # Run dilation on uint8 (equivalent to float) and reuse arrays in-place to avoid costly full-frame allocations.
-    paper = cv2.dilate(gray, np.ones((31, 31), np.uint8))
-    ground = _veiled_ground(gray, paper, veiled) if veiled else None
-    if ground is None:
+    paper = cv2.dilate(gray, np.ones((31, 31), np.uint8)) if level is None else level.astype(np.float32)
+    ground = _veiled_ground(gray, paper, veiled) if veiled and level is None else None
+    if level is None and ground is None:
         paper = cv2.blur(paper.astype(np.float32), (61, 61))
-    else:
+    elif level is None:
         uneven = (cv2.subtract(paper, ground) > _UNEVEN) & (ground >= _GROUND)
         paper = cv2.blur(np.where(uneven, ground, paper).astype(np.float32), (61, 61))
         np.minimum(paper, ground, out=paper, where=uneven)
@@ -1101,11 +1221,12 @@ def _lines_start_at(darkness: np.ndarray, measure: Measure, box: tuple[int, int,
     x0 = max(0, x0)
     rows = [int(round(measure.top + line)) - dy for line in measure.lines]
     rows = [row for row in rows if 0 <= row < darkness.shape[0]]
-    if not rows:
+    # Nothing to look at (staff rows or barline outside the crop): not evidence of a system start.
+    if not rows or x0 >= min(x1, darkness.shape[1]):
         return False
     covered = np.mean([(darkness[max(0, row - 1) : row + 2, x0:x1] >= 128).any(axis=0) for row in rows], axis=0)
     # A solid vertical system bracket spanning standard staff + TAB is not staff lines.
-    bracket = (darkness[max(0, rows[0]) : rows[-1] + 1, x0:x1] >= 128).mean(axis=0) >= 0.95
+    bracket = (darkness[min(rows) : max(rows) + 1, x0:x1] >= 128).mean(axis=0) >= 0.95
     return bool(np.where(bracket, 0.0, covered).mean() < 0.3)
 
 

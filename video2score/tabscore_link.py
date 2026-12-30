@@ -10,13 +10,14 @@ from fractions import Fraction
 import cv2
 import numpy as np
 from video2score.rhythm import BASE, Event, _without_soft_lines
+from video2score.rhythm_heads import _line_rows, _ring_score
 from video2score.tab import FretNote, Onset
 from video2score.tabscore_model import ScoreMeasure, ScoreNote
 
 
 def _link_bends(measures: list[ScoreMeasure]) -> None:
     """Attach each bend arrow to the nearest preceding note (or the last note of the previous measure if the arrow precedes all notes in this bar, i.e., a bend curve crossing the barline).
-    Walk back through tied parenthesized continuations to reach the actually plucked note."""
+    Walk back through tied parenthesized continuations to reach the actually plucked note (a chord with only some voices tied over is itself plucked)."""
     from video2score.refxml import bend_amount
 
     sounding = [(index, note) for index, measure in enumerate(measures) for note in measure.notes if not note.rest and not note.grace and note.frets]
@@ -30,13 +31,13 @@ def _link_bends(measures: list[ScoreMeasure]) -> None:
                 if not earlier:
                     continue
                 position = earlier[-1]
-            while position > 0 and sounding[position][1].tie_from_previous:
+            while position > 0 and sounding[position][1].tie_from_previous is True:
                 position -= 1
             sounding[position][1].marks.add(f"bend-{bend_amount(str(amount))}")
             # The bend curve extending right of the note is often misread as a slide-out or cross-bar legato slide:
             # strip those marks from the bent note and its tied continuations, plus any slide-stop on the following note.
             end = position
-            while end + 1 < len(sounding) and sounding[end + 1][1].tie_from_previous:
+            while end + 1 < len(sounding) and sounding[end + 1][1].tie_from_previous is True:
                 end += 1
             for _owner, note in sounding[position : end + 1]:
                 note.marks -= {"slide-start", "slur-start", "slide-stop", "slur-stop", "doit", "falloff"} if note is not sounding[position][1] else {"slide-start", "slur-start", "doit", "falloff"}
@@ -66,7 +67,7 @@ _PAIRS = (("slide-start", "slide-stop", "滑音"), ("slur-start", "slur-stop", "
 def _repair_pairs(measures: list[ScoreMeasure]) -> None:
     """Final pre-export integrity pass: drop orphaned endpoints of paired notations and log them to issues; never alters pitches, frets, or durations.
     Earlier passes (meter repair, simile copying, multirest expansion, held-tail trimming) can break previously paired marks.
-    Ties connect only immediately adjacent notes (rests break them): fill a missing start if string/fret match, otherwise clear both ends."""
+    Ties connect only immediately adjacent notes (rests break them), voice by voice: fill a missing start if string/fret match, otherwise clear both ends."""
     previous: ScoreNote | None = None
     owner: ScoreMeasure | None = None
     opened: dict[str, tuple[ScoreMeasure, ScoreNote]] = {}
@@ -74,19 +75,20 @@ def _repair_pairs(measures: list[ScoreMeasure]) -> None:
         bracket: ScoreNote | None = None
         for note in measure.notes:
             sounding = not note.rest and bool(note.frets)
-            started = previous is not None and not previous.rest and bool(previous.frets) and previous.tie_to_next
-            same = sounding and previous is not None and not previous.rest and {(f.string, f.fret) for f in previous.frets} == {(f.string, f.fret) for f in note.frets}
-            if sounding and note.tie_from_previous:
-                # Tie stops are observed directly on the image (parenthesized or omitted digit), while starts are inferred: fill a missing start on matching string/fret, else clear both.
-                if same and not started:
-                    previous.tie_to_next = True
+            before = previous if previous is not None and not previous.rest and previous.frets else None
+            started = before.tied_out if before is not None else frozenset()
+            stopped = note.tied_in if sounding else frozenset()
+            # Tie stops are observed directly on the image (parenthesized or omitted digit), while starts are inferred: fill a missing start on matching string/fret, else clear both.
+            held = stopped & note.shared(before) if before is not None else frozenset()
+            if held != stopped:
+                note.tie_from_previous = note.tie_flag(held, note.frets)
+                measure.issues.append("延音终点前面不是同弦同品的音，去掉了延音")
+            if held != started:
+                before.tie_to_next = note.tie_flag(held, before.frets)
+                if held - started:
                     owner.issues.append("延音起点缺了，按后一个音同弦同品补上")
-                elif not same:
-                    note.tie_from_previous = False
-                    measure.issues.append("延音终点前面不是同弦同品的音，去掉了延音")
-            if started and not (sounding and note.tie_from_previous):
-                previous.tie_to_next = False
-                owner.issues.append("延音起点后面接的不是同弦同品的延音，去掉了延音")
+                if started - held:
+                    owner.issues.append("延音起点后面接的不是同弦同品的延音，去掉了延音")
             if sounding:
                 for start, stop, name in _PAIRS:
                     if stop in note.marks and opened.pop(start, None) is None:
@@ -202,18 +204,19 @@ def _link_across_bars(measures: list[ScoreMeasure]) -> None:
         for fret in last.frets:
             if fret.slide and fret.legato and fret.arc_out and any(item.string == fret.string and item.arc_in for item in first.frets):
                 fret.slur_next = True
-        same = [(fret.string, fret.fret, fret.dead) for fret in last.frets] == [(fret.string, fret.fret, fret.dead) for fret in first.frets]
-        if last.rest or first.rest or last.grace or first.grace or not last.frets or not same or first.tie_from_previous:
+        if last.rest or first.rest or last.grace or first.grace or first.tie_from_previous:
             continue
-        if all(a.arc_next or (a.arc_out and b.arc_in) for a, b in zip(last.frets, first.frets)):
-            last.tie_to_next, first.tie_from_previous = True, True
-            _clear_tied(last, first)
+        # Chords that change around a held voice tie only that voice; every voice kept on both sides needs its arc.
+        kept = [(a, b) for a in last.frets for b in first.frets if (a.string, a.fret, a.dead) == (b.string, b.fret, b.dead)]
+        if kept and all(a.arc_next or (a.arc_out and b.arc_in) for a, b in kept):
+            _clear_tied(last, first, frozenset(a.string for a, _b in kept))
 
 
-def _clear_tied(first: ScoreNote, second: ScoreNote) -> None:
-    """Once two notes are linked as a tie, consume the intervening arc and clear any slide flags misread from half of that arc."""
-    first.frets = [replace(fret, arc=None, arc_next=False, slur_next=False, slide=None, slide_next=False, slide_x=None, legato=False) for fret in first.frets]
-    second.frets = [replace(fret, arc=None if fret.arc == "stop" else fret.arc, slide_in=None) for fret in second.frets]
+def _clear_tied(first: ScoreNote, second: ScoreNote, strings: frozenset[int]) -> None:
+    """Tie the voices on `strings` whose digits are printed on both notes: consume the intervening arcs and clear any slide flags misread from half of such an arc."""
+    first.tie_to_next, second.tie_from_previous = ScoreNote.tie_flag(strings, first.frets), ScoreNote.tie_flag(strings, second.frets)
+    first.frets = [replace(fret, arc=None, arc_next=False, slur_next=False, slide=None, slide_next=False, slide_x=None, legato=False) if fret.string in strings else fret for fret in first.frets]
+    second.frets = [replace(fret, arc=None if fret.arc == "stop" else fret.arc, slide_in=None) if fret.string in strings else fret for fret in second.frets]
 
 
 def _link_arcs(measures: list[ScoreMeasure]) -> None:
@@ -293,22 +296,61 @@ def _merge_slurs(measures: list[ScoreMeasure]) -> None:
 
 
 def _link_ties(measures: list[ScoreMeasure]) -> None:
-    """Link tied notes across beats and barlines: copy frets from the preceding note when omitted on the tied continuation, and set tie_to_next on the origin."""
+    """Link tied notes across beats and barlines: copy frets from the preceding note when omitted on the tied continuation, and set tie_to_next on the origin.
+    In chords, only the voices that match the preceding note are tied (`ScoreNote.tie_from_previous` then holds their strings)."""
+
+    def copies(frets: list[FretNote], **changes) -> list[FretNote]:
+        """Copy frets without the outgoing slides/arcs that belong to the original note."""
+        return [replace(fret, slide=None, slide_next=False, slide_in=None, slide_x=None, arc=None, arc_next=False, slur_next=False, legato=False, **changes) for fret in frets]
+
+    def arc_at(note: ScoreNote, height: float | None) -> bool | None:
+        return next((seen for y, seen in note.arcs if height is not None and abs(y - height) < 0.3), None)
+
+    def headed(note: ScoreNote, height: float) -> bool:
+        return any(abs(y - height) < 0.3 for y in note.head_ys)
+
+    def ringing(first: ScoreNote, chord: ScoreNote) -> list[FretNote]:
+        """Voices of `first` held into `chord`, which has more noteheads than TAB digits: the string is free, the chord has a notehead at the voice's
+        height, and a staff tie arc leads over to it. Where arcs cannot be judged (across a barline, crowded gap) the notehead alone will do, unless the
+        printed digits merely repeat `first` (then the missing one is as likely an unread digit) or more voices qualify than noteheads are missing."""
+        heights, taken = first.voice_heights(), {fret.string for fret in chord.frets}
+        # A printed digit sounding the same pitch owns the notehead at that height.
+        free = [
+            fret for fret in first.frets
+            if not fret.dead and fret.string not in taken and fret.string in heights and headed(chord, heights[fret.string])
+            and all(5 * fret.string - fret.fret != 5 * item.string - item.fret for item in chord.frets)
+        ]
+        sure = [fret for fret in free if arc_at(chord, heights[fret.string])]
+        likely = [fret for fret in free if arc_at(chord, heights[fret.string]) is None]
+        if chord.shared(first) == taken or len(sure) + len(likely) > chord.heads - len(chord.frets):
+            likely = []
+        return sure + likely
+
     previous: ScoreNote | None = None
+    skipped = False  # A placeholder rest sits between `previous` and the current note
     hidden = 0  # Ties where the second note is parenthesized or omits TAB digits
-    printed: list[tuple[ScoreNote, ScoreNote]] = []  # Ties where the second note still prints its TAB digits
+    printed: list[tuple[ScoreNote, ScoreNote, frozenset[int]]] = []  # Ties where the second note still prints its TAB digits, with the tied strings
     for measure in measures:
         for note in measure.notes:
             if note.grace:
                 # A grace note followed immediately by the same note in parentheses: the parenthesized note ties from the grace note (GP style).
                 previous = note
                 continue
-            if previous is not None and previous.grace and note.tie_from_previous:
-                if not note.frets or {(f.string, f.fret) for f in note.frets} != {(f.string, f.fret) for f in previous.frets}:
-                    previous = None
+            if previous is not None and previous.grace and note.tie_from_previous and not note.shared(previous):
+                previous = None
             if note.rest:
                 previous = None
                 continue
+            held: list[FretNote] = []
+            if previous is not None and not previous.grace and not skipped and 0 < len(note.frets) < note.heads:
+                # Voices held inside a chord are often omitted on TAB: only the newly struck digits are printed.
+                held = ringing(previous, note)
+            if held:
+                omission, at = note.omission(), note.frets[0]
+                note.frets = sorted([*note.frets, *copies(held, paren=True, x=at.x, left=at.left, right=at.right)], key=lambda fret: fret.string)
+                note.tie_from_previous = True
+                if len(note.frets) >= note.heads and omission in measure.issues:
+                    measure.issues.remove(omission)
             if note.tie_from_previous:
                 same_height = (
                     previous is not None
@@ -321,40 +363,49 @@ def _link_ties(measures: list[ScoreMeasure]) -> None:
                         note.placeholder = True
                         measure.issues.append("有音、TAB 没读到，先用休止占位")
                         # Placeholder rests are usually false-positive noteheads (dropped during meter repair): do not break surrounding tie tracking.
+                        skipped = True
                         continue
                 elif not note.frets and note.tie_arc is False:
                     # Region between the two staff noteheads is clear and shows no tie arc: re-attacked same note whose TAB digit was missed.
                     note.tie_from_previous = False
-                    note.frets = [
-                        replace(fret, paren=False, slide=None, slide_next=False, slide_in=None, slide_x=None, arc=None, arc_next=False, slur_next=False, legato=False)
-                        for fret in previous.frets
-                    ]
+                    note.frets = copies(previous.frets, paren=False)
                     measure.issues.append("TAB 没读到、五线谱上没有延音弧线：按前一个音补成重复音")
                 else:
                     if not note.frets:
-                        # Tied note with omitted TAB digits: do not copy outgoing slides/arcs belonging to the previous note.
-                        note.frets = [
-                            replace(fret, paren=True, slide=None, slide_next=False, slide_in=None, slide_x=None, arc=None, arc_next=False, slur_next=False, legato=False)
-                            for fret in previous.frets
-                        ]
-                    elif not {(f.string, f.fret) for f in note.frets if f.paren} <= {(f.string, f.fret) for f in previous.frets}:
+                        # Tied note with omitted TAB digits: every voice rings on, except those of a chord with neither an arc nor a notehead here.
+                        heights = previous.voice_heights()
+                        over = {string for string, y in heights.items() if arc_at(note, y) is False and not headed(note, y)}
+                        kept = [fret for fret in previous.frets if fret.string not in over] or previous.frets
+                        if len(kept) < note.heads:
+                            measure.issues.append(note.omission())
+                        note.frets = copies(kept, paren=True)
+                    shared, marked = note.shared(previous), frozenset(fret.string for fret in note.frets if fret.paren)
+                    if not marked <= shared:
                         # Parenthesized notes should match the previous string/fret: a mismatch usually means a misread digit or parenthesis; keep the read fret untied for review.
-                        note.tie_from_previous = False
                         measure.issues.append("带括号的音和前一个音不在同一弦同一品：没接延音，请核对")
-                    previous.tie_to_next = note.tie_from_previous
-                    hidden += note.tie_from_previous
-            elif previous is not None and not previous.grace and (note.tie_arc or (note.tie_arc is None and len(note.frets) > 1)) and len(previous.frets) == len(note.frets):
+                    elif len(shared) == len(note.frets) and not held:
+                        # Every voice repeats the previous note: a parenthesis was missed on some of them.
+                        marked = shared
+                    note.tie_from_previous = note.tie_flag(marked & shared, note.frets)
+                    previous.tie_to_next = note.tie_flag(marked & shared, previous.frets)
+                    hidden += bool(marked & shared)
+            elif previous is not None and not previous.grace and note.tie_arc is not False:
                 # Some notation software still prints TAB digits on tied continuations: matching string/fret with arcs on both staff and TAB indicates a tie, not a re-attack.
-                # For chords where staff_y may refer to different noteheads (tie_arc is None), arcs on every TAB string also qualify.
-                pairs = list(zip(previous.frets, note.frets))
-                if all((a.string, a.fret, a.dead, b.dead) == (b.string, b.fret, False, False) and (a.arc_next or (a.arc, b.arc) == ("start", "stop")) for a, b in pairs):
-                    printed.append((previous, note))
-            previous = note
+                pairs = [(a, b) for a in previous.frets for b in note.frets if (a.string, a.fret) == (b.string, b.fret)]
+                if len(pairs) == len(previous.frets) == len(note.frets):
+                    # For chords where staff_y may refer to different noteheads (tie_arc is None), arcs on every TAB string also qualify.
+                    seen = note.tie_arc or len(note.frets) > 1
+                else:
+                    # The chord changes around a held voice: its own staff arc must be visible.
+                    heights = previous.voice_heights()
+                    seen = all(arc_at(note, heights.get(a.string)) for a, _b in pairs)
+                if pairs and seen and all(not a.dead and not b.dead and (a.arc_next or (a.arc, b.arc) == ("start", "stop")) for a, b in pairs):
+                    printed.append((previous, note, frozenset(a.string for a, _b in pairs)))
+            previous, skipped = note, False
     # A score uses one consistent tie convention: in scores that mostly hide tied digits, two printed digits joined by an arc are slurred re-attacks rather than ties.
     if len(printed) >= hidden:
-        for first, second in printed:
-            second.tie_from_previous = first.tie_to_next = True
-            _clear_tied(first, second)
+        for first, second, strings in printed:
+            _clear_tied(first, second, strings)
 
 
 def _x_frets(event: Event, frets: list[FretNote]) -> list[FretNote]:
@@ -424,9 +475,13 @@ def _pair(
             if alt is not None and alt.head_y is not None and abs(alt.head_y - event.head_y) > 1.5 * spacing:
                 event = alt
         note = _score_note(event, _x_frets(event, frets_found))
+        note.heads = event.heads
+        if staff is not None and event.head_y is not None:
+            note.head_ys = tuple((y - staff.top) / staff.spacing for y in event.head_ys or (event.head_y,))
         if 0 < len(frets_found) < event.heads:
-            # Tied voices inside a chord are often omitted on TAB: we cannot tell which staff notehead corresponds to the printed digits, so skip staff_y matching and flag the omission.
-            issues.append(f"五线谱符头和 TAB 品位对不上：和弦有 {event.heads} 个符头、TAB 只印了 {len(frets_found)} 个数字，少写了音（多半是延下来的），请核对")
+            # Tied voices inside a chord are often omitted on TAB: we cannot tell which staff notehead corresponds to the printed digits, so skip staff_y matching
+            # and flag the omission (withdrawn in _link_ties if the missing voices ring on from the previous note).
+            issues.append(note.omission())
         elif staff is not None and event.head_y is not None:
             note.staff_y = (event.head_y - staff.top) / staff.spacing
             if frets_found and all(fret.dead for fret in frets_found) and (event.crossed or event.hollow) and event.stem_up is not None:
@@ -454,6 +509,7 @@ def _pair(
             note = _score_note(found, _x_frets(found, group.notes))
             if staff is not None and found.head_y is not None:
                 note.staff_y = (found.head_y - staff.top) / staff.spacing
+                note.head_ys = (note.staff_y,)
             placed.append((group.x, note))
             added.append((found, note))
             continue
@@ -527,6 +583,8 @@ def _tie_arcs(images: list[np.ndarray], staff, notes: list[ScoreNote]) -> None:
     """Detect staff tie arcs between adjacent same-height notes within a measure and record the result on `second.tie_arc`.
 
     GP omits intra-measure tied continuations on TAB and draws only a staff tie arc (cross-bar ties use parenthesized digits and need no check).
+    Around chords, also record in `second.arcs` whether an arc leads over at each notehead height of the first note, and add hollow chord heads
+    missed by the rhythm reading to `second.head_ys`.
     Inspect both above and below the noteheads within 1.8 Sp (some fonts draw flat arcs almost level with the notehead centers):
     after erasing staff lines, stems, and solid noteheads, search for curved thin ink spans (reusing TAB's `_arcs`) that are wide enough and centered between the two notes. Any single frame suffices.
     """
@@ -535,7 +593,13 @@ def _tie_arcs(images: list[np.ndarray], staff, notes: list[ScoreNote]) -> None:
     spacing = staff.spacing
     sounding = [note for note in notes if not note.rest and not note.grace and note.x is not None and note.staff_y is not None]
     pairs = [(first, second) for first, second in zip(sounding, sounding[1:]) if abs(first.staff_y - second.staff_y) < 0.3]
-    if not pairs:
+    # Around chords a tie may hold only some voices.
+    chords = [
+        (first, second)
+        for first, second in zip(notes, notes[1:])
+        if not (first.rest or first.grace or second.rest or second.grace) and first.x is not None and second.x is not None and max(first.heads, second.heads, len(second.frets)) > 1
+    ]
+    if not pairs and not chords:
         return
     strokes_list = []
     loose = []
@@ -582,15 +646,17 @@ def _tie_arcs(images: list[np.ndarray], staff, notes: list[ScoreNote]) -> None:
     first_ink = (images[0] < 128).astype(np.uint8)
     tall = max(9, int(round(1.2 * spacing)))
     verticals = cv2.morphologyEx(first_ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, tall)))
-    for first, second in pairs:
-        y = staff.top + (first.staff_y + second.staff_y) / 2.0 * spacing
+
+    def arc(first: ScoreNote, second: ScoreNote, height: float) -> bool | None:
+        """Whether a tie arc joins the two notes at `height` (staff spaces below the top line); None if indeterminate."""
+        y = staff.top + height * spacing
         x0, x1 = int(first.x + 0.2 * spacing), int(second.x - 0.2 * spacing)
         gap = x1 - x0
         # Evaluate each side independently: a flag's vertical edge sits on the stem side and does not obstruct an arc on the opposite side.
         columns = slice(max(0, int(first.x + spacing)), max(0, int(second.x - spacing)))
         clear = [side for side in (-1, 1) if not verticals[max(0, int(min(y, y + 2.0 * side * spacing))) : max(0, int(max(y, y + 2.0 * side * spacing))), columns].any()]
         if not clear:
-            continue
+            return None
         found = False
         for strokes, stroke in strokes_list + loose:
             x0c, x1c = max(0, x0), min(strokes.shape[1], x1)
@@ -616,7 +682,27 @@ def _tie_arcs(images: list[np.ndarray], staff, notes: list[ScoreNote]) -> None:
             if found:
                 break
         # If one side was obstructed, absence of a detection does not prove there is no tie arc.
-        second.tie_arc = found or (False if len(clear) == 2 else None)
+        return found or (False if len(clear) == 2 else None)
+
+    for first, second in pairs:
+        second.tie_arc = arc(first, second, (first.staff_y + second.staff_y) / 2.0)
+
+    def ring(x: float, height: float) -> bool:
+        """Whether any frame shows a hollow notehead there."""
+        for ink, grown, rows in rings:
+            for dx in (-0.2, 0.0, 0.2):
+                for dy in (-0.2, 0.0, 0.2):
+                    score = _ring_score(ink, grown, rows, x + dx * spacing, staff.top + (height + dy) * spacing, spacing, floor=0.8)
+                    if score is not None and score >= 0.8:
+                        return True
+        return False
+
+    inks = [image < 128 for image in images] if chords else []
+    rings = [(ink, cv2.dilate(ink.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0, _line_rows(ink.shape[0], list(staff.lines), spacing)) for ink in inks]
+    for first, second in chords:
+        second.arcs = tuple((height, arc(first, second, height)) for height in first.head_ys)
+        missed = [height for height in first.head_ys if all(abs(y - height) >= 0.3 for y in second.head_ys) and ring(second.x, height)]
+        second.head_ys = tuple(sorted((*second.head_ys, *missed)))
 
 
 def _from_reserve(reserve: list[FretNote], x: float, spacing: float) -> list[FretNote]:

@@ -46,7 +46,7 @@ from video2score.tab import (
     vote_frets,
 )
 from video2score.tab_marks import loose_exits
-from video2score.tabrhythm import multirest_digits, read_multirest, read_tab_rhythm, rest_digits_cut, time_signature
+from video2score.tabrhythm import Meter, multirest_digits, read_multirest, read_tab_rhythm, rest_digits_cut, time_signature
 from video2score.tidy import geometry, has_multirest, simile_mark
 
 # Re-export symbols moved to submodules so existing import paths keep working.
@@ -203,6 +203,40 @@ def _prefix_meter(job_dir: Path, record: dict) -> Fraction | None:
     return time_signature((255 - image >= 110).astype(np.uint8), staff, (start, image.shape[1]), reach=image.shape[1] / staff.spacing, tall=1.0)[0]
 
 
+def _heed_pinned_meters(candidates: list[list[tuple[int, ScoreMeasure]]], library: list[dict]) -> None:
+    """Where the pinned header beside a measure (`pinned_meter`) shows another time signature than the last one read, the change was
+    printed under the header or missed: start it here. A signature printed in the measure itself wins; `_settle_meters` still checks durations."""
+    current: Fraction | None = None
+    for options, record in zip(candidates, library):
+        pinned = record.get("pinned_meter")
+        if pinned and not any(measure.new_meter for _votes, measure in options) and (current is None or _time(current) != tuple(pinned)):
+            for _votes, measure in options:
+                measure.signature, measure.new_meter = Meter(*pinned), True
+        current = options[0][1].signature or current
+
+
+def _heed_pinned_keys(measures: list[ScoreMeasure], loaded: list[_LoadedMeasure], start: int | None, bass: bool) -> None:
+    """Same as `_heed_pinned_meters` for the key (`pinned_key`); `_check_key_changes` still checks it against TAB.
+    A changed header proves that the new key was printed since the last header, so there a single frame showing it is enough to place it,
+    even with its faint strokes darkened."""
+    current, page = start, 0
+    for index, (measure, item) in enumerate(zip(measures, loaded)):
+        pinned = item.record.get("pinned_key")
+        if measure.fifths is None and pinned not in (None, current):
+            seen = (
+                earlier for earlier in range(page, index)
+                if (staff := loaded[earlier].staff) is not None and any(
+                    (found := key_signature(image, list(staff.lines), staff.spacing, *loaded[earlier].record["bars"], bass)) is not None and found[0] == pinned
+                    for image in (*loaded[earlier].images, *(255 - cv2.convertScaleAbs(255 - frame, alpha=1.5) for frame in loaded[earlier].images))
+                )
+            )
+            measures[next(seen, index)].fifths = pinned
+            current = pinned
+        if pinned is not None or measure.fifths is not None:
+            page = index
+        current = current if measure.fifths is None else measure.fifths
+
+
 def _staff_start(image: np.ndarray, lines: list[float], spacing: float) -> int | None:
     """Find the first inked column within +/-1 Sp of the staff (system barline or clef), or None if blank.
     If a system brace/bracket linking staff and TAB sits at the far left, advance to the system barline within 2.5 Sp to its right."""
@@ -239,7 +273,9 @@ def _extract_facts(
         geo = geometry(record["staff_top"], tuple(record["lines"]), record["layout"], record["kind"], spacing, bars[0], bars[1])
         ink = (255.0 - clean.astype(np.float32)) / 255.0
         has_rest = has_multirest(ink, geo)
-        simile = simile_mark(ink, geo)
+        # A repeat sign stands alone in its bar; slanted runs of heads and digits can look like one.
+        played = sum(bool(note.frets) and not note.rest and not note.placeholder for note in measure.notes)
+        simile = simile_mark(ink, geo) if played < 3 else 0
         tab_ink = False
         if not has_rest and not simile and all(note.rest or not note.frets or note.placeholder for note in measure.notes):
             check_start = start
@@ -373,6 +409,7 @@ def read_job(
     if candidates and all(measure.signature is None for _votes, measure in candidates[0]) and (printed := _prefix_meter(job_dir, library[0])):
         for _votes, measure in candidates[0]:
             measure.signature, measure.new_meter = printed, True
+    _heed_pinned_meters(candidates, library)
     measures = _choose(candidates)
     for index, (measure, item) in enumerate(zip(measures, loaded)):
         record, images, tab, staff, clean = item.record, item.images, item.tab, item.staff, item.clean
@@ -406,6 +443,7 @@ def read_job(
     if marks is None:
         marks = score_marks(job_dir)
     _tempo_changes(measures, loaded, marks.tempo)
+    _heed_pinned_keys(measures, loaded, opening if marks.key_guessed and opening is not None else marks.key, bass)
     return assemble_score(measures, library, marks, facts, opening=opening, bass=bass, trace=trace)
 
 
@@ -525,10 +563,12 @@ def _without_cursor(image: np.ndarray, staff, tab, bars: Sequence[int]) -> np.nd
 
 
 def _flag_tail(images: list[np.ndarray], tab, fret: FretNote) -> bool:
-    """Detect false digits on string 1 caused by a rhythm flag tip above the TAB: real digits straddle the string line with ink below it, whereas a flag tip stays above the unbroken string line."""
-    line = tab.lines[0]
-    rows = slice(int(round(line + 0.12 * tab.spacing)), int(round(line + 0.35 * tab.spacing)) + 1)
-    return fret.string == 1 and sum(bool(((255 - image[rows, fret.left : fret.right + 1]) >= 110).any()) for image in images) * 2 < len(images)
+    """Detect false digits on the outer strings caused by a rhythm flag tip above or below the TAB: real digits straddle the string line, whereas a flag stays on its outer side."""
+    if fret.string not in (1, len(tab.lines)):
+        return False
+    line, inner = (tab.lines[0], 1) if fret.string == 1 else (tab.lines[-1], -1)
+    first, last = sorted((int(round(line + inner * 0.12 * tab.spacing)), int(round(line + inner * 0.35 * tab.spacing))))
+    return sum(bool(((255 - image[first : last + 1, fret.left : fret.right + 1]) >= 110).any()) for image in images) * 2 < len(images)
 
 
 def _right_paren(fret: FretNote, frets: list[FretNote], spacing: float) -> bool:

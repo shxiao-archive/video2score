@@ -88,6 +88,23 @@ def frames_between(video_path: Path, first: int, stop: int) -> Iterator[Frame]:
         capture.release()
 
 
+def spread_frames(video_path: Path, count: int, start_sec: float = 0.0, end_sec: float | None = None) -> Iterator[Frame]:
+    """Yield `count` frames spread evenly over the video, a sparse handful from all over it first (callers may stop after those)."""
+    fps, total = video_info(video_path)
+    first = int(start_sec * fps)
+    last = total if end_sec is None else min(total, int(end_sec * fps))
+    capture = cv2.VideoCapture(str(video_path))
+    try:
+        for k in sorted(range(count), key=lambda k: k % 8 != 4):
+            index = first + int((last - first) * (k + 0.5) / count)
+            capture.set(cv2.CAP_PROP_POS_FRAMES, index)
+            ok, bgr = capture.read()
+            if ok:
+                yield Frame(index, index / fps, cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+    finally:
+        capture.release()
+
+
 def inverted(frame: Frame) -> Frame:
     """Invert dark-background/white-ink scores into black-on-white so downstream detection, color removal, and layout work uniformly.
 

@@ -58,10 +58,15 @@ class Slot:
     glimpsed: bool = False
     # Measure ordinal counted from the pinned header number ("#29", FrameMeasures.pinned), one vote per frame.
     ordinals: Counter = field(default_factory=Counter)
+    # Key and time signature read from the pinned header while this was the first full measure beside it (FrameMeasures.pinned_key/pinned_meter), one vote per frame.
+    pinned_keys: Counter = field(default_factory=Counter)
+    pinned_meters: Counter = field(default_factory=Counter)
 
     def absorb(self, other: "Slot") -> None:
         """Merge a duplicate slot into this one. A slot with only motion-blurred glimpse frames never donates images to a steady slot, while a glimpse-only slot adopts the other's steady frames."""
         self.seen += other.seen
+        self.pinned_keys += other.pinned_keys
+        self.pinned_meters += other.pinned_meters
         if other.glimpsed and not self.glimpsed:
             return
         if self.glimpsed and not other.glimpsed:
@@ -238,6 +243,10 @@ class Tracker:
         if current.pinned is not None:
             for ordinal, slot in enumerate(final, start=_first_ordinal(current)):
                 slot.ordinals[ordinal] += 1
+        if not glimpse and current.pinned_key is not None:
+            final[0].pinned_keys[current.pinned_key] += 1
+        if not glimpse and current.pinned_meter is not None:
+            final[0].pinned_meters[current.pinned_meter] += 1
         for measure, slot in zip(measures, final):
             if glimpse and slot.seen and not slot.glimpsed:
                 slot.seen += 1
@@ -260,7 +269,7 @@ class Tracker:
         `first`: frame index about to be added; drops history entries at or after `first` while keeping existing slots and counts."""
         holders = [measure for slot in self.slots for measure in slot.observations]
         for found, slots, _step in self._history:
-            holders += [found.frame, *found.measures, *(measure for slot in slots for measure in slot.observations)]
+            holders += [found, found.frame, *found.measures, *(measure for slot in slots for measure in slot.observations)]
         shared = {id(value): value for item in holders for value in vars(item).values() if isinstance(value, np.ndarray)}
         copied = copy.deepcopy(self, shared)
         while first is not None and copied._history and copied._history[-1][0].frame.index >= first:

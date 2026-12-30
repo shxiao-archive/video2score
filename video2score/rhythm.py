@@ -74,8 +74,9 @@ class Event:
     accent: str | None = None
     # Stem direction: True = up, False = down, None = unknown (stemless or TAB-only).
     stem_up: bool | None = None
-    # Number of noteheads recognized on this stem (chord size).
+    # Number of noteheads recognized on this stem (chord size), and their heights, top first (empty for a single notehead: see head_y).
     heads: int = 1
+    head_ys: tuple[float, ...] = ()
     # Whether beamed to the next note; None if unknown (fallback to beat grouping when writing the score).
     beam_next: bool | None = None
     # Grace note with a small notehead and downward stem (upward grace notes are detected by `stem_event` and small TAB frets).
@@ -173,8 +174,24 @@ def _read_window(
     crisp = _without_soft_lines(ink, darkness, lines, spacing)
     left_bar, right_bar = bars
     stems = _stems(no_lines, spacing, left_bar, right_bar) if crisp is ink else _soft_stems(no_lines, spacing, left_bar, right_bar)
-    events: list[Event] = []
+    # Fallback faint-stem pass for solid heads missing a stem: lower threshold on crisp staves, or vertical morphological closing on fuzzy staves.
+    # Require >= 2.5 Sp length so diagonal rest strokes are not picked up.
     used = np.zeros_like(no_lines)
+    if crisp is ink:
+        legs: list[tuple[int, int, int]] = []
+        faint_stems = _stems(_without_staff_lines(darkness >= 70, lines, spacing), spacing, left_bar, right_bar, legs)
+        # One leg of a thin sharp or natural may break up at the normal threshold: the other one alone is not a stem, nor its bars a rest or dot.
+        for (xa, ya0, ya1), (xb, yb0, yb1) in zip(legs[::2], legs[1::2]):
+            alone = [stem for stem in stems if min(abs(stem[0] - xa), abs(stem[0] - xb)) <= 1 and stem[1] < max(ya1, yb1) and min(ya0, yb0) < stem[2]]
+            if alone:
+                stems = [stem for stem in stems if stem not in alone]
+                side = int(round(0.4 * spacing))
+                used[min(ya0, yb0) : max(ya1, yb1), max(0, xa - side) : xb + side + 1] = True
+    else:
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, int(round(0.3 * spacing)) | 1))
+        faint_stems = _soft_stems(cv2.morphologyEx(no_lines.astype(np.uint8), cv2.MORPH_CLOSE, kernel), spacing, left_bar, right_bar)
+    faint_stems = [stem for stem in faint_stems if stem[2] - stem[1] >= 2.5 * spacing]
+    events: list[Event] = []
     # Detect noteheads on the raw ink image (with staff lines): erasing lines splits noteheads centered on a line, while disk opening strips thin lines automatically.
     heads = _noteheads(ink, spacing, left_bar, right_bar, soft=crisp is not ink)
     heads, stems = _drop_flag_heads(heads, stems, spacing)
@@ -183,14 +200,6 @@ def _read_window(
     heads = sorted(heads + _hollow_heads_on_stems(ink, stems, heads, lines, spacing, thick))
     heads = [head for head in heads if _ledgered(ink, head, lines, spacing)]
     dot_ink = _without_foreign_dots(crisp, heads, lines, right_bar, spacing)
-    # Fallback faint-stem pass for solid heads missing a stem: lower threshold on crisp staves, or vertical morphological closing on fuzzy staves.
-    # Require >= 2.5 Sp length so diagonal rest strokes are not picked up.
-    if crisp is ink:
-        faint_stems = _stems(_without_staff_lines(darkness >= 70, lines, spacing), spacing, left_bar, right_bar)
-    else:
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, int(round(0.3 * spacing)) | 1))
-        faint_stems = _soft_stems(cv2.morphologyEx(no_lines.astype(np.uint8), cv2.MORPH_CLOSE, kernel), spacing, left_bar, right_bar)
-    faint_stems = [stem for stem in faint_stems if stem[2] - stem[1] >= 2.5 * spacing]
     for head in heads:
         event = _head_event(no_lines, crisp, head, stems, spacing, used, solid, lines, dot_ink) or _head_event(no_lines, crisp, head, faint_stems, spacing, used, solid, lines, dot_ink)
         if event is not None:
@@ -230,6 +239,7 @@ def _read_window(
     for event in events:
         if event.head_y is not None:
             event.head_y += top
+            event.head_ys = tuple(y + top for y in event.head_ys)
     _apply_tuplets(no_lines, events, spacing, top, bars, lines)
     _bracketed_tuplets(image, staff, events, bars, bottom)
     for event in events:
@@ -313,8 +323,8 @@ def _without_soft_lines(ink: np.ndarray, darkness: np.ndarray, lines: Sequence[f
     return out
 
 
-def _stems(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int) -> list[tuple[int, int, int]]:
-    """Detect thin vertical stems as `(x, y0, y1)`, excluding barlines, playback cursors, and accidental verticals."""
+def _stems(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int, legs: list[tuple[int, int, int]] | None = None) -> list[tuple[int, int, int]]:
+    """Detect thin vertical stems as `(x, y0, y1)`, excluding barlines, playback cursors, and accidental verticals (collected in `legs`)."""
     tall = max(9, int(round(1.8 * spacing)))
     vertical = cv2.morphologyEx(
         ink.astype(np.uint8), cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, tall))
@@ -362,6 +372,8 @@ def _stems(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int) -> li
     for _apart, i in sorted(pairs):
         if accidental.isdisjoint((i, i + 1)):
             accidental.update((i, i + 1))
+    if legs is not None:
+        legs.extend(stems[index] for index in sorted(accidental))
     return [stem for index, stem in enumerate(stems) if index not in accidental]
 
 
@@ -441,6 +453,10 @@ def _drop_beam_heads(
             hx, hy, _hollow = heads[i]
             # On downward stems, a fractional secondary beam sits on the same side as the notehead near the primary beam: check its nearest stem end.
             end = min((y0, y1), key=lambda y: abs(y - hy))
+            free = y0 + y1 - end
+            if min(abs(y - free) for y in ys) > 2.5 * spacing and _beam_from(thick, x, free, spacing, drift=1.0):
+                # The far end carries a beam and no head, so this end holds the chord: thick ink here is the head itself plus an adjoining tie or ledger line.
+                continue
             # X-notehead stems are shorter (~2 Sp between ends), so only drop blobs tightly hugging the beamed end.
             near = abs(end - hy) <= (1.9 if span >= 2.5 * spacing else 1.3) * spacing
             if (span >= 2.5 * spacing and on_beam(hx, hy)) or (near and _beam_from(thick, x, end, spacing)):
@@ -630,10 +646,12 @@ def _merge_chords(events: list[Event], spacing: float) -> list[Event]:
                 merged[-1] = event
             elif mine and mine == other and _on_free_end(merged[-1], event, spacing):
                 merged[-1] = event
-            elif mine and mine == other and (event.duration, event.stem_up) == (merged[-1].duration, merged[-1].stem_up):
+            elif mine and mine == other and ((event.duration, event.stem_up) == (merged[-1].duration, merged[-1].stem_up) or _wide_chord(merged[-1], event, spacing)):
                 # Record chord height using the head at the stem root (matching how hollow chords are measured) so tied chords compare consistently.
-                foot = max(merged[-1], event, key=lambda head: head.head_y if event.stem_up else -head.head_y)
+                up = event.stem_up if event.stem_up == merged[-1].stem_up else event.x < mine[0]
+                foot = max(merged[-1], event, key=lambda head: head.head_y if up else -head.head_y)
                 foot.heads = merged[-1].heads + 1
+                foot.head_ys = tuple(sorted((*(merged[-1].head_ys or (merged[-1].head_y,)), event.head_y)))
                 merged[-1] = foot
             continue
         if merged and _on_flag(merged[-1], event, spacing):
@@ -643,6 +661,20 @@ def _merge_chords(events: list[Event], spacing: float) -> list[Event]:
             continue
         merged.append(event)
     return merged
+
+
+def _wide_chord(first: Event, second: Event, spacing: float) -> bool:
+    """Return True if two heads on one stem form a chord so wide that the inner head sits past mid-stem and was read with the opposite stem direction:
+    aligned in one column, equally hollow, the root head in standard placement, and over 2 Sp of stem beyond the inner head (a stacked beam stub sits closer to the free end)."""
+    x, y0, y1 = first.stem
+    up = first.x < x
+    inner, root = sorted((first, second), key=lambda head: head.head_y if up else -head.head_y)
+    return (
+        abs(first.x - second.x) < 0.2 * spacing
+        and first.hollow == second.hollow
+        and root.stem_up == up != inner.stem_up
+        and abs(inner.head_y - (y0 if up else y1)) > 2.0 * spacing
+    )
 
 
 def _on_free_end(blob: Event, note: Event, spacing: float) -> bool:

@@ -381,8 +381,14 @@ def _heed_right(slots: list[Slot], readings: dict[int, list[Reading | None]]) ->
     return result
 
 
-# Minimum frames required to accept a measure ordinal counted from a pinned "#29" header badge.
+# Minimum frames required to accept anything read from a pinned header.
 _PINNED_VOTES = 3
+
+
+def pinned_choice(votes: Counter):
+    """The pinned-header reading most frames agree on, or None."""
+    value, count = votes.most_common(1)[0] if votes else (None, 0)
+    return value if count >= _PINNED_VOTES and 2 * count > votes.total() else None
 
 
 def _heed_pinned(slots: list[Slot], readings: dict[int, list[Reading | None]]) -> None:
@@ -395,8 +401,8 @@ def _heed_pinned(slots: list[Slot], readings: dict[int, list[Reading | None]]) -
     so don't let those veto the pinned numbers."""
     pinned: list[tuple[Slot, int]] = []
     for slot in slots:
-        number, votes = slot.ordinals.most_common(1)[0] if slot.ordinals else (0, 0)
-        if votes >= _PINNED_VOTES and 2 * votes > slot.ordinals.total():
+        number = pinned_choice(slot.ordinals)
+        if number is not None:
             pinned.append((slot, number))
     steps = [b - a for (_, a), (_, b) in zip(pinned, pinned[1:])]
     if len(pinned) < 4 or min(steps) < 0 or steps.count(0) > 0.1 * len(pinned):

@@ -43,6 +43,12 @@ def score_measures(measures: list[RefMeasure]) -> list[ScoreMeasure]:
             note = _note(event)
             if note.tie_from_previous and previous is not None:
                 previous.tie_to_next = True
+                held = note.shared(previous)
+                if any(fret.paren for fret in note.frets) and len(held) < len(note.frets):
+                    # Only the parenthesized digits of this chord ring on; the others are newly struck.
+                    held &= {fret.string for fret in note.frets if fret.paren}
+                if held:
+                    note.tie_from_previous, previous.tie_to_next = note.tie_flag(held, note.frets), note.tie_flag(held, previous.frets)
             notes.extend(_graces(event))
             notes.append(note)
             previous = None if note.rest else note

@@ -218,12 +218,24 @@ def _glyphs(region: np.ndarray, lines: list[float], spacing: float, size: float 
     # First erase stems and barlines: vertical lines longer than 1.1x glyph size (no single digit stroke is that tall).
     # Must happen before erasing string lines while stems are still unbroken across strings.
     tall = max(9, int(round(1.1 * size)))
-    column = cv2.getStructuringElement(cv2.MORPH_RECT, (1, tall))
-    stems = cv2.morphologyEx(ink, cv2.MORPH_OPEN, column)
     # Digits split by string erasure are rejoined below.
     long_runs, band, reach = _string_bands(ink, lines, spacing)
+
+    def erect() -> np.ndarray:
+        """Vertical runs of at least `tall` rows, plus thin stems running past the next string that step sideways or fade for 1-2 rows where
+        they cross a string line, with their soft sides: the pieces left around the crossing would look like a '1' centred on the string.
+        Such bridged runs must be longer (1.6 glyph heights), as the letters of a TAB clef also nearly touch across string lines."""
+        # Between the strings only thin strokes count: the foot of a digit right above a stem, or a digit under a playhead, is not a stem.
+        wide = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, int(round(0.3 * size)) + 1), np.uint8))
+        thin = cv2.subtract(ink, cv2.subtract(wide, band))
+        bridged = thin | (cv2.morphologyEx(thin, cv2.MORPH_CLOSE, np.ones((reach + 1, 1), np.uint8)) & band)
+        through = cv2.morphologyEx(bridged, cv2.MORPH_OPEN, np.ones((int(round(1.6 * size)), 1), np.uint8))
+        sides = cv2.dilate(through, np.ones((1, 3), np.uint8)) & thin
+        return cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((tall, 1), np.uint8)) | through | sides
+
+    stems = erect()
     if _part_stacked(ink, stems, long_runs & band, lines, size, reach):
-        stems = cv2.morphologyEx(ink, cv2.MORPH_OPEN, column)
+        stems = erect()
     _keep_brackets(stems, cv2.subtract(ink, long_runs & band), size)
     # Preserve intersections of vertical lines with string lines so horizontal opening does not break string lines.
     without_stems = cv2.subtract(ink, stems)
@@ -378,10 +390,12 @@ def _keep_brackets(stems: np.ndarray, ink: np.ndarray, spacing: float) -> None:
     if not stems.any():
         return
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    # A stem running on past the next string beats a stub of string line beside it that makes the piece as wide as a parenthesis.
+    through = cv2.morphologyEx(stems, cv2.MORPH_OPEN, np.ones((int(round(1.6 * spacing)), 1), np.uint8))
     for index in range(1, count):
         x, y, width, height, area = (int(value) for value in stats[index])
         # Components only 2 px wide are stems with a stray pixel attached.
-        bracket = height <= 1.4 * spacing and max(3, 1.8 * area / height) <= width <= 0.5 * spacing
+        bracket = height <= 1.4 * spacing and max(3, 1.8 * area / height) <= width <= 0.5 * spacing and not through[y : y + height, x : x + width].any()
         digit = height <= 1.2 * spacing and 0.5 * spacing < width <= 1.05 * spacing
         # Components flush with the top or bottom border are clipped stems (with string-line pixels widening their foot), not parentheses.
         inside = 0 < y and y + height < ink.shape[0]

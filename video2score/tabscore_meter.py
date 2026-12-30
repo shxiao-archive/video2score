@@ -179,6 +179,9 @@ def _settle_meters(measures: list[ScoreMeasure], covered: Sequence[bool] = ()) -
         elif index < first and sounding[index] and total in _METERS and (total == current or total == following or total == common):
             current = total
         measure.meter = current
+        if len(measure.notes) == 1 and measure.notes[0].rest and not measure.notes[0].placeholder and measure.notes[0].kind == "whole" and total > current:
+            # A lone whole rest rests for the whole measure, whatever its meter (a placeholder stands for a note that was not read).
+            measure.notes[0].duration = total = current
         if measure.notes and total > current:
             fixed = _fit_meter(measure.notes, current)
             if fixed is not None:

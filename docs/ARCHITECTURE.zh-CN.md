@@ -85,12 +85,13 @@ PDF（打谱软件导出的矢量谱，要有五线谱）--> vectorpdf / referen
 - **清洗图补漏与仲裁**：原图投票后再读一遍清洗图。漏掉的音只要清洗图读得有把握就补上；投票没把握或两位数只读出一位时，清洗图同位置置信度 $\ge 0.85$ 才替换，其余只补不改。
 - **拍号守恒修正**：小节时值超限时，依次尝试删误读休止符、连杠四分改八分、单一三连音或附点修正。
 - **小字号与三十二分休止符**：只有正常六成多大的四分、八分休止，要正好在谱表正中、形状对得上才认；十六分休止的圆头和斜杆比粗细，抹线切开的接起来数；三个圆头是三十二分休止，可夹在符杠组里（`rhythm._rests` / `_knobs` / `_three_knobs`）。
-- **半透明谱带与淡谱头**：框留到看得见的谱带上沿（最多 10 个线距）；五分之一以上底色偏暗时按底色重算深浅（`measures._veiled_ground`）。谱头淡淡钉在左边时先还原深浅再按固定谱头处理（`measures._dim_header`），第一整格紧接着谱头时钉住的号就是它的号（`FrameMeasures.pinned_whole`）。
+- **半透明谱带与淡谱头**：框留到看得见的谱带上沿（最多 10 个线距）；五分之一以上底色偏暗时按底色重算深浅（`measures._veiled_ground`）。谱带后面的画面不动时，从全片取帧学纸色（`MeasureFinder.learn_paper`）。谱头淡淡钉在左边时先还原深浅再按固定谱头处理（`measures._dim_header`），第一整格紧接着谱头时钉住的号就是它的号（`FrameMeasures.pinned_whole`）；淡谱头上的调号、拍号按格投票，组装乐谱时用来补上藏在谱头底下的变化（`measures.json` 的 `pinned_key` / `pinned_meter`）。
 - **补音接记号**：按符头补出来的音，补完再和同弦前一个音接滑音、击弦、勾弦（`tabscore_link._link_filled`）。
 - **两位数里不画弦线**：重画 TAB 弦线时，字距大的两位数中间原图没有线就留空（`tidy._join_wide_digits`）。
 - **五线谱 X 符头**：按四条斜臂、四个缺口认；TAB 印了数字的保留品位、只标闷音（`rhythm_heads._x_shaped` / `tabscore_link._x_frets`）。
 - **谱线发虚的谱**：先去掉虚线再数符尾、附点；两道淡边合成一根符干，符尾不当符头（`rhythm._without_soft_lines` / `_soft_stems` / `_on_flag`）。
 - **数字重印的延音**：两边都画弧线、同弦同品的接成延音，和弦也接；全谱延音大多不印数字时不接（`tabscore_link._link_ties`）。
+- **和弦按声部接延音**：延音标记可以是布尔（每个声部）或一组弦号。TAB 上省写的延音声部，符头高度和五线谱弧线都对得上时从前一个音补回，MusicXML 按声部写延音（`tabscore_link._link_ties` / `ScoreNote.tied_in` / `tied_out`）。
 - **粗体字的节奏与 TAB 弧线/滑出**：斜杆脚不算圆头、粗双符尾不当符头、还原号不当休止（`rhythm._knobs` / `_drop_flag_heads` / `_rests`）；TAB 弧线覆盖数字上下（`tab_marks._arcs`）、托在弦线下（`_slung_ties`）与符干顶上（`_stem_arcs`）；离数字稍远的滑出斜线由 `tab_marks.loose_exits` 按帧投票加清洗图认。
 - **拍号里的符干与还原号方框**：从谱表正中连到谱表外的一列墨是符干不当拍号（`tabrhythm._stem_through`）；左竖往上、右竖往下都细细伸出的还原号方框不当符头（`rhythm_heads._accidental_box`）。
 - **播放光标、固定谱头与朝下装饰音**：贯穿五线谱和 TAB 的竖线读前按邻列补掉（`tabscore._without_cursor`）；固定谱头盖住开头时缺的时值补在小节前面（`tabscore._sticky_clef`）；朝下的装饰音转半圈按朝上的小符头量（`Event.small`）。

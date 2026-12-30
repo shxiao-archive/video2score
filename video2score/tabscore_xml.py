@@ -290,10 +290,12 @@ def _note_xml(
         lines.append("      </note>")
         return lines
     number = 2 if tab else 1
-    ties = ('<tie type="stop"/>' if note.tie_from_previous else "") + ('<tie type="start"/>' if note.tie_to_next else "")
-    tied = ('<tied type="stop"/>' if note.tie_from_previous else "") + ('<tied type="start"/>' if note.tie_to_next else "")
+    # In a chord only partly tied over, note-level techniques belong to the newly struck voice (tuplet, fermata, and slap/pop stay on the first note: they apply to the beat).
+    lead = next((index for index, fret in enumerate(note.frets) if fret.string not in note.tied_in), 0)
     lines: list[str] = []
     for index, fret in enumerate(note.frets):
+        ends = [end for end, strings in (("stop", note.tied_in), ("start", note.tied_out)) if fret.string in strings]
+        ties, tied = ("".join(f'<{tag} type="{end}"/>' for end in ends) for tag in ("tie", "tied"))
         midi = tuning[min(fret.string, len(tuning)) - 1] + fret.fret + (0 if tab else 12)
         step, alter, octave = _spell(midi, fifths)
         chord = "<chord/>" if index else ""
@@ -316,14 +318,17 @@ def _note_xml(
         first = index == 0
         inner = tied
         if first:
-            inner += tuplet + _mark_xml(note.marks, number)
-        technical = _technical_xml(note.marks, number) if first else ""
+            inner += tuplet
+        if index == lead:
+            inner += _mark_xml(note.marks, number)
+        technical = _technical_xml(note.marks, number) if index == lead else ""
         if tab:
             technical = f"<string>{fret.string}</string><fret>{fret.fret}</fret>" + technical
         if technical:
             inner += f"<technical>{technical}</technical>"
-        if first:
+        if index == lead:
             inner += _ornaments_xml(note.marks, number) + _articulations_xml(note.marks)
+        if first:
             if "fermata" in note.marks:
                 inner += '<fermata type="upright"/>'
             # GP writes slap/pop as a processing instruction inside <notations> (MusicXML has no native element) and restores it on import.
@@ -332,7 +337,7 @@ def _note_xml(
                     inner += f'<?GP <root><bass-attack type="{attack}"/></root>?>'
         if inner:
             lines.append(f"        <notations>{inner}</notations>")
-        if first and "vibrato-start" in note.marks:
+        if index == lead and "vibrato-start" in note.marks:
             lines.append('        <?GP <root><vibrato type="Slight"/></root>?>')
         if fret.dead:
             lines.append("        <play><mute>straight</mute></play>")

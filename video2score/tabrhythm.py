@@ -394,7 +394,7 @@ def time_signature(
         found = _signature_span(upright(), staff, y0, middle, size, tall, parens=True)
         widen = (size, size)
 
-    def halves(left: int, right: int) -> tuple[np.ndarray, np.ndarray]:
+    def halves(left: int, right: int, fuller: bool = False) -> tuple[np.ndarray, np.ndarray]:
         columns = region[:, max(0, left - widen[0]) : min(region.shape[1], right + widen[1])].astype(bool)
         # Staff/string lines: erase only line pixels with no ink above or below, preserving crossing digit strokes.
         cleaned = columns.copy()
@@ -402,6 +402,9 @@ def time_signature(
         for line in staff.lines:
             row = int(round(line - y0))
             for r in range(max(0, row - 1), min(columns.shape[0], row + 2)):
+                # `fuller`: keep rows beside a thin line, which hold only digit ink, e.g. the flat top of a '3' touching the first line.
+                if fuller and columns[r].mean() < 0.6:
+                    continue
                 above = columns[max(0, row - reach - 1)]
                 below = columns[min(columns.shape[0] - 1, row + reach + 1)]
                 cleaned[r] &= above | below
@@ -418,6 +421,10 @@ def time_signature(
         if _stem_half(upper, spacing) or _stem_half(lower, spacing) or _stem_through(region[:, max(size, found[0] - size) : found[1] + size], middle):
             return None, None
         beats, beat_type = _scored_number(upper, _NUMERATORS), _scored_number(lower, _DENOMINATORS)
+        if beats is not None and beat_type is not None:
+            # A digit whose top was erased along with the line resembles a '4', the only one without a top stroke: let the fuller cut correct it.
+            again = (_scored_number(half, allowed) for half, allowed in zip(halves(*found, fuller=True), (_NUMERATORS, _DENOMINATORS)))
+            beats, beat_type = (new if old[0] == 4 and new is not None and new[1] >= _SURE_NUMBER else old for old, new in zip((beats, beat_type), again))
         if widen != (size, size) and (beats is None or beat_type is None or min(beats[1], beat_type[1]) < _SURE_NUMBER):
             # A tie from the previous measure crossing the numerator can keep the span detectable while making OCR fail or score weakly ('2' -> '4'):
             # retry after stripping flat horizontals with a tighter crop and accept only if both digits read clearly.

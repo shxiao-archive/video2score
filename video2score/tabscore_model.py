@@ -32,13 +32,19 @@ class ScoreNote:
     frets: list[FretNote] = field(default_factory=list)
     dots: int = 0
     kind: str = "quarter"
-    tie_from_previous: bool = False
-    tie_to_next: bool = False
+    # Ties: True = every voice; a set of strings = only the voices on those strings (part of a chord). Read with `tied_in` / `tied_out`, write with `tie_flag`.
+    tie_from_previous: bool | frozenset[int] = False
+    tie_to_next: bool | frozenset[int] = False
     # Tuplet: ratio of actual duration to normal duration (e.g., 2/3 for a triplet), plus bracket start/stop markers.
     tuplet: Fraction | None = None
     tuplet_mark: str | None = None
     # Vertical notehead position on the staff (in staff spaces below the top line). Tied notes share the same height.
     staff_y: float | None = None
+    # Noteheads counted on this stem, the heights of those located (same unit as staff_y, top first), and for each notehead height of
+    # the previous note whether a staff tie arc leads from it to this chord (height, True / False / None if indeterminate).
+    heads: int = 1
+    head_ys: tuple[float, ...] = ()
+    arcs: tuple[tuple[float, bool | None], ...] = ()
     # Playing techniques: slide-start / slide-stop (between two notes), scoop (slide-in from below), plop (slide-in from above),
     # doit (slide-out upward), falloff (slide-out downward), hammer, pull, staccato.
     marks: set[str] = field(default_factory=set)
@@ -56,6 +62,38 @@ class ScoreNote:
     tie_arc: bool | None = None
     # Dead note (X) with an accidental printed to its left.
     altered: bool = False
+
+    @property
+    def tied_in(self) -> frozenset[int]:
+        """Strings whose voice rings on from the previous note."""
+        return self._strings(self.tie_from_previous)
+
+    @property
+    def tied_out(self) -> frozenset[int]:
+        """Strings whose voice rings on into the next note."""
+        return self._strings(self.tie_to_next)
+
+    def _strings(self, tie: bool | frozenset[int]) -> frozenset[int]:
+        strings = frozenset(fret.string for fret in self.frets)
+        return strings & tie if isinstance(tie, frozenset) else strings if tie else frozenset()
+
+    @staticmethod
+    def tie_flag(strings: frozenset[int], frets: list[FretNote]) -> bool | frozenset[int]:
+        """Tie flag covering `strings` out of `frets`: a plain bool when that is every voice or none."""
+        return bool(strings) if not strings or strings == {fret.string for fret in frets} else strings
+
+    def shared(self, other: ScoreNote) -> frozenset[int]:
+        """Strings holding the same fret in both notes."""
+        return frozenset(fret.string for fret in self.frets if any((fret.string, fret.fret) == (item.string, item.fret) for item in other.frets))
+
+    def voice_heights(self) -> dict[int, float]:
+        """Notehead height of each voice by string; empty unless every voice has its notehead located. Neighbouring strings are taken as a fourth apart, which is enough to order the voices."""
+        voices = sorted(self.frets, key=lambda fret: 5 * fret.string - fret.fret)
+        return dict(zip((fret.string for fret in voices), self.head_ys)) if len(voices) == len(self.head_ys) else {}
+
+    def omission(self) -> str:
+        """Issue text for a chord with fewer TAB digits than noteheads."""
+        return f"五线谱符头和 TAB 品位对不上：和弦有 {self.heads} 个符头、TAB 只印了 {len(self.frets)} 个数字，少写了音（多半是延下来的），请核对"
 
 
 @dataclass

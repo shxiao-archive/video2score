@@ -356,10 +356,13 @@ def key_signature(
         found = [item for item in found if item[0] >= start]
     symbols = (image[top:bottom, x0:x1] < 128).astype(np.uint8)
     symbols = cv2.subtract(symbols, cv2.morphologyEx(symbols, cv2.MORPH_OPEN, np.ones((1, max(5, int(round(1.5 * spacing)))), np.uint8)))
-    ink = symbols[int(lines[0]) - top : int(lines[-1]) + 1 - top]
+    ink = symbols[int(lines[0]) - top : int(lines[-1]) + 1 - top].copy()
+    for line in lines:
+        row = int(round(line)) - int(lines[0])
+        ink[max(0, row - 1) : row + 2] = 0
 
     def clear_after(right: int) -> bool:
-        # Imperfect staff-line erasure may leave 1-2 rows of ink, whereas an immediately following note occupies many rows.
+        # Dashed staff lines survive erasure, whereas an immediately following note also occupies many rows between the lines.
         window = ink[:, right + 2 : right + 2 + int(round(0.5 * spacing))]
         return window.size > 0 and window.any(axis=1).sum() <= 2
 
@@ -438,7 +441,8 @@ def _sharps(chain: list[tuple[int, float, float]], spacing: float, bass: bool, b
     right = 0
     for index in range(0, len(chain) - 1, 2):
         (xa, ta, ba), (xb, tb, bb) = chain[index], chain[index + 1]
-        if xb - xa > 0.6 * spacing or abs(ta - tb) > 0.4 or count >= len(steps):
+        # The right stroke starts ~0.3 spaces higher in slanted fonts, more after rounding; only the other direction resembles a natural.
+        if xb - xa > 0.6 * spacing or not -0.5 <= tb - ta <= 0.4 or count >= len(steps):
             break
         head, foot = min(ta, tb), max(ba, bb)
         if bare and head <= 0.1 - _BARE:
@@ -471,15 +475,24 @@ def _naturals(chain: list[tuple[int, float, float]], spacing: float, bass: bool)
     """Return the right column of a cancelling chain of naturals (in sharp or flat key order, resetting key to 0); left stem is ~0.5+ staff space higher than right stem.
     Requires >= 2 naturals so a single in-bar accidental is ignored."""
     for steps in (_SHARP_STEPS[bass], _FLAT_STEPS[bass]):
-        count = 0
-        right = 0
-        for (xa, ta, ba), (xb, tb, bb) in zip(chain[::2], chain[1::2]):
-            if count >= len(steps) or xb - xa > 0.8 * spacing or not (0.4 < tb - ta < 1.1 and 0.4 < bb - ba < 1.1):
+        count = right = 0
+        rest = list(chain)
+        while rest and count < len(steps):
+            xa, ta, ba = rest.pop(0)
+            # Tightly set naturals overlap: the left stroke of the next may come before the right stroke of this one.
+            # The thin lower end of a right stroke may be lost, so judge the position by the two ends that meet the bars.
+            mate = next(
+                (
+                    item for item in rest
+                    if item[0] - xa <= 0.8 * spacing and 0.4 < item[1] - ta < 1.1 and -0.3 < item[2] - ba < 1.1 and abs((item[1] + ba) / 2 - steps[count]) <= 0.3
+                ),
+                None,
+            )
+            if mate is None:
                 break
-            if abs((ta + bb) / 2 - steps[count]) > 0.3:
-                break
+            rest.remove(mate)
             count += 1
-            right = xb + int(round(0.3 * spacing))
+            right = mate[0] + int(round(0.3 * spacing))
         if count >= 2:
             return right
     return None
