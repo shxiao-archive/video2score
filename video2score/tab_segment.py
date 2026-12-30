@@ -19,17 +19,20 @@ def _looks_like_rest(glyph: _Glyph) -> bool:
     A bold '7' has a thick top bar that also fills the upper-left corner, but its topmost rows run
     continuously across the full width, whereas a rest's top rows only occupy the left half (the dot)
     or have a gap between the left dot and right diagonal tip, with the bar sitting below. Blank columns beyond
-    the last ink are not a gap: the faint anti-aliased row above the bar of a '7' stops short of both ends.
+    the last ink are not a gap: the faint anti-aliased row above the bar of a '7' stops short of both ends,
+    and it can break up for up to a fifth of the width, whereas the dot and the tip of a rest stand a third apart.
     """
     height, width = glyph.mask.shape
     corner = glyph.mask[: max(1, height // 3), : max(1, width // 2)]
-    top = glyph.mask[: max(1, round(0.15 * height))]
     third = width // 3 + 1
+    # The dot and the bar both start on the left: rows above them hold the end of an arc running into the glyph.
+    first = int(glyph.mask[:, :third].any(axis=1).argmax())
+    top = glyph.mask[first : first + max(1, round(0.15 * height))]
     filled = float(corner.mean())
     for row in top:
         if _longest_run(row) >= 0.75 * width:
             return False
-        if filled >= 0.5 and row[:third].any() and row[-third:].any() and _longest_run(~np.trim_zeros(row)) >= 0.15 * width:
+        if filled >= 0.5 and row[:third].any() and row[-third:].any() and _longest_run(~np.trim_zeros(row)) >= 0.25 * width:
             return True
     return filled >= 0.55
 

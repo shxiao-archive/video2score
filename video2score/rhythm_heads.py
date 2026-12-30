@@ -11,11 +11,12 @@ import cv2
 import numpy as np
 
 
-def _noteheads(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int, soft: bool = False) -> list[tuple[float, float, bool]]:
+def _noteheads(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int, soft: bool = False, least: float = 0.8) -> list[tuple[float, float, bool]]:
     """Noteheads: oval blobs remaining after vertical strokes are removed, roughly 1.1–1.6 Sp wide and 0.6–1.1 Sp tall. Returns (x, y, hollow).
 
     Sharps and naturals lack such solid ovals; beams are much longer than noteheads; both are excluded.
-    soft: scores with thick, blurry staff lines and strokes (upscaled small staves).
+    soft: also recover heads that lost columns to a stroke standing on them (thick flags of upscaled small staves, something drawn over the head).
+    least: minimum width of such a recovered head in Sp.
     """
     tall = max(9, int(round(1.5 * spacing)))
     # Treat out-of-bounds pixels as white; otherwise default border handling treats them as ink and erases high ledger-line noteheads touching the top edge as vertical lines.
@@ -27,7 +28,7 @@ def _noteheads(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int, s
     disk = max(3, int(round(0.45 * spacing)) | 1)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (disk, disk))
     heads: list[tuple[float, float, bool]] = []
-    # In thick-stroke scores, a downward flag tip can reach under the notehead, turning those columns into long vertical strokes so only half the notehead remains after removal; scan the unsubtracted ink to recover them.
+    # A stroke standing on the notehead (a flag tip reaching under it, an outline drawn over it) turns those columns into long vertical strokes, so only part of the notehead remains after removal; scan the unsubtracted ink to recover them.
     for source in (rest, ink.astype(np.uint8)) if soft else (rest,):
         solid = cv2.morphologyEx(source, cv2.MORPH_OPEN, kernel)
         count, _labels, stats, centroids = cv2.connectedComponentsWithStats(solid, connectivity=8)
@@ -46,7 +47,7 @@ def _noteheads(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int, s
             if _accidental_box(ink, cx, cy, spacing):
                 continue
             # Recovered blobs must be full ovals (a flag's root widens the box of a full-width head); flag-base blobs are triangular and fill only ~60% of their bounding box.
-            if source is rest or (area >= (0.65 if width >= 1.3 * spacing else 0.68) * width * height and not any(abs(cx - hx) < spacing and abs(cy - hy) < spacing for hx, hy, _h in heads)):
+            if source is rest or (width >= least * spacing and area >= (0.65 if width >= 1.3 * spacing else 0.68) * width * height and not any(abs(cx - hx) < spacing and abs(cy - hy) < spacing for hx, hy, _h in heads)):
                 heads.append((cx, cy, False))
     # Hollow noteheads (half/whole notes): closed oval rings that match notehead dimensions once filled and were hollow inside.
     filled = _fill_holes(rest)

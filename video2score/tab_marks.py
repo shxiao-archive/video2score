@@ -101,9 +101,10 @@ def _exit_slide(image: np.ndarray, staff: TabStaff, note: FretNote, right_bar: i
     spacing = staff.spacing
     y = staff.lines[note.string - 1]
     slash = _flat_slash(image, staff, note.string, note.right + 2, right_bar - 2)
-    if slash is None:
-        return
     ink = (255 - image) >= 110
+    # A slash running over to the next string is a slide-out that merely ends close to the barline (`loose_exits`).
+    if slash is None or _loose_exit(ink, staff, note, int(right_bar - 0.2 * spacing)) is not None:
+        return
     reach = max(2, int(round(0.1 * spacing)))
     note.slide = slash
     note.slide_x = (note.right + right_bar) / 2.0
@@ -407,7 +408,9 @@ def _arc_ends(window: np.ndarray, note_x: float, spacing: float, way: int) -> li
         mask = labels[y : y + h, x : x + w] == index
         top = np.flatnonzero(mask[: max(1, h // 3)].any(axis=0)).mean()
         low = np.flatnonzero(mask[-max(1, h // 3) :].any(axis=0)).mean()
-        if way * (low - top) > 0 and -0.3 * spacing <= way * (x + w / 2.0 - note_x) <= 0.9 * spacing:
+        # A long half (a tie cut by the barline) is placed by its near end: its middle lies far out.
+        middle = min(w / 2.0, 0.5 * spacing) + (x - note_x if way > 0 else note_x - x - w)
+        if way * (low - top) > 0 and -0.3 * spacing <= middle <= 0.9 * spacing:
             ends.append(y + h)
     return ends
 

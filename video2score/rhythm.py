@@ -175,7 +175,7 @@ def _read_window(
     left_bar, right_bar = bars
     stems = _stems(no_lines, spacing, left_bar, right_bar) if crisp is ink else _soft_stems(no_lines, spacing, left_bar, right_bar)
     # Fallback faint-stem pass for solid heads missing a stem: lower threshold on crisp staves, or vertical morphological closing on fuzzy staves.
-    # Require >= 2.5 Sp length so diagonal rest strokes are not picked up.
+    # Require >= 2.2 Sp length so diagonal rest strokes are not picked up.
     used = np.zeros_like(no_lines)
     if crisp is ink:
         legs: list[tuple[int, int, int]] = []
@@ -193,10 +193,11 @@ def _read_window(
         if thick:
             fainter = _soft_stems(_without_staff_lines(darkness >= 70, lines, spacing), spacing, left_bar, right_bar)
             faint_stems = sorted(faint_stems + [stem for stem in fainter if all(abs(stem[0] - x) > 0.25 * spacing for x, _y0, _y1 in faint_stems)])
-    faint_stems = [stem for stem in faint_stems if stem[2] - stem[1] >= 2.5 * spacing]
+    faint_stems = [stem for stem in faint_stems if stem[2] - stem[1] >= 2.2 * spacing]
     events: list[Event] = []
     # Detect noteheads on the raw ink image (with staff lines): erasing lines splits noteheads centered on a line, while disk opening strips thin lines automatically.
-    heads = _noteheads(ink, spacing, left_bar, right_bar, soft=crisp is not ink)
+    # On clear staves a small head with a stroke on it is a grace note, which has a reading of its own; blurry strokes nibble at full-size heads too.
+    heads = _noteheads(ink, spacing, left_bar, right_bar, soft=True, least=1.1 if crisp is ink else 0.8)
     if thick:
         # The thin stems of an enlarged small score fade before they reach their beam: the lower threshold follows them there, but not past the head at the other end,
         # where it would run on into a tie or a number.
@@ -813,6 +814,8 @@ def _count_beams(
     def beams_in(profile: np.ndarray) -> int:
         return sum(max(1, int(round((length + 0.25 * spacing) / unit))) for length in _runs(profile) if length >= max(3, 0.3 * spacing))
 
+    thick = cv2.erode(ink.astype(np.uint8), np.ones((max(2, int(round(0.3 * spacing))), 1), np.uint8))
+    beamed = False
     best = 0
     # At the endpoints of a slanted beam group, the column closest to the stem can be thin: probe one step further out if 0 beams were found.
     for columns in ((x - offset, x + offset), (x - 2 * offset, x + 2 * offset)):
@@ -821,24 +824,30 @@ def _count_beams(
                 continue
             profile = ink[rows, max(0, column - 1) : column + 2].all(axis=1)
             count = beams_in(profile)
+            if count:
+                # Background ink can lengthen the stem past its beam: look for the beam at the first ink of this column, not at the stem tip.
+                beamed |= _beam_from(thick, x, rows.start + int(np.flatnonzero(profile)[0 if stem_up else -1]), spacing)
             if count == 2 and profile[-1 if stem_up else 0]:
                 # A slanted 3rd beam (32nd note) can clip the window edge: follow the run to its end before counting.
                 longer = ink[tail, max(0, column - 1) : column + 2].all(axis=1)
                 longer = longer if stem_up else longer[::-1]
                 blank = np.flatnonzero(~longer[len(profile) :])
                 count = min(3, beams_in(longer[: len(profile) + int(blank[0])])) if blank.size else count
+            if count > 1 and beamed:
+                # Inner beams meet the stem at full thickness; the upright of an accidental beside it is joined by a thin staff line at most.
+                beside = x + (offset // 2 if column > x else -(offset // 2))
+                count = max(1, min(count, beams_in(ink[tail, max(0, beside - 1) : beside + 2].all(axis=1))))
             best = max(best, count)
         if best:
             break
-    if best > 1:
+    # A beamed stem carries no flags either.
+    if best > 1 or best and beamed:
         return best
     # Closely spaced thin double flags may register as a single thick run: recount using stem-connected thin flag strokes and take the max.
     fine = flags_ink if flags_ink is not None else ink
     flags = _flag_count(fine, x, rows, offset, spacing, stem_up)
-    if flags == 1:
-        thick = cv2.erode(ink.astype(np.uint8), np.ones((max(2, int(round(0.3 * spacing))), 1), np.uint8))
-        if not _beam_from(thick, x, free_end, spacing):
-            flags = max(flags, _flag_count(fine, x, flag_rows, offset, spacing, stem_up))
+    if flags == 1 and not beamed:
+        flags = max(flags, _flag_count(fine, x, flag_rows, offset, spacing, stem_up))
     return max(best, flags) if best else flags
 
 
@@ -853,8 +862,10 @@ def _flag_count(ink: np.ndarray, x: int, rows: slice, offset: int, spacing: floa
     stem = set(np.unique(labels[:, : min(3, labels.shape[1])])) - {0}
     attached = np.isin(labels[:, column - max(0, x - 1)], list(stem))
     runs = [length for length in _runs(attached) if length >= max(3, 0.2 * spacing)]
-    if stem_up and len(runs) >= 2 and _slash_from_tip(ink, column, rows.start + int(np.flatnonzero(attached)[0]), rows.start, spacing):
-        runs.pop()
+    if stem_up and len(runs) >= 2:
+        tops = rows.start + np.flatnonzero(attached & ~np.append(False, attached[:-1]))
+        if _slash_from_tip(ink, column, int(tops[0]), rows.start, spacing) or _slash_across(ink, column, int(tops[-1]), spacing):
+            runs.pop()
     return min(len(runs), 3)
 
 
@@ -868,6 +879,18 @@ def _slash_from_tip(ink: np.ndarray, column: int, row: int, tip: int, spacing: f
             return False
         row = max(0, row - 2) + int(near[0])
     return row < tip and start - row >= 0.3 * spacing
+
+
+def _slash_across(ink: np.ndarray, column: int, row: int, spacing: float) -> bool:
+    """Detect an upward-right slide-in slash that crosses the flag of an upward stem below its tip:
+    tracing 0.3 Sp rightward from `(row, column)`, the upper ink edge of the lowest stroke climbs (that of a second flag only curves downward)."""
+    start = row
+    for x in range(column + 1, min(ink.shape[1], column + 1 + int(round(0.3 * spacing)))):
+        near = np.flatnonzero(ink[max(0, row - 2) : row + 2, x])
+        if not near.size:
+            return False
+        row = max(0, row - 2) + int(near[0])
+    return start - row >= 0.2 * spacing
 
 
 def _rests(
@@ -906,6 +929,10 @@ def _rests(
         mask = labels[y : y + height, x : x + width] == index
         keep = [row for row in range(height) if y + row not in line_rows]
         columns = np.flatnonzero(mask[keep].any(axis=0)) if keep else np.array([], int)
+        # Nor does a one-row whisker of background sticking out sideways.
+        body = np.flatnonzero(mask[keep].sum(axis=0) > 1) if keep else columns
+        if body.size and columns.size and columns[-1] - columns[0] - body[-1] + body[0] >= 0.25 * spacing:
+            columns = body
         if columns.size and columns[-1] - columns[0] + 1 < width:
             x, width = x + int(columns[0]), int(columns[-1] - columns[0] + 1)
         centre_x = x + width / 2.0

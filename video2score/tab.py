@@ -99,6 +99,7 @@ def read_frets(
     # and would inflate digit height in sparse measures; prefer components close to a single glyph height when present.
     typical = _digit_height([height for height in heights if 0.6 * size <= height <= 1.3 * size] or heights, size)
     notes: list[FretNote] = []
+    lasts: list[FretNote] = []
     for string, row in enumerate(rows):
         found: list[FretNote] = []
         lone: list[tuple[_Glyph, str]] = []
@@ -126,18 +127,21 @@ def read_frets(
                 _between_slide(image, staff, first, second)
                 if first.slide_next:
                     second.slide_in = None
-        # Slash extending from the last note on this string all the way to the barline: legato slide into the next measure
-        # (close to the string line, so glyph extraction erased it as part of the string).
-        # Check even if a slash is already attached (a long slash may only have its left stub detected as a slide-out).
-        # Require a slash within 2 spacings before the barline; wavy marks after a dead note are pick scrapes, not slides.
-        if ordered and bars is not None and (
-            ordered[-1].slide is None
-            or (not ordered[-1].legato and not ordered[-1].dead and _flat_slash(image, staff, ordered[-1].string, int(bars[-1] - 2 * spacing), bars[-1] - 2) is not None)
-        ):
-            _exit_slide(image, staff, ordered[-1], bars[-1])
+        lasts += ordered[-1:]
         # Quarter rests and stem tips printed inside TAB are similar in height to large digits and weakly match '1' or '7' (~0.6);
         # true large '1' and '7' digits score above 0.8.
         notes.extend(note for note in found if not (staff.size and note.fret in (1, 7) and note.score < 0.7))
+    # Slash extending from the last note all the way to the barline: legato slide into the next measure
+    # (close to the string line, so glyph extraction erased it as part of the string).
+    # Check even if a slash is already attached (a long slash may only have its left stub detected as a slide-out).
+    # Require a slash within 2 spacings before the barline; wavy marks after a dead note are pick scrapes, not slides.
+    # With a later note on another string it is no slide: that note's tie arc runs along this string.
+    for last in lasts if bars is not None else ():
+        if not any(note.left > last.right for note in notes) and (
+            last.slide is None
+            or (not last.legato and not last.dead and _flat_slash(image, staff, last.string, int(bars[-1] - 2 * spacing), bars[-1] - 2) is not None)
+        ):
+            _exit_slide(image, staff, last, bars[-1])
     return sorted(notes, key=lambda note: (note.x, note.string))
 
 

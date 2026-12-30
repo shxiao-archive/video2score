@@ -809,7 +809,7 @@ def _read_measure(
     arrows = _vote_bends([bends(frame, tab, bank, (bars[0], bars[-1]), ceiling) for frame in frames], tab.spacing)
     out = []
     direct: dict[int, int] = {}  # Number of TAB onsets directly matched to a detected staff notehead per reading
-    for votes, events in _distinct(results, lambda found: tuple((e.duration, e.rest) for e in found), positions=lambda found: [e.x for e in found]):
+    for votes, events in _distinct(results, lambda found: tuple((e.duration, e.rest) for e in found), positions=lambda found: [e.x for e in found], look=lambda found: [(e.stem_up, e.beam_next) for e in found]):
         if meter is not None and span is not None:
             events = [event for event in events if not span[0] - margin <= event.x <= span[1] + margin]
             if any(event.x > span[1] for event in events) and not any(x < span[0] for x in [event.x for event in events if not event.rest] + [group.x for group in groups]):
@@ -1097,11 +1097,12 @@ def _header_end_of(record: dict, image: np.ndarray) -> int | None:
         return None
 
 
-def _distinct(results: list, key, positions=None) -> list[tuple[int, object]]:
+def _distinct(results: list, key, positions=None, look=None) -> list[tuple[int, object]]:
     """Group distinct readings with vote counts in first-appearance order (reference frame first).
 
     When `positions` (per-event x-coordinates) is provided, pick the member closest to the per-event median x as the
-    representative so a corrupted reference frame with the same duration tuple cannot be chosen solely for being frame 0."""
+    representative so a corrupted reference frame with the same duration tuple cannot be chosen solely for being frame 0.
+    `look` (what the key leaves out, e.g. stem directions and beam links): only members with the most common look can be chosen."""
     keys = [key(result) for result in results]
     out = []
     for index, value in enumerate(keys):
@@ -1113,6 +1114,10 @@ def _distinct(results: list, key, positions=None) -> list[tuple[int, object]]:
             xs = np.array([positions(results[member]) for member in members], float)
             median = np.median(xs, axis=0)
             deviation = [float(np.abs(row - median).sum()) for row in xs]
+            if look is not None:
+                looks = [look(results[member]) for member in members]
+                usual = max(looks, key=looks.count)
+                deviation = [value if seen == usual else np.inf for value, seen in zip(deviation, looks)]
             chosen = members[int(np.argmin(deviation))]
         out.append((len(members), results[chosen]))
     return out
