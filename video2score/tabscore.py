@@ -734,7 +734,13 @@ def _read_measure(
             return None, None
         # Tie-break in favor of the reference frame (index 0).
         best = max(votes_for, key=lambda found: (votes_for.count(found), found == meters[0]))
-        return best, next(found_span for found, found_span in readings if found == best)
+        span = next(found_span for found, found_span in readings if found == best)
+        # A signature stands before the first note or, as a courtesy, behind the last one: between two frets it is the flag and head of a note.
+        if span is not None and any(group.x < span[0] for group in groups) and any(group.x > span[1] for group in groups):
+            head = start if start is not None else _header_end_of(record, image) or 0  # Clef letters on the TAB can read as frets
+            if any(head < group.x < span[0] for group in groups):
+                return None, None
+        return best, span
 
     meter, span = signature(110)
     dark = dark and thick and meter is None

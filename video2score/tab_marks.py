@@ -619,6 +619,10 @@ def _attack_letter(mask: np.ndarray) -> str | None:
     left_top = mask[: height // 3, : width // 2].sum()
     right_bottom = mask[2 * height // 3 :, width // 2 :].sum()
     middle = mask[height // 3 : 2 * height // 3]
+    # Below its top arc an 'S' runs down the left side, a tuplet '3' down the right side.
+    beside = np.nonzero(mask[int(0.2 * height) : int(0.42 * height)])[1]
+    if beside.size and beside.mean() + 0.5 > 0.6 * width:
+        return None
     # Middle section slopes from top-left to bottom-right with ink near the center.
     return "slap" if left_top > 0 and right_bottom > 0 and middle.sum() > 0 else None
 

@@ -102,6 +102,9 @@ def _segments(
             segments.append([])
             slides.append(None)
             continue
+        # Frets never start with '0' and never exceed 24, and a dead note is a single 'X': a '1' right after "(0", "(6" or "(X" must be ')'.
+        if len(segments[-1]) == 2 and segments[-1][0][1] == "(" and segments[-1][1][1] in tuple("03456789xX") and item[1] == "1":
+            item = (item[0], ")", item[2], item[3])
         # '(' starts a new note and ')' closes it (e.g. "(11)11" is two notes). Dead-note 'X' stands alone and never merges with digits.
         crossed = any((part[1] in ("x", "X") or item[1] in ("x", "X")) and part[1] != "(" for part in segments[-1]) and item[1] != ")"
         if item[1] == "(" and segments[-1] or crossed:
@@ -110,9 +113,6 @@ def _segments(
         current = segments[-1]
         # Frets have at most two digits: the 3rd token after '(' must be ')' (often misread as '1').
         if current and current[0][1] == "(" and len(current) == 3 and item[1] != ")":
-            item = (item[0], ")", item[2], item[3])
-        # Frets never start with '0' and never exceed 24: a '1' right after "(0" or "(6" must be ')'.
-        if len(current) == 2 and current[0][1] == "(" and current[1][1] in tuple("03456789") and item[1] == "1":
             item = (item[0], ")", item[2], item[3])
         current.append(item)
         if item[1] == ")":

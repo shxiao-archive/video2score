@@ -318,14 +318,14 @@ def _fill_holes(mask: np.ndarray) -> np.ndarray:
 
 
 def _accent(ink: np.ndarray, head_x: float, head_y: float, stem_up: bool, spacing: float) -> str | None:
-    """Detect an accent articulation 1.2–4.5 Sp on the notehead side opposite the stem (~1 Sp isolated mark):
+    """Detect an accent articulation 0.75–4.5 Sp on the notehead side opposite the stem (~1 Sp isolated mark):
     - "strong-accent" (marcato): apex pointing outward ("^" above, "v" below)—outer third centered, open end split into left/right segments;
     - "accent": horizontal wedge (">")—apex on the right centered vertically, open left side split into top/bottom segments."""
     x0, x1 = int(head_x - 1.0 * spacing), int(head_x + 1.0 * spacing)
     if stem_up:
-        y0, y1 = int(head_y + 1.2 * spacing), int(head_y + 4.5 * spacing)
+        y0, y1 = int(head_y + 0.75 * spacing), int(head_y + 4.5 * spacing)
     else:
-        y0, y1 = int(head_y - 4.5 * spacing), int(head_y - 1.2 * spacing)
+        y0, y1 = int(head_y - 4.5 * spacing), int(head_y - 0.75 * spacing)
     x0, y0 = max(0, x0), max(0, y0)
     x1, y1 = min(ink.shape[1], x1), min(ink.shape[0], y1)
     if x1 - x0 < 4 or y1 - y0 < 4:
@@ -382,8 +382,9 @@ def _staccato(ink: np.ndarray, head_x: float, head_y: float, stem_up: bool, spac
         y0, y1 = int(head_y - 2.0 * spacing), int(head_y - 0.5 * spacing)
     # Expand by 0.5 Sp so slur tips or background fragments touching the outer box are no longer seen as isolated dots.
     margin = int(round(0.5 * spacing))
-    # Low ledger-line notes near the TAB can push the bottom past the crop window; clip the overflow while still rejecting border-touching blobs.
-    if x0 - margin < 0 or y0 - margin < 0 or x1 + margin > ink.shape[1]:
+    # Low ledger-line notes near the TAB can push the bottom past the crop window, high ones the top; clip the overflow while still rejecting border-touching blobs.
+    y0 = max(y0, margin)
+    if x0 - margin < 0 or x1 + margin > ink.shape[1]:
         return False
     patch = ink[y0 - margin : y1 + margin, x0 - margin : x1 + margin].astype(np.uint8)
     count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(patch, connectivity=8)

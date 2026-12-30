@@ -274,11 +274,13 @@ def _read_window(
     events.extend(_rests(_without_staff_lines(ink, lines, spacing, spill=True) & crisp, lines, spacing, used, left_bar, right_bar, events, graces))
     events.sort(key=lambda event: event.x)
     events = _drop_crowded_wholes(events, spacing)
-    # Accent marks have faint thin strokes: detect with a lower darkness threshold.
+    # Accent marks have faint thin strokes: detect with a lower darkness threshold; inside the staff, where only ">" is ever written, they stand free without its lines.
     faint = (255 - image[top:bottom]) >= 60
+    bare = _without_staff_lines(faint, lines, spacing)
     for event in events:
         if not event.rest and event.head_y is not None and event.stem_up is not None:
-            event.accent = _accent(faint, event.x, event.head_y, event.stem_up, spacing)
+            place = event.x, event.head_y, event.stem_up, spacing
+            event.accent = _accent(faint, *place) or ("accent" if _accent(bare, *place) == "accent" else None)
     for event in events:
         if event.head_y is not None:
             event.head_y += top
@@ -886,7 +888,11 @@ def _count_beams(
             count = beams_in(profile)
             if count:
                 # Background ink can lengthen the stem past its beam: look for the beam at the first ink of this column, not at the stem tip.
-                beamed |= _beam_from(thick, x, rows.start + int(np.flatnonzero(profile)[0 if stem_up else -1]), spacing)
+                first = rows.start + int(np.flatnonzero(profile)[0 if stem_up else -1])
+                if _beam_from(thick, x, first, spacing):
+                    beamed = True
+                elif column < x and not beams_in(profile[: int(spacing) + 2] if stem_up else profile[-int(spacing) - 3 :]):
+                    continue  # Flags hang to the right of their stem: with nothing at the stem's end this is the tail of the previous note's flag
             if count == 2 and profile[-1 if stem_up else 0]:
                 # A slanted 3rd beam (32nd note) can clip the window edge: follow the run to its end before counting.
                 longer = ink[tail, max(0, column - 1) : column + 2].all(axis=1)
