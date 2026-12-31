@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 
 from video2score.measures import Measure, loosely_same, same_measure
-from video2score.ocr import Bank, Reading, adapted_bank, generic_bank, read_measure
+from video2score.ocr import Bank, Reading, adapted_bank, generic_bank, read_measure, stroke_mask
 from video2score.tabrhythm import multirest_digits, read_multirest
 from video2score.tidy import rest_bar
 from video2score.track import MAX_OBSERVATIONS, Slot
@@ -528,6 +528,10 @@ def _agree_in_rows(slots: list[Slot], rows: Iterable[tuple[int, ...]]) -> set[in
             early = [item for item in votes if item[3] <= _BEYOND and item[1] >= 2 and item[2] == 0]
             votes = [item for item in votes if not early or item[3] <= _BEYOND or item[1] >= early[0][1]]
         if not votes or votes[0][0] < 2:
+            # Two numbers that would agree but for one digit: a sure one outweighs an unsure one (99, 50 -> 49, 50).
+            sure = [number - place for place, number in read if known[run[place]].number_score > _SURE_MERGE]
+            if len(read) == 2 and len(sure) == 1 and all(number == sure[0] + place or _slip(number, sure[0] + place) for place, number in read):
+                return 2, 1, sure[0]
             return None
         solid = votes[0][1] >= 2 and votes[0][2] == 0
         if any(item[0] == votes[0][0] and item[2] >= votes[0][2] and not (solid and item[1] < votes[0][1]) for item in votes[1:]):
@@ -573,6 +577,17 @@ def _agree_in_rows(slots: list[Slot], rows: Iterable[tuple[int, ...]]) -> set[in
             elif slot.number_score <= _SURE_MERGE:
                 slot.number_score = _SURE_MERGE + 0.05
             settled.add(key)
+    # A row with a single number proves nothing by itself, but an unread slot beside it that looks like the slot already holding
+    # the number due there is a replay of it (e.g. the last page fading out while its other numbers are too blurred to read).
+    owners = {slot.number: slot for slot in slots if slot.number is not None}
+    for run in waiting:
+        read = [(place, known[key].number) for place, key in enumerate(run) if key in known and known[key].number is not None]
+        if len(read) != 1:
+            continue
+        for number, key in enumerate(run, start=read[0][1] - read[0][0]):
+            slot, owner = known.get(key), owners.get(number)
+            if slot is not None and slot.number is None and owner is not None and not slot.latest.cut and same_measure(slot.latest, owner.latest):
+                slot.number, slot.number_score = number, _SURE_MERGE
     return settled
 
 
@@ -702,7 +717,8 @@ def _drop_blank_tail(slots: list[Slot]) -> tuple[list[Slot], int]:
     Returns `(kept_slots, dropped_count)`."""
     if not _numbered_throughout(slots):
         return slots, 0
-    last = max(index for index, slot in enumerate(slots) if slot.number is not None)
+    # Such a stretch prints no number: one counted on from its row does not make it a measure.
+    last = max((index for index, slot in enumerate(slots) if slot.number is not None and (slot.number_score > _SURE_MERGE or _labelled(slot.latest))), default=len(slots) - 1)
 
     def blank(piece: Measure) -> bool:
         spacing, (x, y) = piece.spacing, piece.origin
@@ -715,6 +731,11 @@ def _drop_blank_tail(slots: list[Slot]) -> tuple[list[Slot], int]:
         return slots, 0
     kept = [slot for index, slot in enumerate(slots) if index <= last or not blank(slot.latest)]
     return kept, len(slots) - len(kept)
+
+
+def _labelled(piece: Measure) -> bool:
+    """Whether anything is printed where the measure number goes."""
+    return piece.label is not None and bool(stroke_mask(piece.label, piece.label_valid, piece.spacing).any())
 
 
 def _off_the_end(slots: list[Slot], proven: Mapping[int, int | None]) -> dict[int, int | None]:

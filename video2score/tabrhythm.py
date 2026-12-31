@@ -6,6 +6,7 @@ Guitar Pro conventions:
 - Half notes have shortened stems (starting ~1.5 spacings below the TAB); whole notes have no stem.
 - Augmentation dots sit above the baseline to the right of the stem.
 - Tied continuation notes omit the fret number and keep only a stem starting at the bottom of the TAB.
+- A slash on top of a stem inside the TAB strikes the previous chord again.
 - Rests are printed inside the TAB: eighth/sixteenth rests look like round-headed '7's; quarter rests are vertical zigzags.
 - Tuplets: a bracket below the baseline broken by '3' (or 5, 6), scaling the notes beneath it.
 - Time signature: two stacked bold digits at the start of the measure.
@@ -99,7 +100,7 @@ def read_tab_rhythm(
     )
     events: list[Event] = []
     remaining = list(groups)
-    for stem in stems:
+    for index, stem in enumerate(stems):
         match = min(remaining, key=lambda group: abs(group.x - stem.x), default=None)
         if match is not None and abs(match.x - stem.x) > 0.7 * spacing:
             match = None
@@ -111,13 +112,14 @@ def read_tab_rhythm(
         else:
             # Half notes have shortened stems starting >1.15 spacings below the bottom TAB line.
             base = Fraction(1, 2) if stem.top > staff.bottom + 1.15 * spacing else Fraction(1, 4)
-        dots = _dots(ink, horizontal, stem, spacing)
+        dots = _dots(ink, horizontal, stem, spacing) or (_dot_before(ink, horizontal, stems[index - 1], stem, spacing) if index else 0)
         duration = base * (Fraction(3, 2) if dots == 1 else Fraction(7, 4) if dots >= 2 else 1)
         notes = list(match.notes) if match is not None else []
-        if match is None and stem.top < staff.bottom - 0.3 * spacing:
+        strum = match is None and _slashed(ink, staff, stem)
+        if match is None and not strum and stem.top < staff.bottom - 0.3 * spacing:
             # Stem extends out of the TAB interior, so a fret digit should be present but went unread.
             issues.append(f"x={stem.x} 有符干、TAB 数字没读到")
-        events.append(Event(x=float(stem.x), duration=duration, dots=dots, beams=beams, notes=notes))
+        events.append(Event(x=float(stem.x), duration=duration, dots=dots, beams=beams, notes=notes, strum=strum))
     for group in remaining:
         if not stems:
             # Unstemmed onset: whole note.
@@ -208,10 +210,36 @@ def _count_flags(ink: np.ndarray, horizontal: np.ndarray, stem: _Stem, spacing: 
     return min(len(runs), 3)
 
 
-def _dots(ink: np.ndarray, horizontal: np.ndarray, stem: _Stem, spacing: float) -> int:
+def _slashed(ink: np.ndarray, staff: TabStaff, stem: _Stem) -> bool:
+    """Whether a slash about one string space wide and tall rises to the right from the top of a stem that ends inside the TAB."""
+    spacing = staff.spacing
+    if stem.top > staff.bottom - 0.3 * spacing:
+        return False
+    steps = np.linspace(0.15, 0.85, 12) * spacing
+    for start in range(-int(round(0.3 * spacing)), int(round(0.3 * spacing)) + 1):
+        for slope in (0.9, 1.1, 1.3, 1.5):
+            rows, columns = np.round(stem.top + start - slope * steps).astype(int), np.round(stem.x + steps).astype(int)
+            if rows.min() < 0 or columns.max() + 3 >= ink.shape[1]:
+                continue
+            # The stroke stands alone: paper on both sides, except where it crosses a string line.
+            clear = [min(abs(row - line) for line in staff.lines) > 2 for row in rows]
+            sides = ink[rows, np.maximum(0, columns - int(round(0.3 * spacing)))] | ink[rows, np.minimum(ink.shape[1] - 1, columns + int(round(0.3 * spacing)))]
+            if ink[rows, columns].mean() >= 0.9 and sides[clear].mean() <= 0.2:
+                return True
+    return False
+
+
+def _dot_before(ink: np.ndarray, horizontal: np.ndarray, previous: _Stem, stem: _Stem, spacing: float) -> int:
+    """Some engravers print the dot of the last beamed note on its left, inside the beam: next to `stem`, with the previous note's own dot further left."""
+    if stem.x - previous.x < 1.4 * spacing or not _dots(ink, horizontal, previous, spacing):
+        return 0
+    return _dots(ink, horizontal, _Stem(stem.x - int(round(0.9 * spacing)), stem.top, stem.bottom), spacing, 0.75)
+
+
+def _dots(ink: np.ndarray, horizontal: np.ndarray, stem: _Stem, spacing: float, reach: float = 1.0) -> int:
     """Count augmentation dots to the right of `stem` above the baseline."""
     x0 = stem.x + max(2, int(round(0.15 * spacing)))
-    x1 = stem.x + int(round(1.0 * spacing))
+    x1 = stem.x + int(round(reach * spacing))
     y0 = stem.bottom - int(round(1.6 * spacing))
     y1 = stem.bottom + int(round(0.3 * spacing))
     patch = (ink & ~horizontal)[max(0, y0) : max(0, y1), max(0, x0) : max(0, x1)]
@@ -310,6 +338,10 @@ def _rests(
         elif 0.85 * spacing <= height < 2.2 * spacing and 0.45 * spacing <= width <= 1.2 * spacing and fill < 0.6:
             # Eighth rest is ~1.1 spacings tall; sixteenth rest is 1.4–1.8 (stem slightly clipped by string lines).
             duration = BASE[1] if height < 1.35 * spacing else BASE[2]
+            # A sixteenth rest ends in its thin stem, a smaller quarter rest in a hook.
+            tail = [np.flatnonzero(row) for row in mask[int(0.7 * height) :] if row.any()]
+            if duration == BASE[2] and fill >= 0.28 and max((float(np.ptp(columns)) + 1 for columns in tail), default=0.0) >= 0.35 * spacing:
+                duration = Fraction(1, 4)
         if duration is not None:
             dots = _rest_dots(ink, x1, top + y0, spacing, taken)
             duration *= Fraction(3, 2) if dots else 1

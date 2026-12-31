@@ -246,7 +246,16 @@ def _pick_blob(
     equals = _equals_signs(mask, spacing)
     kept = [item for item in kept if not any(item[4] <= middle <= item[5] and item[2] - 1.5 * spacing <= right < item[3] for right, middle in equals)]
     if not kept or min(kept)[0] == np.inf:
-        return None
+        # An accidental or stem close behind the number is bridged to it by the dilation: retry without strokes too tall to be digits.
+        # A digit nearly touching such a stroke may be cut by it, so that number stays unread.
+        _count, pieces, sizes, _centroids = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+        tall = [index for index in range(1, len(sizes)) if sizes[index, cv2.CC_STAT_HEIGHT] > 1.45 * spacing]
+        found = _pick_blob(mask & ~np.isin(pieces, tall), spacing, bar_x, edges) if tall else None
+        if found is None:
+            return None
+        columns = found[1] + np.flatnonzero(found[0].any(axis=0))
+        near = 0.25 * spacing
+        return None if any(sizes[i, 0] - near < columns[-1] + 1 and columns[0] < sizes[i, 0] + sizes[i, 2] + near for i in tall) else found
 
     def beside(a: tuple, b: tuple) -> bool:
         (_, _, x0, x1, y0, y1), (_, _, u0, u1, v0, v1) = a, b

@@ -364,10 +364,14 @@ def find_systems(
             if len(found) >= 2:
                 found += _hairline_bars(rgb, gray, ordered, columns3, found)
             found.sort()
+        if tab:
+            found = [x for x in found if not strum_arrow(ink, staves[bar_index].top, staves[bar_index].bottom, staves[bar_index].spacing, x)]
         if found:
             found = [_beside_outline(ink, chosen, x) for x in found]
             # Playhead cursors span the entire band top-to-bottom whereas barlines stay within the staves: drop lines extending above and below.
             found = [x for x in found if not _through_band(columns3, gray, chosen, x)]
+            if len(chosen) == 1 and chosen[0].kind == "tab":
+                found = [x for x in found if _fills_spaces(ink, chosen[0], x) and not _stem_through(columns3, gray, chosen[0], x)]
             found = [bar for x in found if (bar := _beside_box(rgb, gray, chosen, x)) is not None]
         system = System(staves=tuple(chosen), bars=tuple(found))
         systems.append(_with_line_ends(system, gray, open_end))
@@ -417,6 +421,44 @@ def _through_band(thin: np.ndarray, gray: np.ndarray, staves: list[Staff], x: in
         outside.append(shown[:, columns].min(axis=1))
     rows = [row for staff in staves for row in range(int(staff.top) + 1, int(staff.bottom)) if all(abs(row - line) > 2 for line in staff.lines)]
     return not rows or float(np.median(gray[rows, columns].min(axis=1))) >= float(np.median(np.concatenate(outside))) - 40
+
+
+def _fills_spaces(ink: np.ndarray, tab: Staff, x: int) -> bool:
+    """A barline fills every space between the strings; the parentheses of a held chord line up into a column too, but leave gaps."""
+    # `x` may be the middle of a double barline.
+    around = cv2.dilate((ink[:, max(0, x - 8) : x + 9] > 0).astype(np.uint8), np.ones((1, 3), np.uint8))
+    spaces = [around[int(upper) + 2 : int(lower) - 1].mean(axis=0) for upper, lower in zip(tab.lines, tab.lines[1:])]
+    return bool((np.min(spaces, axis=0) >= 0.9).any())
+
+
+def _stem_through(thin: np.ndarray, gray: np.ndarray, tab: Staff, x: int) -> bool:
+    """In a TAB-only score the rhythm stem of a top-string note crosses all the strings: it runs on below the last one just as dark, where a barline ends."""
+    y0, y1 = int(round(tab.bottom)) + 3, int(round(tab.bottom + tab.spacing))
+    if y1 > thin.shape[0] or not thin[y0:y1, max(0, x - 2) : x + 3].any(axis=1).all():
+        return False
+    columns = slice(max(0, x - 2), x + 3)
+    inside = [row for row in range(int(tab.lines[-2]) + 3, int(tab.bottom) - 2)]
+    return abs(float(np.median(gray[y0:y1, columns].min(axis=1))) - float(np.median(gray[inside][:, columns].min(axis=1)))) <= 40
+
+
+def strum_arrow(ink: np.ndarray, top: float, bottom: float, spacing: float, x: int) -> bool:
+    """True if the vertical line at `x` is a strum-direction arrow on a TAB (outer strings at `top` and `bottom`): next to an outer string
+    it widens on both sides into a head narrower than a string space. A tie arc crossing a barline there is wider."""
+    near, far, wide = max(2, int(round(0.15 * spacing))), int(round(spacing)), int(round(0.6 * spacing))
+    y0, y1 = int(round(top)), int(round(bottom))
+    x = min(range(max(0, x - 5), min(ink.shape[1], x + 6)), key=lambda column: (-int((ink[y0:y1, column] > 0).sum()), abs(column - x)))  # The caller's centre may be off
+    if x - wide < 0 or x + wide >= ink.shape[1]:
+        return False
+    window = np.pad(ink[max(0, y0 - far) : y1 + far + 1, x - wide : x + wide + 1] > 0, ((max(0, far - y0), 0), (0, 0)))
+    window = np.pad(window, ((0, 2 * far + y1 - y0 + 1 - len(window)), (0, 0)))
+    left, right = (np.cumprod(side, axis=1).sum(axis=1) for side in (window[:, wide::-1], window[:, wide:]))
+    shaft = slice(far + near + 1, len(window) - 2 * far)
+    solid = window[:, wide - 1 : wide + 2].any(axis=1)
+    left[:far] *= np.cumprod(solid[:far][::-1])[::-1]
+    left[-far:] *= np.cumprod(solid[-far:])
+    head = (left >= np.median(left[shaft]) + 2) & (right >= np.median(right[shaft]) + 2) & (left + right <= spacing)
+    ends = (slice(0, far - near), slice(len(window) - far - int(round(0.7 * spacing)) - 1, len(window) - far - near - 1), slice(len(window) - far + near, None))
+    return any(int(head[rows].sum()) >= 2 for rows in ends)
 
 
 def _beside_outline(ink: np.ndarray, staves: list[Staff], x: int) -> int:

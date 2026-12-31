@@ -620,6 +620,9 @@ def _band_edges(gray: np.ndarray, system: System, upper: float, lower: float) ->
         if 0 <= y < rows and 0 <= y - r0 < len(edge) and edge[y - r0]:
             upper = float(y + 1)
             break
+    if system.kind == "tab":
+        # Beams under a TAB-only score may span most of the width: a real edge stays different beyond their thickness.
+        edge = level_steps(gray[r0:r1, left:right], int(round(1.5 * spacing)))
     start = int(round(system.bottom + 1.2 * spacing))
     stop = min(int(lower), rows)
     for y in range(max(start, 0), stop):
@@ -982,18 +985,18 @@ def _tinted_lines(tinted: np.ndarray | None, system: System) -> list[float]:
 
 
 def _pick_labels(labels: list) -> None:
-    """Choose between plain and color-restored label patches. Colored measure numbers leave only a dark outline in `plain`,
-    so switch to `coloured` when the restored colored ink exceeds existing dark ink (or is as dark as black text, e.g., deep red
-    sitting right on the chroma threshold) and at least half of the added pixels hug the dark outline within 0.2 Sp (ruling out distant colored artwork)."""
+    """Choose between plain and color-restored label patches. Colored measure numbers leave only a dark outline in `plain`, and dark-red ones
+    sitting right on the chroma threshold leave pits in their strokes, so switch to `coloured` when the restored ink exceeds the existing dark ink
+    or is about as dark as the ink it hugs. At least half of the added pixels must hug the dark ink within 0.2 Sp (ruling out distant colored artwork)."""
     for measure, name, plain, coloured in labels:
         found = plain
-        if plain is not None and coloured is not None:
-            added = coloured[0] != plain[0]
+        if plain is not None and coloured is not None and (added := coloured[0] != plain[0]).any():
             ink = plain[0] > _LABEL_TINT
-            if int(added.sum()) > int(ink.sum()) or (added.any() and np.median(coloured[0][added]) >= _LABEL_BLACK):
-                size = 2 * max(1, int(round(_LABEL_HUG * measure.spacing))) + 1
-                hug = cv2.dilate(ink.astype(np.uint8), np.ones((size, size), np.uint8)).astype(bool)
-                if 2 * int((added & hug).sum()) >= int(added.sum()):
+            kernel = np.ones((2 * max(1, int(round(_LABEL_HUG * measure.spacing))) + 1,) * 2, np.uint8)
+            hug = cv2.dilate(ink.astype(np.uint8), kernel).astype(bool)
+            if 2 * int((added & hug).sum()) >= int(added.sum()):
+                hugged = plain[0][ink & cv2.dilate(added.astype(np.uint8), kernel).astype(bool)]
+                if int(added.sum()) > int(ink.sum()) or np.median(coloured[0][added]) >= np.median(hugged) - _LABEL_PALER:
                     found = coloured
         if found is not None:
             setattr(measure, name, found[0])
@@ -1002,10 +1005,10 @@ def _pick_labels(labels: list) -> None:
 
 # Minimum darkness (on `darkness` scale) for colored measure-number pixels; lighter colors are background.
 _LABEL_TINT = 80
-# Colored pixels at least this dark match black ink (background artwork and color fringes around black text are much lighter).
-_LABEL_BLACK = 230
 # Max distance (in staff spaces) from colored number fill to its dark outline.
 _LABEL_HUG = 0.2
+# How much paler than the ink around them refilled pits may be (color fringes and colored patches beside black text are paler still).
+_LABEL_PALER = 40
 
 
 def _washed_label(darkness: np.ndarray, tinted: np.ndarray | None, system: System) -> np.ndarray:
@@ -1092,9 +1095,9 @@ def _key_edge(image: np.ndarray, staff: Staff, left: int, right: int) -> list[in
     tall = np.flatnonzero(symbols.sum(axis=0) >= spacing)
     if not tall.size:
         return []
-    edge = left + int(tall[0]) - int(round(0.5 * spacing))
-    if edge < left:
-        return []
+    if tall[0] == 0:
+        return []  # Possibly cut by the frame edge
+    edge = max(left, left + int(tall[0]) - int(round(0.5 * spacing)))
     key = next((found for bass in (True, False) if (found := key_signature(image, lines, spacing, edge, right, bass)) is not None), None)
     if key is None or key[0] == 0:
         return []

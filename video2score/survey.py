@@ -33,7 +33,7 @@ _TARGET = 15.0
 # Skip upscaling trials if the scale factor is below this (score is already large enough).
 _MIN_SCALE = 1.05
 # Require at least this multiplier in confident readings (frets + measure numbers) to upscale, since upscaling multiplies pixel workload.
-_GAIN = 1.2
+_GAIN = 1.15
 # Minimum confidence score for a reading to count.
 _SURE = 0.8
 # If neither resolution reaches this many confident readings, the font differs too much from generic templates to compare; upscale to the tuned spacing.

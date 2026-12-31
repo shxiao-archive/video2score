@@ -25,7 +25,7 @@ import numpy as np
 from video2score.rhythm_heads import (  # noqa: F401
     _RING_ANGLES, _RING_COS, _RING_SIN, _TILT, _TILT_COS, _TILT_SIN, _X_ARMS, _X_BEYOND, _X_GAPS, _accent, _accidental_box,
     _check_whole_heads, _crosses, _dot_past_flag, _dots, _fill_holes, _hollow_heads_on_stems, _ledger_dot, _ledgered, _line_rows, _longest_true_run,
-    _noteheads, _ring_score, _runs, _slashed_dot, _small_head, _staccato, _touching_dot, _wedge, _without_foreign_dots,
+    _noteheads, _ring_score, _runs, _slashed_dot, _small_head, _staccato, _tip_dot, _touching_dot, _wedge, _without_foreign_dots,
     _x_head_center, _x_shaped,
 )
 
@@ -85,6 +85,8 @@ class Event:
     crossed: bool = False
     # X-shaped notehead (dead note on the standard staff; TAB may still print a fret digit).
     x_head: bool = False
+    # Slash printed in place of the frets (TAB-only scores): strike the previous chord again.
+    strum: bool = False
     # Stem `(x, y0, y1)` converted to full-image coordinates after reading; used by `link_added` to test beaming with newly added notes.
     stem: tuple[int, int, int] | None = field(default=None, repr=False)
     notes: list = field(default_factory=list)
@@ -159,7 +161,11 @@ def read_staff_rhythm(
         top, bottom = min(upper, top), max(lower, bottom)
         if upper < staff.top - 5.0 * spacing and _ledger_stack(image, staff, bars):
             top = int(max(0, reach[0]))  # Heads above the 5th ledger line still stick out
-        events, _stems_again = _read_window(image, staff, bars, top, bottom, thick)
+        events, stems = _read_window(image, staff, bars, top, bottom, thick)
+        # The stem of a big chord reaches down even further: its outer beam is still cut off.
+        lower = int(min(image.shape[0], reach[1], bottom + 1.5 * spacing))
+        if lower > bottom and max((y1 for _x, _y0, y1 in stems), default=0) >= bottom - top - 1 - edge:
+            events, _stems_again = _read_window(image, staff, bars, top, lower, thick)
     return events
 
 
@@ -241,10 +247,14 @@ def _read_window(
         if whole is not None and not any(abs(hx - x) <= spacing and y0 - spacing <= hy <= y1 + spacing for hx, hy, _hollow in heads):
             stems[index] = (x, whole[1], y1)
     heads = sorted(heads + _hollow_heads_on_stems(ink, stems, heads, lines, spacing, thick))
-    heads = [head for head in heads if _ledgered(ink, head, lines, spacing, hidden=True)]
+    # Ledger lines are as pale as the staff lines: where those are lighter than ink, look for them at their own shade.
+    pale = [float(np.median(darkness[max(0, int(round(line)) - 1) : int(round(line)) + 2].max(axis=0))) for line in lines if 0 <= line < darkness.shape[0]]
+    light = max(pale, default=255.0) < 65
+    ruled = darkness >= min(110.0, max(30.0, 0.6 * min(pale, default=255.0)))
+    heads = [head for head in heads if _ledgered(ink, head, lines, spacing, hidden=True) or _ledgered(ruled, head, lines, spacing)]
     dot_ink = _without_foreign_dots(crisp, heads, lines, right_bar, spacing)
     for head in heads:
-        event = _head_event(no_lines, crisp, head, stems, spacing, used, solid, lines, dot_ink) or _head_event(no_lines, crisp, head, faint_stems, spacing, used, solid, lines, dot_ink)
+        event = _head_event(no_lines, crisp, head, stems, spacing, used, solid, lines, dot_ink, light) or _head_event(no_lines, crisp, head, faint_stems, spacing, used, solid, lines, dot_ink, light)
         if event is not None:
             events.append(event)
     if not events:
@@ -253,7 +263,7 @@ def _read_window(
         for head in _check_whole_heads(ink, faint_heads, stems, lines, spacing):
             if _ledgered(ink, head, lines, spacing):
                 events.append(_head_event(no_lines, crisp, head, [], spacing, used, solid, lines))
-    events = _merge_chords(events, spacing)
+    events = _without_accidentals(_merge_chords(events, spacing), spacing)
     line_rows = _line_rows(ink.shape[0], lines, spacing)
     for event in events:
         if event.stem is not None:
@@ -271,7 +281,13 @@ def _read_window(
             # Downward-stemmed grace notes: rotating 180 degrees reduces them to the upward-stem `_small_head` check.
             x, y0, y1 = event.stem
             event.small = _small_head(ink[::-1, ::-1], (width - 1 - x, height - 1 - y1, height - 1 - y0), spacing, widest=1.05)
-    events.extend(_rests(_without_staff_lines(ink, lines, spacing, spill=True) & crisp, lines, spacing, used, left_bar, right_bar, events, graces))
+    rests = _rests(_without_staff_lines(ink, lines, spacing, spill=True) & crisp, lines, spacing, used, left_bar, right_bar, events, graces)
+    if light:
+        # Between pale staff lines the thin tail of a rest can be followed further down without picking up the lines; only a dot may run into its rest there.
+        fuller = _rests(darkness >= 80, lines, spacing, used, left_bar, right_bar, events, graces)
+        dotted = [rest for rest in rests if rest.dots]
+        rests = dotted + [rest for rest in fuller if all(abs(rest.x - other.x) > 0.8 * spacing for other in dotted)]
+    events.extend(rests)
     events.sort(key=lambda event: event.x)
     events = _drop_crowded_wholes(events, spacing)
     # Accent marks have faint thin strokes: detect with a lower darkness threshold; inside the staff, where only ">" is ever written, they stand free without its lines.
@@ -285,7 +301,7 @@ def _read_window(
         if event.head_y is not None:
             event.head_y += top
             event.head_ys = tuple(y + top for y in event.head_ys)
-    _apply_tuplets(no_lines, events, spacing, top, bars, lines)
+    _apply_tuplets(no_lines, events, spacing, top, bars, lines, _without_staff_lines(ink, lines, spacing, ledgers=False))
     _bracketed_tuplets(image, staff, events, bars, bottom)
     for event in events:
         if event.stem is not None:
@@ -327,8 +343,8 @@ def _without_shadows(darkness: np.ndarray, spacing: float) -> np.ndarray:
     return ink & ~(broad & (darkness < 170))
 
 
-def _without_staff_lines(ink: np.ndarray, lines: list[float], spacing: float, spill: bool = False) -> np.ndarray:
-    """Erase horizontal staff lines (only within narrow bands around line rows) and ledger lines.
+def _without_staff_lines(ink: np.ndarray, lines: list[float], spacing: float, spill: bool = False, ledgers: bool = True) -> np.ndarray:
+    """Erase horizontal staff lines (only within narrow bands around line rows) and, with `ledgers`, ledger lines.
     `spill`: also the row beside a band when a soft line fills nearly its whole width, except where a stroke goes on."""
     mask = ink.astype(np.uint8)
     length = max(9, int(round(1.5 * spacing)))
@@ -345,7 +361,7 @@ def _without_staff_lines(ink: np.ndarray, lines: list[float], spacing: float, sp
     ledger = cv2.morphologyEx(
         mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(5, int(round(1.1 * spacing))), 1))
     )
-    for step in range(1, 5):
+    for step in range(1, 5 if ledgers else 1):
         for row in (lines[0] - step * spacing, lines[-1] + step * spacing):
             row = int(round(row))
             if 0 <= row < mask.shape[0]:
@@ -385,9 +401,13 @@ def _stems(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int, legs:
         if width > max(4, 0.35 * spacing):
             # An accidental vertical touching a stem can widen the component up to 0.5 Sp: keep the full-height columns as the stem
             # if at least one-third of rows are stem-only (rejects clef curves or thick background bars that stay wide top to bottom).
+            # Chord heads stacked in thirds form one tall blob beside the stem, up to a head wide.
             shape = labels[y : y + height, x : x + width] == index
             full = np.flatnonzero(shape.sum(axis=0) >= 0.9 * height)
-            if not full.size or width > 0.5 * spacing or full[-1] - full[0] + 1 > max(3, 0.25 * spacing) or 3 * int((shape.sum(axis=1) <= full.size).sum()) < height:
+            if not full.size or full[-1] - full[0] + 1 > max(3, 0.25 * spacing):
+                continue
+            stack = 0.9 * spacing <= width <= 1.7 * spacing and min(full[0], width - 1 - full[-1]) <= 0.15 * spacing
+            if width > 0.5 * spacing and not stack or 3 * int((shape.sum(axis=1) <= full.size + stack).sum()) < height:
                 continue
             x, width = x + int(full[0]), int(full[-1] - full[0] + 1)
         centre = x + width // 2
@@ -592,9 +612,10 @@ def _head_event(
     solid: np.ndarray | None = None,
     lines: Sequence[float] = (),
     dot_ink: np.ndarray | None = None,
+    light: bool = False,
 ) -> Event | None:
     """Build an Event from one notehead: match its stem, count beams/flags, and detect dots/staccato.
-    `lines`: y-coordinates of the 5 staff lines. `dot_ink`: ink mask with foreign dots erased, used only for augmentation dots."""
+    `lines`: y-coordinates of the 5 staff lines; `light`: they are too pale to leave ink, so a dot may lie on one. `dot_ink`: ink mask with foreign dots erased, used only for augmentation dots."""
     head_x, head_y, hollow = head
     middle = lines[2] if lines else None
     crossed = False
@@ -616,7 +637,7 @@ def _head_event(
     if stem is None and not hollow:
         return None
     # Detect dots on `original`/`dot_ink` (with staff lines): erasing lines can sever flag tips into false isolated dots.
-    dots = _dots(original if dot_ink is None else dot_ink, head_x, head_y, spacing, lines) or _slashed_dot(ink, head_x, head_y, spacing)
+    dots = _dots(original if dot_ink is None else dot_ink, head_x, head_y, spacing, () if light else lines) or _slashed_dot(ink, head_x, head_y, spacing)
     half_w = int(round(0.8 * spacing))
     used[
         max(0, int(head_y - 0.7 * spacing)) : int(head_y + 0.7 * spacing),
@@ -658,7 +679,7 @@ def _head_event(
             crossed = True
         base = Fraction(1, 2) if hollow else BASE.get(min(beams, 3), Fraction(1, 4))
     duration = base * (Fraction(3, 2) if dots == 1 else Fraction(7, 4) if dots >= 2 else 1)
-    staccato = stem is not None and _staccato(ink, head_x, head_y, stem_up, spacing)
+    staccato = stem is not None and (_staccato(ink, head_x, head_y, stem_up, spacing) or _tip_dot(ink, stem[0], stem[1] if stem_up else stem[2], stem_up, spacing))
     return Event(
         x=head_x,
         duration=duration,
@@ -776,6 +797,17 @@ def _merge_chords(events: list[Event], spacing: float) -> list[Event]:
             continue
         merged.append(event)
     return merged
+
+
+def _without_accidentals(events: list[Event], spacing: float) -> list[Event]:
+    """Drop the lone "head" with a stroke of an accidental's length (<= 2.7 Sp) that stands closer to a chord than any note could (< 1.3 Sp), its stroke beside the chord's long stem."""
+    def beside(event: Event, chord: Event) -> bool:
+        if event.stem is None or chord.stem is None or event.heads > 1 or chord.heads < 2 or not 0 < chord.x - event.x < 1.3 * spacing:
+            return False
+        length, stem = event.stem[2] - event.stem[1], chord.stem[2] - chord.stem[1]
+        return length <= 2.7 * spacing and stem >= 2 * length and chord.stem[1] <= event.stem[1] and event.stem[2] <= chord.stem[2]
+
+    return [event for index, event in enumerate(events) if not any(beside(event, chord) for chord in events[index + 1 : index + 3])]
 
 
 def _wide_chord(first: Event, second: Event, spacing: float) -> bool:
@@ -1059,8 +1091,10 @@ def _rests(
                 continue
         if 2.2 * spacing <= height <= 3.4 * spacing and 0.5 * spacing <= width <= (1.45 if zigzag else 1.3) * spacing:
             # Reject naturals/sharps (long verticals on both left and right sides) that sit > 1.5 Sp from the next note (e.g., before an undetected X-head).
+            # A flat stands on its left edge alone.
             box, side = labels[y : y + height, x : x + width] == index, max(1, width // 3)
-            if all(max(_longest_true_run(column) for column in part.T) >= 0.6 * height for part in (box[:, :side], box[:, -side:])):
+            runs = [max(_longest_true_run(column) for column in part.T) for part in (box[:, :side], box[:, -side:])]
+            if min(runs) >= 0.6 * height or runs[0] >= 0.9 * height:
                 continue
             rests.append(_rest(free, x, y, width, height, spacing, centre_x, Fraction(1, 4)))
             continue
@@ -1078,7 +1112,20 @@ def _rests(
             knobs = _knobs(shape, spacing)
             if knobs >= 1:
                 rests.append(_rest(free, x, y, width, height, spacing, centre_x, BASE[min(knobs, 3)]))
-    return rests
+    # Beams join notes shorter than a quarter: what looks like a longer rest under one is a stack of accidentals before a chord.
+    return [rest for rest in rests if rest.duration < Fraction(1, 4) or not _beam_across(ink, rest.x, spacing)]
+
+
+def _beam_across(ink: np.ndarray, x: float, spacing: float) -> bool:
+    """True if a beam runs past the column `x` for at least 1 Sp on both sides."""
+    left, right = int(round(x - spacing)), int(round(x + spacing)) + 1
+    if left < 0 or right > ink.shape[1]:
+        return False
+    heavy = cv2.erode(ink[:, left:right].astype(np.uint8), np.ones((max(2, int(round(0.3 * spacing))), 1), np.uint8))
+    count, labels, stats, _centroids = cv2.connectedComponentsWithStats(heavy, connectivity=8)
+    return any(
+        stats[index][cv2.CC_STAT_WIDTH] == right - left and (labels == index).sum(axis=0).max() <= 0.5 * spacing for index in range(1, count)
+    )
 
 
 def _without_flags(ink: np.ndarray, flagged: Sequence[tuple[int, int, int]], spacing: float) -> np.ndarray:
@@ -1260,8 +1307,9 @@ def _apply_tuplets(
     top: int,
     bars: tuple[int, int],
     lines: list[float],
+    ruled: np.ndarray | None = None,
 ) -> None:
-    """Detect tuplets: an isolated italic digit 3 (or 5, 6) outside beams/noteheads, often flanked by a hooked bracket.
+    """Detect tuplets: an isolated italic digit 3 (or 5, 6) outside beams/noteheads, often flanked by a hooked bracket. `ruled`: `ink` with its ledger lines left in.
 
     When bracketed, events under the bracket form the group; otherwise take the `n` events closest horizontally to the digit.
     The digit sits outside the staff, 1.5–5.5 Sp from noteheads (past stem ends), excluding measure numbers near barlines.
@@ -1273,9 +1321,7 @@ def _apply_tuplets(
 
     mask = ink.astype(np.uint8)
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
-    thin = cv2.morphologyEx(
-        mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(5, int(round(0.8 * spacing))), 1))
-    )
+    thin = _flat_strokes(mask, spacing)
     for index in range(1, count):
         x, y, width, height, _area = (int(value) for value in stats[index])
         if not 0.6 * spacing <= height <= 1.6 * spacing or not 0.35 * spacing <= width <= 1.2 * spacing:
@@ -1317,6 +1363,11 @@ def _apply_tuplets(
         ranked = sorted(scores.items(), key=lambda item: -item[1])
         label, score = ranked[0]
         span = _bracket(mask, thin, x, x + width, y, height, spacing)
+        if span is None and ruled is not None:
+            # A bracket level with a ledger line was erased as one: its hooks tell it from the ledger lines of the notes beside.
+            level = _bracket(ruled.astype(np.uint8), _flat_strokes(ruled, spacing), x, x + width, y, height, spacing)
+            if level is not None and all(_hooked(ruled, end, y, height, above, spacing) for end in level):
+                span = level
         clear = label in "356" and score >= 0.6 and score - ranked[1][1] >= 0.05
         # Bold italic "3" scores lower against templates: relax threshold to 0.5 when centered directly over an isolated equal-duration beamed triple.
         clear = clear or (label == "3" and score >= 0.5 and score - ranked[1][1] >= 0.05 and _beamed_triple(events, cx, spacing))
@@ -1352,8 +1403,8 @@ def _bracketed_tuplets(image: np.ndarray, staff: Staff5, events: list[Event], ba
     roof = max(0, int(staff.top - 6.5 * spacing))
     ink = _without_shadows((255 - image[roof:bottom]).astype(np.int16), spacing)
     lines = [line - roof for line in staff.lines]
-    mask = _without_staff_lines(ink, lines, spacing).astype(np.uint8)
-    thin = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(5, int(round(0.8 * spacing))), 1)))
+    mask = _without_staff_lines(ink, lines, spacing, ledgers=False).astype(np.uint8)
+    thin = _flat_strokes(mask, spacing)
     count, labels, stats = clusters(mask, gap=max(1, int(round(0.07 * spacing))))
     for index in range(1, count):
         # Tighten the bounding box because `clusters` includes morphological dilation padding.
@@ -1384,6 +1435,11 @@ def _bracketed_tuplets(image: np.ndarray, staff: Staff5, events: list[Event], ba
             _mark_tuplet(group, int(label))
         elif "3" in (label, second) and sum((event.duration for event in group), Fraction(0)).numerator == 3:
             _mark_tuplet(group, 3)
+
+
+def _flat_strokes(mask: np.ndarray, spacing: float) -> np.ndarray:
+    """Horizontal strokes of at least 0.8 Sp."""
+    return cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(5, int(round(0.8 * spacing))), 1)))
 
 
 def _hooked(mask: np.ndarray, x: int, y: int, height: int, above: bool, spacing: float) -> bool:
@@ -1790,6 +1846,10 @@ def has_accidental(image: np.ndarray, staff: Staff5, x: float, y: float) -> bool
         return False
     strokes = _without_staff_lines(ink, [line - y0 for line in staff.lines], spacing).astype(np.uint8)
     strokes = cv2.morphologyEx(strokes, cv2.MORPH_CLOSE, np.ones((max(3, int(round(0.25 * spacing))), 1), np.uint8))
+    # The note's own stem may touch the accidental and make one tall shape of both: drop what runs on to the edge of the window, which no accidental reaches.
+    for side in (strokes, strokes[::-1]):
+        leaving = np.cumprod(side, axis=0)
+        side[(leaving > 0) & (leaving.sum(axis=0) >= 0.9 * spacing)] = 0
     count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(strokes, connectivity=8)
     bars = []
     for index in range(1, count):

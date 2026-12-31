@@ -19,22 +19,22 @@ from video2score.ocr import _font_paths, fit_gray
 
 # These symbols moved to submodules; re-export them here so existing import paths keep working.
 from video2score.tab_glyph import (  # noqa: F401
-    _CLEAR_MARGIN, _EXTRA, _TWIN, MIN_MARGIN, MIN_SCORE, _Glyph, Bank, FretNote, Onset, TabStaff,
+    _CLEAR_MARGIN, _EXTRA, _TWIN, MIN_MARGIN, MIN_SCORE, _Glyph, Bank, BendHook, FretNote, Onset, TabStaff,
     _chamfer_decide, _circle_digit, _claim, _cluster, _columns, _digit_scores, _distinct, _end_height, _glyph_region, _glyphs, _keep_brackets,
     _large_digits, _longest_run, _on_string, _open_circle, _part_stacked, _ranked, _rejoin, _render, _shifted_corr,
-    _string_bands, _tab_bank_from_fonts, _through_line, _trim_line_stubs, _union, _unit_rows, _widen, _without_rings,
-    adapted_tab_bank, classify, tab_bank,
+    _stem_link, _string_bands, _tab_bank_from_fonts, _through_line, _trim_line_stubs, _union, _unit_rows, _widen, _without_rings,
+    adapted_tab_bank, bend_hooks, classify, tab_bank,
 )
 from video2score.tab_segment import (  # noqa: F401
     _MAX_SPLITS, _arc_side, _below_arc, _by_shape, _crop, _even_split, _join_slash, _largest_part, _looks_like_rest,
-    _cut_digit, _hole_shapes, _in_symbol, _looks_like_x, _mend, _narrow, _paren_side, _read_glyph, _segment_note, _segments, _single_stroke,
-    _slash_direction, _slash_prefix, _split_count, _split_run, _split_slash, _thick_stroke, _top_bar,
+    _cut_digit, _footed, _hole_shapes, _in_symbol, _looks_like_x, _mend, _narrow, _paren_side, _read_glyph, _segment_note, _segments, _single_stroke,
+    _slash_direction, _slash_prefix, _split_count, _split_pair, _split_run, _split_slash, _thick_stroke, _top_bar,
     _trim_sparse_edges, _without_tails, _x_beside,
 )
 from video2score.tab_marks import (  # noqa: F401
     _arc_ends, _arcs, _attach_slashes, _attack_letter, _between_slide, _cut_arc, _deepest, _dot_pair, _exit_slide,
-    _flat_slash, _joined_sl, _legato_text, _lone_slash, _loose_exit, _period, _runs, _slung, _slung_ties, _stem_arcs, bass_attacks, bends, legato_letters,
-    drop_ghost_slides, ending_bracket, loose_exits, mark_arcs, repeat_signs, staccato_dots, staff_attacks, vibratos,
+    _flat_slash, _joined_sl, _legato_text, _lone_slash, _loose_exit, _m_shaped, _p_shaped, _period, _runs, _slung, _slung_ties, _stem_arcs, _waves, bass_attacks, bends, legato_letters,
+    drop_ghost_slides, ending_bracket, hooked_bends, loose_exits, mark_arcs, palm_spans, repeat_signs, staccato_dots, staff_attacks, vibratos,
 )
 
 
@@ -209,6 +209,11 @@ def _read_group(
             read.append((glyph, slash, 0.0, np.zeros((20, 12), np.float32)))
             continue
         label, score, canvas = _read_glyph(glyph, region, bank)
+        # Two bold digits touching: wider than one digit is tall, but no taller.
+        pair = _split_pair(glyph, region, bank, typical) if typical and label is None and glyph.width >= typical and 0.85 * typical <= glyph.height <= 1.2 * typical else None
+        if pair is not None:
+            read.extend(pair)
+            continue
         whole = _mend(glyph, region, typical) if typical and (label is None or score < 0.8) else None
         if whole is not None:
             whole_label, whole_score, whole_canvas = _read_glyph(whole, region, bank)
@@ -218,6 +223,10 @@ def _read_group(
                     read.pop()
                 read.append((whole, whole_label, whole_score, whole_canvas))
                 continue
+        # A hammer-on or pull-off arc lying between two digits, or half of one (no digit is wider than tall), is no number.
+        body = _without_tails(glyph, typical) or glyph
+        if label is not None and label.isdigit() and (body.width > 1.3 * body.height or typical and _arcs(glyph.mask, -1, typical, min_width=0.9)):
+            label = None
         # A half-slash crossed by a string line can resemble 'X'; reject low-confidence 'X' without two crossing diagonals.
         if label in ("x", "X") and score < 0.7 and not _looks_like_x(glyph):
             label = None
@@ -366,10 +375,15 @@ def _read_group(
     segments, slides, leading = _segments(read)
     split_segments: list[list[tuple[_Glyph, str | None, float, np.ndarray]]] = []
     split_slides: list[tuple[str, float] | None] = []
+    graces: list[_Glyph] = []
     for segment, slide in zip(segments, slides):
         pieces = _split_run(segment)
         split_segments.extend(pieces)
         split_slides.extend([None] * (len(pieces) - 1) + [slide])
+        if len(pieces) == 2 == len(segment):
+            first, second = segment[0][0], segment[1][0]
+            if (second.x0 + second.x1 - first.x0 - first.x1) / 2.0 < max(first.height, second.height):
+                graces.append(first)
     segments, slides = split_segments, split_slides
     notes: list[FretNote] = []
     for index, segment in enumerate(segments):
@@ -393,7 +407,7 @@ def _read_group(
                 glyph.height < 0.8 * typical and glyph.width >= max(3, int(0.2 * typical)) and (glyph.height >= 1.3 * glyph.width or 1.15 * glyph.width <= glyph.height and glyph.width < 0.6 * typical)
                 for glyph in digits
             )
-        )
+        ) or any(glyph is grace for glyph in digits for grace in graces)
         if not notes:
             note.slide_in = leading
         notes.append(note)
@@ -436,7 +450,9 @@ def vote_frets(readings: list[list[FretNote]], spacing: float) -> list[FretNote]
         if clusters:
             last = clusters[-1]
             centre = float(np.median([item.x for _f, item in last]))
-            if last[0][1].string == note.string and abs(note.x - centre) <= 0.6 * spacing:
+            # One frame holding both a grace note and its main note a digit apart: two notes, not two readings of one.
+            both = any(other == frame and item.small and not note.small for other, item in last)
+            if last[0][1].string == note.string and abs(note.x - centre) <= 0.6 * spacing and not both:
                 last.append((frame, note))
                 continue
         clusters.append([(frame, note)])

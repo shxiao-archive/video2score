@@ -170,7 +170,66 @@ def _glyph_region(image: np.ndarray, staff: TabStaff) -> tuple[np.ndarray, list[
     margin = size if staff.size else 0.8 * size  # A ring around a large digit (half/whole note) reaches ~1.6 glyph heights.
     y0 = max(0, int(staff.top - margin))
     y1 = min(image.shape[0], int(staff.bottom + margin) + 1)
-    return (255 - image[y0:y1]).astype(np.uint8), [line - y0 for line in staff.lines], size
+    region = (255 - image[y0:y1]).astype(np.uint8)
+    top = max(0, int(staff.top - 4.0 * staff.spacing))
+    for hook in bend_hooks(image[top:y1], [line - top for line in staff.lines], staff.spacing):
+        # An arrow drawn among the digits would be read as a "1": paint it over with what lies beside it.
+        left, right = max(0, hook.x0 - 2), min(region.shape[1], hook.x1 + 2)
+        rows = slice(max(0, hook.y0 + top - y0 - 2), max(0, hook.y1 + top - y0 + 2))
+        region[rows, left:right] = np.minimum(region[rows, max(0, left - 1)], region[rows, min(region.shape[1] - 1, right)])[:, None]
+    return region, [line - y0 for line in staff.lines], size
+
+
+@dataclass
+class BendHook:
+    """A bend arrow in the form "5⤴": a short hook from the right edge of a fret number into an upright shaft with an arrowhead."""
+
+    x: float  # Column of the shaft and its tip
+    string: int  # 0 = top string
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+
+
+def bend_hooks(image: np.ndarray, lines: list[float], spacing: float) -> list[BendHook]:
+    """Find bend arrows with an upright shaft that start beside a fret number (strings at rows `lines`); see `BendHook`."""
+    ink = (image < 145).astype(np.uint8)
+    if not ink.size:
+        return []
+    shafts = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((max(5, int(round(0.8 * spacing))), 1), np.uint8))
+    stats = cv2.connectedComponentsWithStats(shafts, connectivity=8)[2]
+    soft = (image < 185).astype(np.uint8)  # Barbs and hook are thinner than the shaft
+    side, near = int(round(0.5 * spacing)), int(round(0.3 * spacing))
+    found = []
+    for x, y, width, height, _area in stats[1:].tolist():
+        foot = y + height
+        if width > max(3, 0.25 * spacing) or height < 0.9 * spacing or x < side or x + width + side > ink.shape[1]:
+            continue
+        # Head: within 0.4 spacings of the tip the shaft widens evenly on both sides, and nothing goes on above it.
+        head = soft[max(0, y - 2) : y + int(round(0.4 * spacing)), x - side : x + width + side]
+        left = np.cumprod(head[:, side - 1 :: -1], axis=1).sum(axis=1)
+        right = np.cumprod(head[:, side + width :], axis=1).sum(axis=1)
+        barbs = (np.minimum(left, right) >= max(2, int(0.1 * spacing))) & (np.maximum(left, right) < side) & (abs(left.astype(int) - right.astype(int)) <= 3)
+        if barbs.sum() < 2 or ink[max(0, y - near) : y, x : x + width].any(axis=1).all():
+            continue
+        # The shaft stands free, unlike the stroke of a "4" or the edge of a background picture.
+        shaft = slice(y + int(round(0.4 * spacing)), foot - near)
+        if any(soft[shaft, columns].any(axis=1).mean() > 0.3 for columns in (slice(x - near, x - 2), slice(x + width + 2, x + width + near)) if shaft.stop > shaft.start):
+            continue
+        # Hook: the foot bends left, not right, and ends on the level of a string.
+        bend = soft[foot - near : foot + near, x - side : x + width + side].copy()
+        string = min(range(len(lines)), key=lambda index: abs(lines[index] - foot))
+        row = int(round(lines[string])) - foot + near
+        if 0 <= row < len(bend) and bend[max(0, row - 1) : row + 2].any(axis=0).mean() > 0.8:
+            bend[max(0, row - 1) : row + 2] = 0  # The string line itself
+        _count, parts = cv2.connectedComponents(bend, connectivity=8)
+        columns = np.flatnonzero((parts == parts[0, side : side + width].max()).any(axis=0)) if parts[0, side : side + width].any() else np.array([], int)
+        if not columns.size or side - columns[0] < 0.2 * spacing or columns[-1] - side - width >= 0.15 * spacing or not -0.35 * spacing <= lines[string] - foot <= 0.6 * spacing:
+            continue
+        reach = int(max(left.max(), right.max()))
+        found.append(BendHook(x + (width - 1) / 2.0, string, x - side + int(columns[0]), y - 2, x + width + reach, foot + near // 2))
+    return found
 
 
 def _string_bands(ink: np.ndarray, lines: list[float], spacing: float) -> tuple[np.ndarray, np.ndarray, int]:
@@ -293,8 +352,11 @@ def _glyphs(region: np.ndarray, lines: list[float], spacing: float, size: float 
         string = int(np.argmin([abs(centre - line) for line in lines]))
         if abs(centre - lines[string]) > 0.42 * spacing:
             continue
+        if string == 0 and lines[0] - glyph.y0 >= 0.6 * size and int(glyph.mask[max(0, int(lines[0]) + 2 - glyph.y0) :].sum()) <= 0.1 * int(glyph.mask.sum()):
+            continue  # Standing on top of the first string: the measure number of a TAB-only score (the upper half of a slide slash is shorter)
         glyph.string = string
         kept.append(glyph)
+    kept = [glyph for glyph in kept if not _stem_link(glyph, kept, size)]
     # A slide slash is centred on its own string. A stroke on one side only is the end of a tie arc drawn over the digits of the next string when it
     # comes down (or up) right onto one of them, and a flag when it runs out of the strip.
     for glyph in kept:
@@ -594,6 +656,24 @@ def _circle_digit(glyph: _Glyph, ink: np.ndarray) -> _Glyph | None:
     return _Glyph(x0 + left, y0 + top, x0 + right, y0 + bottom, mask)
 
 
+def _stem_link(glyph: _Glyph, glyphs: list[_Glyph], size: float) -> bool:
+    """A bare vertical stroke, shorter than a digit, between digits on both neighboring strings is the stem linking a chord that skips this string, not a '1'."""
+    if glyph.width > 0.25 * size or np.ptp(glyph.mask.sum(axis=1)) > 1:
+        return False
+    middle = (glyph.x0 + glyph.x1) / 2.0
+
+    def linked(string: int) -> bool:
+        return any(
+            other.string == string
+            and other.x0 <= middle <= other.x1
+            and glyph.height <= 0.8 * other.height
+            and max(other.y0 - glyph.y1, glyph.y0 - other.y1) <= 0.3 * size
+            for other in glyphs
+        )
+
+    return linked(glyph.string - 1) and linked(glyph.string + 1)
+
+
 def _rejoin(
     pieces: list[_Glyph],
     ink: np.ndarray,
@@ -629,6 +709,9 @@ def _rejoin(
                 # The gap (or seam when overlapping) must lie on a string band, or be a tiny 1–2 px anti-aliasing break in a thin font (e.g. short vertical of '5').
                 rows = line_rows[min(lower.y0, upper.y1) - 1 : max(lower.y0, upper.y1) + 1]
                 if not rows.any() and not 0 < gap <= max(2, reach):
+                    continue
+                # A rhythm stem starting right below a whole digit and running out of the strip is not the digit's foot.
+                if not rows.any() and lower.y1 >= ink.shape[0] and lower.width <= 0.3 * spacing and _on_string(upper, centres, spacing) is not None:
                     continue
                 # Vertically stacked chord digits on adjacent strings (e.g. stacked 'X' or '10') are also only 2–3 rows apart, but each sits centered on its own string.
                 if not rows.any():
@@ -817,12 +900,15 @@ def adapted_tab_bank(
         }
         _label, top, margin = _ranked(scores)
         centroid = labelled[best][0]
-        if margin < 0.02:
+        allowed = _HOLES.get(_holes(centroid >= 0.5 * float(centroid.max())), "")
+        # A closed loop in the averaged shape rules out a digit without one ('5' ahead of '6'), so a small lead is not trusted.
+        if margin < (_CLEAR_MARGIN if allowed and _label not in allowed else 0.02):
             # Near-tie at the top (e.g. bold '8' vs '6' within 0.002): use hole count (8 -> 2; 0,4,6,9 -> 1) among close candidates.
-            allowed = _HOLES.get(_holes(centroid >= 0.5 * float(centroid.max())), "")
             scores = {digit: score for digit, score in scores.items() if digit in allowed and top - score < _CLEAR_MARGIN} or scores
             _label, top, margin = _ranked(scores)
         chosen = _claim(centroid, top, margin, claimed, scores)
+        if chosen is None and top >= MIN_SCORE and _label in allowed:
+            chosen = _label  # Another rasterization of a digit already claimed: its loops say so, and unlabeled it would be read by the other digits' shapes.
         if chosen is None:
             continue
         sure = chosen == _label and margin >= _CLEAR_MARGIN

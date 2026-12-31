@@ -34,9 +34,13 @@ def _noteheads(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int, s
         count, _labels, stats, centroids = cv2.connectedComponentsWithStats(solid, connectivity=8)
         for index in range(1, count):
             x, y, width, height, area = (int(value) for value in stats[index])
-            if source is rest and 0.9 * spacing <= width <= 1.6 * spacing and 1.8 * spacing <= height <= 2.3 * spacing and area >= 0.68 * width * height:
-                # Stacked third-interval chord noteheads merged into one blob (two noteheads tall): split into two heads.
-                heads += [(x + width / 2.0, y + share * height, False) for share in (0.25, 0.75) if left_bar + 0.5 * spacing < x + width / 2.0 < right_bar - 0.3 * spacing]
+            stacked = int(round((height - 0.05 * spacing) / spacing))
+            if 2 <= stacked <= (2 if source is rest else 5) and -0.2 * spacing <= height - stacked * spacing <= 0.3 * spacing and 0.9 * spacing <= width <= 1.6 * spacing and area >= 0.68 * width * height:
+                # Chord noteheads stacked in thirds merge into one blob: split it into its heads. Those tall enough to be erased as strokes are left on the raw ink only.
+                cx = x + width / 2.0
+                rows = [y + (place + 0.5) / stacked * height for place in range(stacked)]
+                if left_bar + 0.5 * spacing < cx < right_bar - 0.3 * spacing:
+                    heads += [(cx, cy, False) for cy in rows if source is rest or not any(abs(cx - hx) < spacing and abs(cy - hy) < 0.5 * spacing for hx, hy, _h in heads)]
                 continue
             # Ledger-line noteheads can touch a ledger line (adding one line thickness); space noteheads can touch fuzzy staff lines above and below (up to ~1.33 Sp tall).
             if not 0.8 * spacing <= width <= 1.7 * spacing or not 0.5 * spacing <= height <= 1.35 * spacing:
@@ -400,6 +404,49 @@ def _staccato(ink: np.ndarray, head_x: float, head_y: float, stem_up: bool, spac
         if 0.25 * spacing <= max(pw, ph) <= 0.5 * spacing and 0.6 <= pw / max(1, ph) <= 1.6 and area >= 0.5 * pw * ph:
             return True
     return False
+
+
+def _tip_dot(ink: np.ndarray, stem_x: float, tip: float, stem_up: bool, spacing: float) -> bool:
+    """Detect a staccato dot printed beyond the free end of the stem (or the beam there), centered on the stem and at most 1 Sp away.
+
+    Read from the outside inward, a dot is a run up to 0.5 Sp wide and equally tall that rounds off at once, followed by blank paper or, when blurred together, by a narrower neck and the beam.
+    A flag only widens towards the stem, and the stem's own end or staff-line residue on it has plain stem on one side and no beam on the other.
+    """
+    half, back, reach = (int(round(share * spacing)) for share in (0.5, 0.8, 1.3))
+    x0 = int(round(stem_x)) - half
+    # The measured stem can run on through a dot close to the beam: start looking a little before its end.
+    y0 = max(0, int(tip) - (reach if stem_up else back))
+    patch = ink[y0 : int(tip) + (back if stem_up else reach), max(0, x0) : x0 + 2 * half + 1]
+    if x0 < 0 or patch.shape[1] != 2 * half + 1:
+        return False
+    widths, beam = [], []  # Per row: width of the ink on the stem (0 if blank, -1 if too wide, off center or in pieces), and whether it runs on sideways
+    for row in patch if stem_up else patch[::-1]:
+        near = np.flatnonzero(row[half - half // 2 : half + half // 2 + 1]) + half - half // 2
+        if not near.size:
+            widths.append(0)
+            beam.append(False)
+            continue
+        blank = np.flatnonzero(~row)
+        left, right = max(blank[blank < near[0]], default=-1), min(blank[blank > near[0]], default=row.size)
+        width = int(right - left - 1)
+        fits = near[-1] < right and width <= 0.5 * spacing and abs((left + right) / 2.0 - half) <= 0.15 * spacing
+        widths.append(width if fits else -1)
+        beam.append(left < 0 or right == row.size)
+    start = next((index for index, width in enumerate(widths) if width), len(widths))
+    end = next((index for index in range(start, len(widths)) if widths[index] <= 0), len(widths))
+    dot, thin = widths[start:end], 0.25 * spacing
+    if not dot or start == 0 or end == len(widths) or max(dot) < 0.3 * spacing:
+        return False  # Nothing there, or something reaching in from further out
+    inner = next((index for index in range(end, len(widths)) if widths[index]), end)
+    if sum(beam[inner : inner + 3]) < 2 and (inner == end or end > reach + 1):
+        return False  # Neither at the beam nor wholly beyond the stem: a broken stem, thicker where it crosses a staff line
+    if inner == end:  # Runs into the beam: past a neck or a piece of the stem it narrows again, or its full width turns into the beam at once
+        while dot[-1] < thin:
+            dot.pop()
+        if dot[-1] >= max(dot) and dot.count(max(dot)) < 3:
+            return False
+    cap = next(index for index, width in enumerate(dot) if width >= thin)
+    return cap <= 0.2 * spacing and max(dot) / 1.5 <= len(dot) <= 0.5 * spacing + 1
 
 
 def _runs(profile: np.ndarray) -> list[int]:

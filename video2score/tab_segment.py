@@ -168,7 +168,7 @@ def _below_arc(glyph: _Glyph, typical: float, upper: bool = False) -> _Glyph | N
 
 def _looks_like_x(glyph: _Glyph) -> bool:
     """Shape check for dead-note 'X' (two crossing diagonals): roughly square, both 16x16 diagonals mostly inked, with midpoints of all four edges mostly blank."""
-    if not 0.6 <= glyph.width / max(1, glyph.height) <= 1.6 or glyph.height < 6:
+    if not 0.55 <= glyph.width / max(1, glyph.height) <= 1.6 or glyph.height < 6:
         return False
     small = cv2.resize(glyph.mask.astype(np.uint8), (16, 16), interpolation=cv2.INTER_AREA) > 0
     grown = cv2.dilate(small.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
@@ -176,7 +176,9 @@ def _looks_like_x(glyph: _Glyph) -> bool:
     main = np.mean([grown[i, i] for i in steps])
     anti = np.mean([grown[i, 15 - i] for i in steps])
     edges = [small[0:3, 6:10], small[13:16, 6:10], small[6:10, 0:3], small[6:10, 13:16]]
-    return bool(main >= 0.85 and anti >= 0.85 and all(edge.mean() < 0.25 for edge in edges))
+    # One arm of a small thin X can stray a pixel off its diagonal when the other lies fully on its own and nothing else is drawn.
+    clean = max(main, anti) == 1.0 and all(edge.mean() < 0.1 for edge in edges)
+    return bool(min(main, anti) >= (0.7 if clean else 0.85) and all(edge.mean() < 0.25 for edge in edges))
 
 
 def _x_beside(glyph: _Glyph, region: np.ndarray, bank: Bank, typical: float) -> tuple[_Glyph, str, float, np.ndarray] | None:
@@ -230,6 +232,22 @@ def _split_slash(glyph: _Glyph, region: np.ndarray, bank: Bank, tall: float = 0.
                 slash_item = (slash_part, direction, 0.0, np.zeros((20, 12), np.float32))
                 digit_item = (digit_part, label, score, canvas)
                 best = (score, [slash_item, digit_item] if slash_first else [digit_item, slash_item])
+    return best[1] if best else None
+
+
+def _split_pair(glyph: _Glyph, region: np.ndarray, bank: Bank, typical: float) -> list[tuple[_Glyph, str | None, float, np.ndarray]] | None:
+    """Part the two digits of a fret number whose bold strokes touch ("12"): cut where both sides read best, as full-height digits (score >= 0.75) of a fret from 10 to 24."""
+    best = None
+    for cut in range(int(0.35 * glyph.width), int(0.65 * glyph.width) + 1):
+        halves = _crop(glyph, 0, cut), _crop(glyph, cut, glyph.width)
+        if any(half is None or half.height < 0.85 * typical for half in halves):
+            continue
+        read = [(half, *_read_glyph(half, region, bank)) for half in halves]
+        if not all((label or "").isdigit() for _half, label, _score, _canvas in read) or not 10 <= int(read[0][1] + read[1][1]) <= 24:
+            continue
+        score = min(read[0][2], read[1][2])
+        if score >= (best[0] if best else 0.75):
+            best = (score, read)
     return best[1] if best else None
 
 
@@ -336,15 +354,14 @@ def _split_run(
     """Split a tightly packed digit run (e.g. "10-10-10", "8-10-8") into individual fret numbers (<=2 digits each).
 
     Splits at widest center-to-center gaps first (edge gaps inside "12" look deceptively wide because '1'
-    is narrow). A 2-digit pair that cannot form a valid fret (leading '0' or >24) with centers >=1 glyph height
-    apart is also split into two single-digit notes (e.g. "0-6", "3-5").
+    is narrow). A 2-digit pair that cannot form a valid fret (leading '0' or >24) is always two single-digit
+    notes: neighbors when the centers are >=1 glyph height apart (e.g. "0-6"), otherwise a grace note and its
+    main note printed without a gap ("35" -> grace 3 + 5; `_read_group` marks the grace).
     """
     if len(segment) < 2 or not all(label is not None and label.isdigit() for _g, label, _s, _c in segment):
         return [segment]
     if len(segment) == 2:
-        (first, a, _s, _c), (second, b, _t, _d) = segment
-        apart = (second.x0 + second.x1 - first.x0 - first.x1) / 2.0 >= max(first.height, second.height)
-        return [segment[:1], segment[1:]] if apart and _split_count([a, b]) == 1 else [segment]
+        return [segment[:1], segment[1:]] if _split_count([label for _g, label, _s, _c in segment]) == 1 else [segment]
     if len(segment) >= 4 and _split_count([label for _g, label, _s, _c in segment]) <= _MAX_SPLITS:
         even = _even_split(segment)
         if even is not None:
@@ -580,7 +597,15 @@ def _narrow(glyph: _Glyph) -> bool | None:
     """Aspect-ratio gate for '1': width < 0.5*height must be '1', >= 0.6*height cannot be '1'; middle range is unrestricted (bold serif '1' reaches 0.55, narrowest other digits start at 0.56)."""
     if glyph.width < 0.5 * glyph.height:
         return True
-    return False if glyph.width >= 0.6 * glyph.height else None
+    return False if glyph.width >= 0.6 * glyph.height and not _footed(glyph) else None
+
+
+def _footed(glyph: _Glyph) -> bool:
+    """True for a straight thin stem on a wide foot: a '1' drawn with a serif is as wide as the other digits."""
+    height = glyph.mask.shape[0]
+    stem = np.flatnonzero(glyph.mask[int(0.4 * height) : int(0.8 * height)].any(axis=0))
+    foot = np.flatnonzero(glyph.mask[int(0.85 * height) :].any(axis=0))
+    return bool(stem.size and foot.size) and np.ptp(stem) + 1 <= 0.35 * height and foot[0] < stem[0] and foot[-1] > stem[-1] and np.ptp(foot) + 1 >= 0.5 * height
 
 
 def _top_bar(glyph: _Glyph) -> bool:

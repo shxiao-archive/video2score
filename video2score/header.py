@@ -377,8 +377,11 @@ def key_signature(
         window = ink[:, right + 2 : right + 2 + int(round(0.5 * spacing))]
         return window.size > 0 and window.any(axis=1).sum() <= 2
 
-    # Allow a wider gap after a clef (up to ~2 staff spaces), but require tight proximity after a bare barline so notes are not mistaken for a key signature.
-    chain = _chain(found, spacing) if found and found[0][0] - start <= (2.5 if clef is not None else 1.5) * spacing else []
+    # Allow a wider gap after a clef (up to 4 staff spaces over blank paper), but require tight proximity after a bare barline so notes are not mistaken for a key signature.
+    limit = 1.5
+    if clef is not None and found:
+        limit = 4.0 if ink[:, int(start) : max(0, found[0][0] - int(round(0.5 * spacing)))].sum() <= 2 else 2.5
+    chain = _chain(found, spacing) if found and found[0][0] - start <= limit * spacing else []
     sharps = _sharps(chain, spacing, bass, bare)
     if sharps:
         count_sharps, right = sharps
@@ -517,7 +520,7 @@ def _clef_end(image: np.ndarray, lines: list[float], spacing: float, x0: int, x1
     """Return the right column of a clef (including bass-clef dots) within 1.5 staff spaces after `x0`, or None if absent.
 
     Erasing staff lines splits a clef into pieces, so segment by columns (as in _header_end) and require the first segment to be wide and tall.
-    When a thick system bracket (>= 0.3 staff spaces) precedes the initial barline linking standard staff and TAB, measure from the rightmost vertical bar.
+    When a thick system bracket or a double barline (>= 0.3 staff spaces of solid columns) precedes the clef, measure from the rightmost vertical bar.
     """
     top = int(max(0, lines[0] - 1.0 * spacing))
     bottom = int(min(image.shape[0], lines[-1] + 1.0 * spacing))
@@ -525,7 +528,7 @@ def _clef_end(image: np.ndarray, lines: list[float], spacing: float, x0: int, x1
     # Require vertical bars extending below the staff (note stems do not span from line 1 past the bottom); measure before erasing staff lines breaks them.
     bars = np.flatnonzero(ink[int(lines[0]) - top :].mean(axis=0) >= 0.9)
     origin = 0
-    if _longest_run(np.isin(np.arange(int(1.5 * spacing)), bars)) >= 0.3 * spacing:
+    if (bars < int(1.5 * spacing)).sum() >= 0.3 * spacing:
         for column in bars:
             if column - origin > 1.5 * spacing:
                 break
@@ -533,8 +536,8 @@ def _clef_end(image: np.ndarray, lines: list[float], spacing: float, x0: int, x1
     ink = cv2.subtract(ink, cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, max(5, int(round(1.5 * spacing)))), np.uint8)))
     ink = cv2.subtract(ink, cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((int(round(3.5 * spacing)), 1), np.uint8)))
     segments = _segments(ink.sum(axis=0) > 0, max(1, int(round(0.3 * spacing))))
-    # Discard 1-2 px vertical slivers left behind by imperfect barline erasure.
-    segments = [(a, b) for a, b in segments if b - a >= 0.3 * spacing]
+    # Discard 1-2 px vertical slivers left behind by imperfect barline erasure, and what is left of the bars up to `origin`.
+    segments = [(a, b) for a, b in segments if b - a >= 0.3 * spacing and b > origin + 2]
     if not segments:
         return None
     a, b = segments[0]

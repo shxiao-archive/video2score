@@ -62,6 +62,8 @@ class ScoreNote:
     tie_arc: bool | None = None
     # Dead note (X) with an accidental printed to its left.
     altered: bool = False
+    # Slash in place of the frets: the previous chord struck again (`_link_ties` copies its frets).
+    strum: bool = False
 
     @property
     def tied_in(self) -> frozenset[int]:
@@ -109,7 +111,7 @@ class ScoreMeasure:
     new_meter: bool = False
     # Key signature fifths read at the start of the measure (sharps positive); None if absent or unreadable (inherits previous key).
     fifths: int | None = None
-    # Bend arrows in this cell: (x-coordinate, semitones, TAB staff space). Ownership may refer to an earlier measure and is resolved by _link_bends.
+    # Bend arrows in this cell: (x-coordinate, semitones, TAB staff space), plus True for an arrow hooked to its fret number (semitones 0 when no amount is printed). Ownership may refer to an earlier measure and is resolved by _link_bends.
     bends: list = field(default_factory=list)
     # First appearance timestamp (seconds) and frame count in the video, used for tempo estimation.
     seconds: float | None = None

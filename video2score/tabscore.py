@@ -25,6 +25,7 @@ from video2score.measures import ABOVE_OVERLAP
 from video2score.rhythm import (
     BASE, Event, _without_staff_lines, dashed_stem_event, fermatas, has_accidental, link_added, read_staff_rhythm, staff5, stem_event, whole_event,
 )
+from video2score.staff import strum_arrow
 from video2score.tab import (
     Bank,
     FretNote,
@@ -46,7 +47,7 @@ from video2score.tab import (
     vibratos,
     vote_frets,
 )
-from video2score.tab_marks import loose_exits
+from video2score.tab_marks import hooked_bends, loose_exits, palm_spans
 from video2score.tabrhythm import Meter, multirest_digits, read_multirest, read_tab_rhythm, rest_digits_cut, time_signature
 from video2score.tidy import geometry, has_multirest, simile_mark
 
@@ -60,7 +61,7 @@ from video2score.tabscore_tuning import (  # noqa: F401
     _HEAD_GAP, _check_heads, _settle_dead_frets, _settle_split_votes, _written_from_head, tuning_from_heads,
 )
 from video2score.tabscore_meter import (  # noqa: F401
-    _METERS, _base, _choose, _copy_similes, _drop_held_tail, _expand_multirests, _fit_meter,
+    _METERS, _base, _choose, _contradicted, _copy_similes, _drop_held_tail, _expand_multirests, _fit_meter,
     _learn_rest_digits, _meter_outvoted, _next_numbered, _number_near, _repairable, _settle_meters,
     _with_base,
 )
@@ -495,6 +496,7 @@ def read_job(
             else:
                 measure.repeat_times = 2
     _staff_letters(measures, loaded)
+    _palm_mutes(measures, loaded)
     facts = _extract_facts(job_dir, loaded, measures, starts)
     if marks is None:
         marks = score_marks(job_dir)
@@ -708,6 +710,7 @@ def _read_measure(
         waves = [vibratos(frame, tab, (bars[0], bars[-1])) for frame in frames]
         dots = [[(x, "staccato") for x in staccato_dots(frame, tab, (bars[0], bars[-1]))] for frame in frames]
         arrows = _vote_bends([bends(frame, tab, bank, (bars[0], bars[-1])) for frame in frames], tab.spacing)
+        hooks = _vote_bends([hooked_bends(frame, tab, bank) for frame in frames], tab.spacing)
         out: list[tuple[int, ScoreMeasure]] = []
         for votes, found in _distinct(results, lambda result: tuple((e.duration, e.rest, bool(e.notes)) for e in result.events)):
             notes = [_score_note(event, event.notes) for event in found.events]
@@ -717,17 +720,26 @@ def _read_measure(
             total = sum((note.duration for note in notes), Fraction(0))
             measure = ScoreMeasure(number, notes, total, tab.strings, issues=list(found.issues))
             measure.signature, measure.new_meter = found.meter, found.signature_seen
-            measure.bends = [(x, amount, tab.spacing) for x, amount in arrows]
+            measure.bends = [(x, amount, tab.spacing) for x, amount in arrows] + [(x, amount, tab.spacing, True) for x, amount in hooks]
             out.append((votes, measure))
         return out
     # Time signature at the start of the staff: bold digits are often misread as hollow whole noteheads; accept only when readable in >=50% of frames.
     def signature(level: int) -> tuple[Fraction | None, tuple[int, int] | None]:
         readings = [time_signature(((255 - frame) >= level).astype(np.uint8), staff, bars, reach=9.0, tall=1.0) for frame in images]
-        if all(found is None for found, _span in readings) and (
-            _header_end_of(record, image) is not None or key_signature(image, list(staff.lines), staff.spacing, bars[0], bars[-1], bass) is not None
-        ):
-            # On system-opening measures, the time signature sits behind clef and key signature (up to ~10 Sp past the barline after 4 sharps, or with clef cropped off-screen): search further right.
-            readings = [time_signature(((255 - frame) >= level).astype(np.uint8), staff, bars, reach=13.0, tall=1.0) for frame in images]
+        printed = key_signature(image, list(staff.lines), staff.spacing, bars[0], bars[-1], bass)
+        if printed is not None and any(span is not None and span[1] < printed[1] for _found, span in readings):
+            # Digits never stand left of the key signature: that is a treble clef, whose loops pass for a '2' over a '4'.
+            behind = [time_signature(((255 - frame) >= level).astype(np.uint8), staff, bars, tall=1.0, start=printed[1]) for frame in images]
+            if any(found is not None for found, _span in behind):
+                readings = behind
+        if all(found is None for found, _span in readings):
+            head = printed[1] if printed is not None else _header_end_of(record, image)
+            if head is not None:
+                # On system-opening measures, the time signature sits behind clef and key signature (up to ~10 Sp past the barline after 4 sharps, or with clef cropped off-screen): search further right.
+                readings = [time_signature(((255 - frame) >= level).astype(np.uint8), staff, bars, reach=13.0, tall=1.0) for frame in images]
+                if all(found is None for found, _span in readings):
+                    # A treble clef is as bold and as tall as two digits and stops the search: start behind the header.
+                    readings = [time_signature(((255 - frame) >= level).astype(np.uint8), staff, bars, tall=1.0, start=head) for frame in images]
         meters = [found for found, _span in readings]
         votes_for = [found for found in meters if found is not None and found <= Fraction(7, 4)]
         if not votes_for or len(votes_for) * 2 < len(meters):
@@ -813,6 +825,7 @@ def _read_measure(
     holds = [fermatas(frame, staff, (bars[0], bars[-1])) for frame in frames]
     ceiling = staff.bottom + 0.6 * staff.spacing
     arrows = _vote_bends([bends(frame, tab, bank, (bars[0], bars[-1]), ceiling) for frame in frames], tab.spacing)
+    hooks = _vote_bends([hooked_bends(frame, tab, bank) for frame in frames], tab.spacing)
     out = []
     direct: dict[int, int] = {}  # Number of TAB onsets directly matched to a detected staff notehead per reading
     for votes, events in _distinct(results, lambda found: tuple((e.duration, e.rest) for e in found), positions=lambda found: [e.x for e in found], look=lambda found: [(e.stem_up, e.beam_next) for e in found]):
@@ -846,7 +859,7 @@ def _read_measure(
         measure = ScoreMeasure(number, notes, total, tab.strings, issues=issues)
         measure.signature, measure.new_meter = meter, meter is not None
         measure.fifths = key[0] if key is not None else None
-        measure.bends = [(x, amount, tab.spacing) for x, amount in arrows]
+        measure.bends = [(x, amount, tab.spacing) for x, amount in arrows] + [(x, amount, tab.spacing, True) for x, amount in hooks]
         direct[id(measure)] = sum(any(not event.rest and abs(event.x - group.x) <= 0.5 * tab.spacing for event in events) for group in groups)
         out.append((votes, measure))
     if thick and meter is not None and all(measure.meter != meter for _votes, measure in out):
@@ -935,6 +948,23 @@ def _staff_letters(measures: list[ScoreMeasure], loaded: list[_LoadedMeasure]) -
     for note, kind in good:
         if not note.marks & {"slap", "pop"}:
             note.marks.add(kind)
+
+
+def _palm_mutes(measures: list[ScoreMeasure], loaded: list[_LoadedMeasure]) -> None:
+    """Mark the notes under a "P.M." label or the dashed line behind it, which may run on over barlines. More than half of the frames must agree."""
+    held = False
+    for measure, item in zip(measures, loaded):
+        if item.tab is None or not item.images:
+            held = False
+            continue
+        tab, ceiling = item.tab, item.staff.bottom + 0.5 * item.staff.spacing if item.staff is not None else 0.0
+        found = [palm_spans(image, tab, tuple(item.record["bars"]), held, ceiling) for image in item.images]
+        for note in measure.notes:
+            if note.frets and not note.rest:
+                x = note.frets[0].x
+                if 2 * sum(any(x0 - 0.3 * tab.spacing <= x <= x1 + 0.35 * tab.spacing for x0, x1 in spans) for spans, _on in found) > len(found):
+                    note.marks.add("palm")
+        held = 2 * sum(on for _spans, on in found) > len(found)
 
 
 def _tempo_changes(measures: list[ScoreMeasure], loaded: list[_LoadedMeasure], tempo: int | None) -> None:
@@ -1075,7 +1105,7 @@ def _cut_merged(loaded: list[_LoadedMeasure]) -> list[_LoadedMeasure]:
 
 
 def _inner_bar(image: np.ndarray, tab, left: int, right: int) -> int | None:
-    """Locate a thin interior vertical line spanning >=90% of rows from the top to bottom TAB string (away from outer barlines)."""
+    """Locate a thin interior vertical line spanning >=90% of rows from the top to bottom TAB string (away from outer barlines and not a strum arrow)."""
     y0, y1 = int(round(tab.top)), int(round(tab.bottom))
     margin = int(3 * tab.spacing)
     ink = image[y0 : y1 + 1] < 128
@@ -1089,6 +1119,7 @@ def _inner_bar(image: np.ndarray, tab, left: int, right: int) -> int | None:
             groups[-1].append(column)
         else:
             groups.append([column])
+    groups = [group for group in groups if not strum_arrow(image < 128, tab.top, tab.bottom, tab.spacing, int(np.mean(group)))]
     thin = [group for group in groups if len(group) <= 4]
     return int(round(np.mean(thin[0]))) if thin else None
 

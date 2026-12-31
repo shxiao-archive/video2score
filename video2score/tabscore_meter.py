@@ -75,7 +75,8 @@ def _choose(candidates: list[list[tuple[int, ScoreMeasure]]]) -> list[ScoreMeasu
             if neighbour is not None and clean(neighbour)
         }
         signature = options[0][1].signature
-        if signature:
+        following = first[index + 1].meter if index + 1 < len(first) else None
+        if signature and not _contradicted(signature, first[index].meter, following, current if current is not None else usual):
             current = signature
         if current is not None:
             context = {current}
@@ -103,6 +104,11 @@ def _choose(candidates: list[list[tuple[int, ScoreMeasure]]]) -> list[ScoreMeasu
         )
         chosen.append(best[1])
     return chosen
+
+
+def _contradicted(signature: Fraction, total: Fraction, following: Fraction | None, current: Fraction | None) -> bool:
+    """Read signature disagrees with both this and the next measure while durations still match the current meter: likely thick background strokes."""
+    return current is not None and signature not in (total, following) and (total == current or (following == current and abs(total - signature) > abs(total - current)))
 
 
 def _repairable(measure: ScoreMeasure, meter: Fraction) -> bool:
@@ -152,12 +158,7 @@ def _settle_meters(measures: list[ScoreMeasure], covered: Sequence[bool] = ()) -
     for index, measure in enumerate(measures):
         total = measure.meter
         following = measures[index + 1].meter if index + 1 < len(measures) else None
-        if (
-            measure.signature
-            and measure.signature not in (total, following)
-            and (total == current or (following == current and abs(total - measure.signature) > abs(total - current)))
-        ):
-            # Read signature disagrees with both this and the next measure while durations still match the current meter: likely thick background strokes; ignore.
+        if measure.signature and _contradicted(measure.signature, total, following, current):
             measure.issues.append(f"读到拍号 {measure.signature}，和时值 {total} 对不上，没采用")
         elif index > 0 and measure.signature and measure.signature != current and _meter_outvoted(measures, sounding, index, measure.signature, current):
             # A false-positive time signature often deletes the misread note so this bar sums to the bogus meter; check if subsequent bars stay in the old meter.

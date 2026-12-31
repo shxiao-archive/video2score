@@ -10,7 +10,7 @@ from dataclasses import replace
 import cv2
 import numpy as np
 from video2score.numbers import _fit_glyph
-from video2score.tab_glyph import _Glyph, Bank, FretNote, TabStaff, _longest_run, classify
+from video2score.tab_glyph import _Glyph, Bank, FretNote, TabStaff, _longest_run, bend_hooks, classify
 from video2score.tab_segment import _read_glyph, _single_stroke, _slash_direction
 
 
@@ -34,7 +34,9 @@ def _flat_slash(image: np.ndarray, staff: TabStaff, string: int, x0: int, x1: in
     # so covering >=50% of columns suffices. When spacing is small and frets are far apart, the whole slash stays within
     # 2–3 px of the string line and gets wiped out by `near`: retry masking only rows inked in >=60% of columns (the
     # string itself), requiring 80% coverage, higher linearity, and >=0.2 spacing total rise (string stubs stay <0.12).
-    for rows, cover, straight, rise in ((near, 0.5, 0.8, 0.0), (near[window[near].mean(axis=1) >= 0.6], 0.8, 0.9, 0.2)):
+    # A clearly rising straight stroke may leave wider gaps to the two numbers.
+    whole = near[window[near].mean(axis=1) >= 0.6]
+    for rows, cover, straight, rise in ((near, 0.5, 0.8, 0.0), (whole, 0.8, 0.9, 0.2), (whole, 0.6, 0.95, 0.4)):
         rest = window.copy()
         rest[rows] = False
         ys, xs = np.nonzero(rest)
@@ -220,6 +222,12 @@ def mark_arcs(image: np.ndarray, staff: TabStaff, notes: list[FretNote], bars: t
                     else:
                         first.arc_next = True
             # Arc whose apex was clipped off or erased along an adjacent string leaves only two inward-sloping tips; allow up to 4 covered notes.
+            # The legs of an "X" on the next string slope like such tips: leave the numbers of the other strings out.
+            window = window.copy()
+            for note in notes:
+                if note.string != string:
+                    middle, half = staff.lines[note.string - 1] - y0, 0.5 * max(spacing, staff.size)
+                    window[max(0, int(middle - half)) : max(0, int(middle + half) + 1), max(0, int(note.left) - left - 1) : max(0, int(note.right) - left + 2)] = False
             upright = window if side > 0 else window[::-1]
             row[-1].arc_out |= bool(_arc_ends(upright, row[-1].x - left, spacing, 1))
             row[0].arc_in |= bool(_arc_ends(upright, row[0].x - left, spacing, -1))
@@ -232,6 +240,14 @@ def mark_arcs(image: np.ndarray, staff: TabStaff, notes: list[FretNote], bars: t
                             note.slur_next = True
                         else:
                             note.arc_next = True
+        for first, second in zip(row, row[1:]):
+            # A small arc can also lie between the two digits, at the height of their upper halves.
+            x0, x1 = int(first.right) + 1, int(second.left)
+            if first.arc_next or first.slide or x1 - x0 < 0.5 * spacing:
+                continue
+            between = cleaned[max(0, int(round(y - 0.7 * spacing))) : int(round(y)), x0:x1].astype(bool)
+            if any(b - a >= 0.5 * between.shape[1] for a, b in _arcs(between, -1, spacing, min_width=0.5)):
+                first.arc_next = True
         _slung_ties(cleaned, y, row, (left, right), spacing)
     _stem_arcs(ink, staff, notes)
     # Two tightly spaced digits leave no room for a slash: an arc with "sl." centered above them indicates a legato slide, not H/P.
@@ -627,18 +643,99 @@ def _attack_letter(mask: np.ndarray) -> str | None:
     return "slap" if left_top > 0 and right_bottom > 0 and middle.sum() > 0 else None
 
 
+def palm_spans(image: np.ndarray, staff: TabStaff, bars: tuple[int, int], held: bool, ceiling: float = 0.0) -> tuple[list[tuple[float, float]], bool]:
+    """Read "P.M." labels above the TAB with the dashed lines behind them: returns the `(x0, x1)` spans they cover and whether the last line runs on into the next measure.
+
+    `held`: a line runs in from the previous measure, so dashes starting at the left barline belong to it. Dashes without either are something else ("let ring", "8va", ...).
+    A short upright tick ends the line. `ceiling`: bottom y of the standard staff above.
+    """
+    spacing = staff.spacing
+    y0 = max(0, int(staff.top - 3.5 * spacing), int(ceiling))
+    ink = (image[y0 : max(y0, int(staff.top - 0.2 * spacing)), bars[0] : bars[-1]] < 128).astype(np.uint8)
+    if not ink.size:
+        return [], False
+    _count, marks, stats, _centroids = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    boxes = sorted((int(x), int(y), int(w), int(h), index) for index, (x, y, w, h, _area) in enumerate(stats[1:], start=1))
+    dashes = [box for box in boxes if box[3] <= 0.3 * spacing and 0.15 * spacing <= box[2] <= 0.7 * spacing and box[2] >= 1.3 * box[3]]
+
+    def line_from(start: float, top: float, bottom: float) -> tuple[float, bool] | None:
+        """Follow dashes from `start` on: returns `(right end, running up to the right barline)`; None for fewer than three."""
+        end, middle, count = start, None, 0
+        for x, y, w, h, _index in dashes:
+            centre = y + h / 2.0
+            if x < end - 0.2 * spacing or not top <= centre <= bottom or (middle is not None and abs(centre - middle) > 0.12 * spacing):
+                continue
+            if x - end > (0.7 if count else 1.0) * spacing:
+                break
+            end, middle, count = float(x + w), centre, count + 1
+        if count < 3:
+            return None
+        tick = any(-0.2 * spacing <= x - end <= 0.5 * spacing and w <= 0.3 * spacing and 0.35 * spacing <= h <= spacing and y <= middle <= y + h for x, y, w, h, _index in boxes)
+        return end, not tick and end >= ink.shape[1] - spacing
+
+    spans: list[tuple[float, float]] = []
+    runs_on = False
+    if held and (line := line_from(0.0, 0.0, float(len(ink)))) is not None:
+        spans.append((bars[0], bars[0] + line[0]))
+        runs_on = line[1]
+    for x, y, w, h, index in boxes:
+        if not (0.4 * spacing <= h <= 1.1 * spacing and 0.5 * h <= w <= 1.1 * h and _p_shaped(marks[y : y + h, x : x + w] == index)):
+            continue
+        # In small print the 'M' may fall into two pieces, and the period before it run into either letter.
+        right = float(x + w)
+        for box in boxes:
+            if box[0] >= x + w - 0.15 * spacing and abs(box[1] - y) <= 0.15 * h + 1 and box[3] >= 0.7 * h and box[0] - right <= (0.6 if right == x + w else 0.2) * spacing:
+                start = box[0] if right == x + w else start
+                right = float(max(right, box[0] + box[2]))
+        wide = right - start if right > x + w else 0.0
+        dot = any(_period(box, x + w, y + h, spacing) for box in boxes)
+        if not (0.75 if dot else 1.1) * h <= wide <= 1.7 * h or not _m_shaped(ink[y : y + h, start : int(right)] > 0):
+            continue
+        line = line_from(right, y, y + h)
+        spans.append((bars[0] + x, bars[0] + (line[0] if line is not None else right)))
+        runs_on = line is not None and line[1]
+    return spans, runs_on
+
+
+def _m_shaped(mask: np.ndarray) -> bool:
+    """A stem on the right, at least the upper half of one on the left (a hairline in serif print), and between them ink above or below the bar of an 'H'."""
+    height, third = mask.shape[0], mask.shape[1] // 3
+    left, right, middle = mask[: height // 2, :third], mask[:, -third:], mask[:, third:-third]
+    if min(left.size, right.size, middle.size) == 0 or min(left.mean(axis=0).max(), right.mean(axis=0).max()) < 0.7:
+        return False
+    return bool(middle[int(0.15 * height) : int(0.35 * height)].any() or middle[int(np.ceil(0.62 * height)) : int(0.85 * height)].any())
+
+
+def _p_shaped(mask: np.ndarray) -> bool:
+    """A full-height stem on the left and ink to its right in the upper part only."""
+    height, width = mask.shape
+    right = mask[:, width // 2 :]
+    upper, lower = int(right[: height // 2].sum()), int(right[int(np.ceil(0.75 * height)) : height - max(1, round(0.12 * height))].sum())
+    return bool(mask[:, : width // 2 + 1].mean(axis=0).max() >= 0.8) and upper > 0 and lower <= 0.15 * upper
+
+
 def vibratos(image: np.ndarray, staff: TabStaff, bars: tuple[int, int] | None = None) -> list[tuple[float, float]]:
     """Detect vibrato wavy lines above the TAB (drawn by Guitar Pro above the vibrato note extending right): returns `(x0, x1)` spans.
 
     Matches flat (<0.6 spacings tall), long (>=1.5 spacings wide) components whose top profile oscillates through at least 3 peaks.
+    A thin line on a small score is mostly gray and falls apart at the normal ink level: a second, paler level catches it.
     """
     spacing = staff.spacing
     y0 = max(0, int(staff.top - 3.5 * spacing))
     y1 = max(y0, int(staff.top - 0.2 * spacing))
     x0, x1 = (bars[0], bars[-1]) if bars else (0, image.shape[1])
-    ink = (image[y0:y1, x0:x1] < 128).astype(np.uint8)
-    if ink.size == 0:  # Staff sits flush with the top edge or empty crop: connectedComponents throws on empty input.
+    window = image[y0:y1, x0:x1]
+    if window.size == 0:  # Staff sits flush with the top edge or empty crop: connectedComponents throws on empty input.
         return []
+    found: list[tuple[float, float]] = []
+    for level in (128, 176):
+        found += [(x0 + a, x0 + b) for a, b in _waves(window < level, spacing) if all(x0 + b < c or x0 + a > d for c, d in found)]
+    return found
+
+
+def _waves(region: np.ndarray, spacing: float) -> list[tuple[float, float]]:
+    """Spans of the wavy lines among the connected ink of `region`; see `vibratos`."""
+    ink = region.astype(np.uint8)
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(ink, connectivity=8)
     found: list[tuple[float, float]] = []
     for index in range(1, count):
@@ -657,7 +754,7 @@ def vibratos(image: np.ndarray, staff: TabStaff, bars: tuple[int, int] | None = 
             elif value >= 0.4 * h:
                 dropped = True
         if peaks >= 3:
-            found.append((float(x0 + x), float(x0 + x + w)))
+            found.append((float(x), float(x + w)))
     return found
 
 
@@ -826,6 +923,22 @@ def bends(
             if all(label is not None and label.isdigit() and label != "0" for label in read):
                 amount = 2.0 * int(read[0]) / int(read[1])
         found.append((tip_x, amount))
+    return found
+
+
+def hooked_bends(image: np.ndarray, staff: TabStaff, bank: Bank) -> list[tuple[float, float]]:
+    """Read bend arrows that start beside a fret number (`bend_hooks`): `(tip_x, semitones)`, with the amount in whole tones ("1/2", "1") above the tip; 0 when none is printed."""
+    spacing = staff.spacing
+    top = max(0, int(staff.top - 4.0 * spacing))
+    found = []
+    for hook in bend_hooks(image[top : int(staff.bottom + spacing)], [line - top for line in staff.lines], spacing):
+        tip = hook.y0 + top
+        x0, y0 = max(0, int(hook.x - spacing)), max(0, int(tip - spacing))
+        ink = (image[y0:tip, x0 : int(hook.x + spacing) + 1] < 145).astype(np.uint8)
+        stats = cv2.connectedComponentsWithStats(ink, connectivity=8)[2][1:].tolist()
+        digits = [(classify(_fit_glyph(ink[y : y + h, x : x + w] > 0), bank)[0] or "") for x, y, w, h, _area in sorted(stats) if 0.3 * spacing <= h <= 0.8 * spacing]
+        digits = [digit for digit in digits if digit.isdigit() and digit != "0"]
+        found.append((hook.x, 2.0 * int(digits[0]) / (int(digits[-1]) if len(digits) > 1 else 1) if digits else 0.0))
     return found
 
 

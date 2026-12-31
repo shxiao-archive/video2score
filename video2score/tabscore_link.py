@@ -21,8 +21,9 @@ def _link_bends(measures: list[ScoreMeasure]) -> None:
     from video2score.refxml import bend_amount
 
     sounding = [(index, note) for index, measure in enumerate(measures) for note in measure.notes if not note.rest and not note.grace and note.frets]
+    unsized = False
     for index, measure in enumerate(measures):
-        for x, amount, spacing in measure.bends:
+        for x, amount, spacing, *hooked in measure.bends:
             before = [position for position, (owner, note) in enumerate(sounding) if owner == index and note.frets[0].x < x - 0.3 * spacing]
             if before:
                 position = before[-1]
@@ -31,9 +32,16 @@ def _link_bends(measures: list[ScoreMeasure]) -> None:
                 if not earlier:
                     continue
                 position = earlier[-1]
-            while position > 0 and sounding[position][1].tie_from_previous is True:
+            while not hooked and position > 0 and sounding[position][1].tie_from_previous is True:
                 position -= 1
+            if not amount:
+                amount = 2.0
+                if not unsized:
+                    measure.issues.append("推弦箭头没印推多少，都先按推全音写，请核对")
+                unsized = True
             sounding[position][1].marks.add(f"bend-{bend_amount(str(amount))}")
+            if hooked:
+                continue  # Its arrow stands upright beside the number and is not taken for a slash or an arc
             # The bend curve extending right of the note is often misread as a slide-out or cross-bar legato slide:
             # strip those marks from the bent note and its tied continuations, plus any slide-stop on the following note.
             end = position
@@ -142,7 +150,8 @@ def _score_note(event: Event, frets: list[FretNote]) -> ScoreNote:
         tuplet_mark=event.tuplet_mark,
     )
     if not event.rest:
-        note.tie_from_previous = not frets or any(fret.paren for fret in frets)
+        note.strum = event.strum
+        note.tie_from_previous = not event.strum and (not frets or any(fret.paren for fret in frets))
     if event.staccato:
         note.marks.add("staccato")
     if event.accent:
@@ -327,6 +336,7 @@ def _link_ties(measures: list[ScoreMeasure]) -> None:
         return sure + likely
 
     previous: ScoreNote | None = None
+    struck: ScoreNote | None = None  # Last note with frets, also across rests
     skipped = False  # A placeholder rest sits between `previous` and the current note
     hidden = 0  # Ties where the second note is parenthesized or omits TAB digits
     printed: list[tuple[ScoreNote, ScoreNote, frozenset[int]]] = []  # Ties where the second note still prints its TAB digits, with the tied strings
@@ -341,6 +351,14 @@ def _link_ties(measures: list[ScoreMeasure]) -> None:
             if note.rest:
                 previous = None
                 continue
+            if note.strum and struck is not None:
+                note.frets = copies(struck.frets, paren=False)
+            elif note.strum:
+                note.rest = note.placeholder = True
+                measure.issues.append("斜线符头前面没有和弦，先用休止占位")
+                continue
+            if note.frets:
+                struck = note
             held: list[FretNote] = []
             if previous is not None and not previous.grace and not skipped and 0 < len(note.frets) < note.heads:
                 # Voices held inside a chord are often omitted on TAB: only the newly struck digits are printed.
@@ -466,10 +484,11 @@ def _pair(
             and all(fret.dead for fret in frets_found)
             and not event.crossed
             and not event.hollow
+            and event.heads == 1
             and find_stem is not None
             and event.head_y is not None
         ):
-            # TAB shows dead-note X, yet the staff detected a solid notehead: often a beam end misread as a notehead (X heads are frequently missed).
+            # TAB shows dead-note X, yet the staff detected a single solid notehead: often a beam end misread as a notehead (X heads are frequently missed).
             # Re-measure via the stem at X; if head_y shifts by >1.5 staff spaces, trust the stem-based reading.
             alt = find_stem(match.x)
             if alt is not None and alt.head_y is not None and abs(alt.head_y - event.head_y) > 1.5 * spacing:
