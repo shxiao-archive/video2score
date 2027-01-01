@@ -42,6 +42,12 @@ def _noteheads(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int, s
                 if left_bar + 0.5 * spacing < cx < right_bar - 0.3 * spacing:
                     heads += [(cx, cy, False) for cy in rows if source is rest or not any(abs(cx - hx) < spacing and abs(cy - hy) < 0.5 * spacing for hx, hy, _h in heads)]
                 continue
+            if source is rest and 1.35 * spacing < height <= 1.6 * spacing and 0.9 * spacing <= width <= 1.3 * spacing and area >= 0.72 * width * height:
+                # The two notes of a second, drawn half over one another instead of side by side.
+                cx = x + width / 2.0
+                if left_bar + 0.5 * spacing < cx < right_bar - 0.3 * spacing:
+                    heads += [(cx, y + 0.48 * spacing, False), (cx, y + height - 0.48 * spacing, False)]
+                continue
             # Ledger-line noteheads can touch a ledger line (adding one line thickness); space noteheads can touch fuzzy staff lines above and below (up to ~1.33 Sp tall).
             if not 0.8 * spacing <= width <= 1.7 * spacing or not 0.5 * spacing <= height <= 1.35 * spacing:
                 continue

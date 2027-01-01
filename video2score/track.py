@@ -26,6 +26,7 @@ from video2score.measures import (
     FrameMeasures,
     Measure,
     labels_agree,
+    labels_strain,
     loosely_same,
     same_measure,
 )
@@ -461,7 +462,7 @@ class Tracker:
                 and not slot_conflict(tail[start + k], measures[k])
                 and (tail[start + k].id not in run_old or k not in run_new or _same_number(run_old[tail[start + k].id], run_new[k]))
                 for k in range(span)
-            ) and not self._other_numbers(tail[start : start + span], measures):
+            ) and not self._other_numbers(tail[start : start + span], measures) and not all(labels_strain(tail[start + k].latest, measures[k]) for k in range(span)):
                 if best is None or span > best[1]:
                     best = (start, span)
         if best is None and single and len(measures) == 1:

@@ -1473,6 +1473,13 @@ def _heads_differ(left: Measure, right: Measure) -> bool:
     return found is not None and found[2] >= 8 and found[0] > 0.08
 
 
+def labels_strain(left: Measure, right: Measure) -> bool:
+    """Return True if the strokes differ more than redrawing the same number explains (large digits such as 81 and 85 share nearly all of theirs).
+    Artwork can do as much to one label, so this only counts when every measure on a screen shows it."""
+    found = _heads_distance(left, right)
+    return found is not None and found[2] >= 8 and found[0] > 0.04
+
+
 def _shifted(mask: np.ndarray, shift: int) -> np.ndarray:
     """Shift a boolean mask horizontally by `shift` columns (positive = right, negative = left), zero-filling exposed edges."""
     moved = np.zeros_like(mask)

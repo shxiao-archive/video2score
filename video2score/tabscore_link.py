@@ -23,7 +23,8 @@ def _link_bends(measures: list[ScoreMeasure]) -> None:
     sounding = [(index, note) for index, measure in enumerate(measures) for note in measure.notes if not note.rest and not note.grace and note.frets]
     unsized = False
     for index, measure in enumerate(measures):
-        for x, amount, spacing, *hooked in measure.bends:
+        for x, amount, spacing, *rest in measure.bends:
+            hooked, string = (*rest, False, 0)[:2]
             before = [position for position, (owner, note) in enumerate(sounding) if owner == index and note.frets[0].x < x - 0.3 * spacing]
             if before:
                 position = before[-1]
@@ -39,7 +40,11 @@ def _link_bends(measures: list[ScoreMeasure]) -> None:
                 if not unsized:
                     measure.issues.append("推弦箭头没印推多少，都先按推全音写，请核对")
                 unsized = True
-            sounding[position][1].marks.add(f"bend-{bend_amount(str(amount))}")
+            bent = sounding[position][1]
+            if all(fret.string != string for fret in bent.frets):
+                # Straight down on a chord: a voice bent up to the pitch of the next higher one (neighbouring strings a fourth, once a third apart), otherwise the top one.
+                string = next((low.string for high, low in zip(bent.frets, bent.frets[1:]) if low.string == high.string + 1 and low.fret + amount - high.fret in (4, 5)), bent.frets[0].string)
+            bent.mark(f"bend-{bend_amount(str(amount))}", string)
             if hooked:
                 continue  # Its arrow stands upright beside the number and is not taken for a slash or an arc
             # The bend curve extending right of the note is often misread as a slide-out or cross-bar legato slide:
@@ -148,6 +153,7 @@ def _score_note(event: Event, frets: list[FretNote]) -> ScoreNote:
         kind=event.kind,
         tuplet=event.tuplet,
         tuplet_mark=event.tuplet_mark,
+        x=event.x,
     )
     if not event.rest:
         note.strum = event.strum
@@ -170,25 +176,37 @@ def _link_slides(measures: list[ScoreMeasure]) -> None:
     - No following note -> slide-out; leading slash before a note -> slide-in.
     """
     notes = [note for measure in measures for note in measure.notes if not note.rest and note.frets]
+    last = {id(measure.notes[-1]) for measure in measures if measure.notes}
     for index, note in enumerate(notes):
-        for fret in note.frets:
+        # A voice ringing on over the barline does not slide: what looks like a slash there is an end of its tie arc.
+        sliding = [replace(fret, slide=None if id(note) in last and fret.string in note.tied_out else fret.slide, slide_in=None if fret.string in note.tied_in else fret.slide_in) for fret in note.frets]
+        # The voices of a chord slide together under one arc.
+        joined = [fret for fret in sliding if fret.slide and fret.slide_next]
+        together = "arc" if any(fret.slur_next or fret.arc == "start" for fret in joined) else "text" if any(fret.legato for fret in joined) else None
+        if together is None and len(joined) > 1 and index + 1 < len(notes):
+            # Bare slashes side by side, each midway between two numbers: the whole chord moves to the next one.
+            ends = {fret.string: fret.left for fret in notes[index + 1].frets}
+            if all(fret.slide_x is not None and fret.string in ends and abs(fret.slide_x - (fret.right + ends[fret.string]) / 2) <= 0.2 * (ends[fret.string] - fret.right) for fret in joined):
+                together = "slash"
+        for fret in sliding:
             # The right half of an incoming slide slash near the destination digit can also be detected as slide_in; count it only once.
             if fret.slide_in and "slide-stop" not in note.marks:
-                note.marks.add("scoop" if fret.slide_in == "/" else "plop")
+                note.mark("scoop" if fret.slide_in == "/" else "plop", fret.string)
             if not fret.slide:
                 continue
             arc = fret.slur_next or fret.arc == "start"
-            legato = arc or fret.legato
+            legato = arc or fret.legato or bool(together) and fret.slide_next
+            arc = arc or together == "arc" and fret.slide_next
             if fret.slide_next or legato:
                 # Legato slides may cross barlines ("sl." printed above the slash with the destination note starting the next bar).
                 following = next((later for later in notes[index + 1 : index + 3] if any(item.string == fret.string for item in later.frets)), None)
                 if following is not None and legato:
                     # Emit paired slide for legato slide; also emit slur if an arc is drawn under/over the digits.
-                    note.marks.add("slide-start")
-                    following.marks.add("slide-stop")
+                    note.mark("slide-start", fret.string)
+                    following.mark("slide-stop", fret.string)
                     if arc:
-                        note.marks.add("slur-start")
-                        following.marks.add("slur-stop")
+                        note.mark("slur-start", fret.string)
+                        following.mark("slur-stop", fret.string)
                     continue
                 if following is not None and fret.slide_x is not None:
                     # Bare slash between two notes: follow staff ownership if known (slide-out sits by the first notehead, slide-in by the second);
@@ -196,9 +214,9 @@ def _link_slides(measures: list[ScoreMeasure]) -> None:
                     target = next(item for item in following.frets if item.string == fret.string)
                     # When no staff slash is found, compare TAB gap; slide-outs are much more common, so require the slash to be twice as close to the next digit for slide-in.
                     if note.slide_owner == "in" or (note.slide_owner is None and 2 * (target.left - fret.slide_x) < fret.slide_x - fret.right):
-                        following.marks.add("scoop" if fret.slide == "/" else "plop")
+                        following.mark("scoop" if fret.slide == "/" else "plop", fret.string)
                         continue
-            note.marks.add("doit" if fret.slide == "/" else "falloff")
+            note.mark("doit" if fret.slide == "/" else "falloff", fret.string)
 
 
 def _link_across_bars(measures: list[ScoreMeasure]) -> None:
@@ -236,17 +254,19 @@ def _link_arcs(measures: list[ScoreMeasure]) -> None:
         start = next((fret for fret in note.frets if fret.arc == "start"), None)
         if start is None:
             # Separate per-pair arc: link only to the next note on the same string.
-            linked = next((fret for fret in note.frets if fret.arc_next), None)
-            if linked is not None and ({"hammer", "pull", "slide-start"} & note.marks):
+            if {"hammer", "pull", "slide-start"} & note.marks:
                 # Already part of a hammer/pull chain or slide: same arc, do not open a duplicate slur.
                 continue
-            following = next((later for later in notes[index + 1 : index + 3] if linked and any(item.string == linked.string for item in later.frets)), None)
-            if linked is not None and following is not None:
-                b = next(item for item in following.frets if item.string == linked.string)
-                if b.fret != linked.fret:
+            # shortcut: one voice of a chord gets the technique even when each has its arc; write it on all once the reference scores do.
+            for linked in (fret for fret in note.frets if fret.arc_next):
+                following = next((later for later in notes[index + 1 : index + 3] if any(item.string == linked.string for item in later.frets)), None)
+                b = next((item for item in following.frets if item.string == linked.string), None) if following is not None else None
+                if b is not None and b.fret != linked.fret and not b.dead and not linked.dead:
                     kind = "hammer" if b.fret > linked.fret else "pull"
-                    note.marks.update((kind, "slur-start"))
-                    following.marks.update((f"{kind}-stop", "slur-stop"))
+                    for owner, marks in ((note, (kind, "slur-start")), (following, (f"{kind}-stop", "slur-stop"))):
+                        for mark in marks:
+                            owner.mark(mark, linked.string)
+                    break
             continue
         chain = [note]
         for later in notes[index + 1 : index + 5]:
@@ -260,17 +280,17 @@ def _link_arcs(measures: list[ScoreMeasure]) -> None:
             chain = chain[:2]
         if len(chain) < 2:
             continue
-        chain[0].marks.add("slur-start")
-        chain[-1].marks.add("slur-stop")
+        chain[0].mark("slur-start", start.string)
+        chain[-1].mark("slur-stop", start.string)
         for first, second in zip(chain, chain[1:]):
             a = next(item for item in first.frets if item.string == start.string)
             b = next(item for item in second.frets if item.string == start.string)
             # Pairs connected by a slide slash under the arc are handled as legato slides in _link_slides.
-            if a.fret == b.fret or a.slide_next:
+            if a.fret == b.fret or a.slide_next or a.dead or b.dead:
                 continue
             kind = "hammer" if b.fret > a.fret else "pull"
-            first.marks.add(kind)
-            second.marks.add(f"{kind}-stop")
+            first.mark(kind, start.string)
+            second.mark(f"{kind}-stop", start.string)
 
 
 def _link_filled(measures: list[ScoreMeasure], filled: list[ScoreNote]) -> None:
@@ -304,6 +324,10 @@ def _merge_slurs(measures: list[ScoreMeasure]) -> None:
                 note.marks -= {"slur-start", "slur-stop"}
 
 
+# Staff spaces per semitone, averaged over the scale.
+_STEP = 7 / 24
+
+
 def _link_ties(measures: list[ScoreMeasure]) -> None:
     """Link tied notes across beats and barlines: copy frets from the preceding note when omitted on the tied continuation, and set tie_to_next on the origin.
     In chords, only the voices that match the preceding note are tied (`ScoreNote.tie_from_previous` then holds their strings)."""
@@ -322,18 +346,51 @@ def _link_ties(measures: list[ScoreMeasure]) -> None:
         """Voices of `first` held into `chord`, which has more noteheads than TAB digits: the string is free, the chord has a notehead at the voice's
         height, and a staff tie arc leads over to it. Where arcs cannot be judged (across a barline, crowded gap) the notehead alone will do, unless the
         printed digits merely repeat `first` (then the missing one is as likely an unread digit) or more voices qualify than noteheads are missing."""
-        heights, taken = first.voice_heights(), {fret.string for fret in chord.frets}
+        heights, own, taken = heads_of(first), heads_of(chord), {fret.string for fret in chord.frets}
+        spare = [y for y in chord.head_ys if y not in own.values()]
+        for fret in first.frets:
+            # A notehead missed in `first` may have been seen in `chord`.
+            if spare and fret.string not in heights and fret.string in levels:
+                near = min(spare, key=lambda y: abs(y - levels[fret.string] + fret.fret * _STEP))
+                if abs(near - levels[fret.string] + fret.fret * _STEP) <= 0.5:
+                    heights[fret.string] = near
         # A printed digit sounding the same pitch owns the notehead at that height.
         free = [
             fret for fret in first.frets
             if not fret.dead and fret.string not in taken and fret.string in heights and headed(chord, heights[fret.string])
+            and all(abs(heights[fret.string] - y) >= 0.3 for y in own.values())
             and all(5 * fret.string - fret.fret != 5 * item.string - item.fret for item in chord.frets)
         ]
         sure = [fret for fret in free if arc_at(chord, heights[fret.string])]
         likely = [fret for fret in free if arc_at(chord, heights[fret.string]) is None]
-        if chord.shared(first) == taken or len(sure) + len(likely) > chord.heads - len(chord.frets):
+        unplaced = sum(not fret.dead and fret.string not in own for fret in chord.frets)
+        if chord.shared(first) == taken or chord.heads <= len(chord.frets) or len(sure) + len(likely) > max(chord.heads - len(chord.frets), len(spare) - unplaced):
             likely = []
         return sure + likely
+
+    # Where each open string's pitch stands on the staff, going by the notes whose voices all have their noteheads.
+    seats: dict[int, list[float]] = {}
+    for note in (note for measure in measures for note in measure.notes if not note.rest and not note.grace):
+        for string, y in note.voice_heights().items():
+            seats.setdefault(string, []).extend(y + fret.fret * _STEP for fret in note.frets if fret.string == string and not fret.dead)
+    levels = {string: float(np.median(ys)) for string, ys in seats.items() if ys}
+
+    def covers(chord: ScoreNote, height: float) -> bool:
+        """True if a voice of `chord` that can ring on stands at `height`, or is usually written there when its notehead was not located."""
+        found, live = heads_of(chord), [fret for fret in chord.frets if not fret.dead]
+        if not any(fret.dead for fret in chord.frets) and headed(chord, height):
+            return True
+        return any(abs(found.get(fret.string, levels.get(fret.string, np.inf) - fret.fret * _STEP) - height) <= (0.3 if fret.string in found else 0.4) for fret in live)
+
+    def heads_of(note: ScoreNote) -> dict[int, float]:
+        """Notehead height of each voice by string. With a notehead missed or voices not printed, every digit takes the one nearest to where its pitch is usually written."""
+        found = {} if any(fret.dead for fret in note.frets) else note.voice_heights()
+        if not found:
+            offers = ((abs(y - levels[fret.string] + fret.fret * _STEP), fret.string, y) for fret in note.frets if fret.string in levels and not fret.dead for y in note.head_ys)
+            for gap, string, y in sorted(offers):
+                if gap <= 0.5 and string not in found and y not in found.values():
+                    found[string] = y
+        return found
 
     previous: ScoreNote | None = None
     struck: ScoreNote | None = None  # Last note with frets, also across rests
@@ -360,8 +417,8 @@ def _link_ties(measures: list[ScoreMeasure]) -> None:
             if note.frets:
                 struck = note
             held: list[FretNote] = []
-            if previous is not None and not previous.grace and not skipped and 0 < len(note.frets) < note.heads:
-                # Voices held inside a chord are often omitted on TAB: only the newly struck digits are printed.
+            if previous is not None and not previous.grace and not skipped and note.frets and sum(not fret.dead for fret in note.frets) < note.heads:
+                # Voices held inside a chord are often omitted on TAB: only the newly struck digits are printed. An X head is rarely counted in `heads`.
                 held = ringing(previous, note)
             if held:
                 omission, at = note.omission(), note.frets[0]
@@ -372,7 +429,7 @@ def _link_ties(measures: list[ScoreMeasure]) -> None:
             if note.tie_from_previous:
                 same_height = (
                     previous is not None
-                    and (note.staff_y is None or previous.staff_y is None or abs(note.staff_y - previous.staff_y) < 0.3)
+                    and (note.staff_y is None or previous.staff_y is None or covers(previous, note.staff_y) or abs(note.staff_y - previous.staff_y) < 0.3)
                 )
                 if previous is None or (not note.frets and not same_height):
                     note.tie_from_previous = False
@@ -394,6 +451,8 @@ def _link_ties(measures: list[ScoreMeasure]) -> None:
                         heights = previous.voice_heights()
                         over = {string for string, y in heights.items() if arc_at(note, y) is False and not headed(note, y)}
                         kept = [fret for fret in previous.frets if fret.string not in over] or previous.frets
+                        # A dead stroke has nothing to ring on beside the voices that do.
+                        kept = [fret for fret in kept if not fret.dead] or kept
                         if len(kept) < note.heads:
                             measure.issues.append(note.omission())
                         note.frets = copies(kept, paren=True)
@@ -719,7 +778,8 @@ def _tie_arcs(images: list[np.ndarray], staff, notes: list[ScoreNote]) -> None:
     inks = [image < 128 for image in images] if chords else []
     rings = [(ink, cv2.dilate(ink.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0, _line_rows(ink.shape[0], list(staff.lines), spacing)) for ink in inks]
     for first, second in chords:
-        second.arcs = tuple((height, arc(first, second, height)) for height in first.head_ys)
+        extra = [y for y in second.head_ys if all(abs(y - height) >= 0.3 for height in first.head_ys)]
+        second.arcs = tuple((height, arc(first, second, height)) for height in (*first.head_ys, *extra))
         missed = [height for height in first.head_ys if all(abs(y - height) >= 0.3 for y in second.head_ys) and ring(second.x, height)]
         second.head_ys = tuple(sorted((*second.head_ys, *missed)))
 

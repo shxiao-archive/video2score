@@ -163,9 +163,9 @@ def read_staff_rhythm(
             top = int(max(0, reach[0]))  # Heads above the 5th ledger line still stick out
         events, stems = _read_window(image, staff, bars, top, bottom, thick)
         # The stem of a big chord reaches down even further: its outer beam is still cut off.
-        lower = int(min(image.shape[0], reach[1], bottom + 1.5 * spacing))
-        if lower > bottom and max((y1 for _x, _y0, y1 in stems), default=0) >= bottom - top - 1 - edge:
-            events, _stems_again = _read_window(image, staff, bars, top, lower, thick)
+        while (lower := int(min(image.shape[0], reach[1], bottom + 1.5 * spacing))) > bottom and max((y1 for _x, _y0, y1 in stems), default=0) >= bottom - top - 1 - edge:
+            bottom = lower
+            events, stems = _read_window(image, staff, bars, top, bottom, thick)
     return events
 
 
@@ -543,10 +543,12 @@ def _drop_beam_heads(
     def on_beam(cx: float, cy: float) -> bool:
         y0, y1 = max(0, int(cy - 0.5 * spacing)), int(cy + 0.5 * spacing) + 1
         for sign in (-1, 1):
-            columns = [int(round(cx + sign * step * spacing)) for step in np.linspace(1.0, 1.6, 4)]
-            columns = [c for c in columns if 0 <= c < ink.shape[1]]
-            if columns and sum(thick[y0:y1, c].any() for c in columns) >= len(columns):
-                return True
+            # A beam runs on without a gap, or well past one left by something light drawn over it; an accidental stands clear of the head and is soon over.
+            for reach in ((0.7, 1.6), (1.0, 3.0)):
+                ends = sorted(int(round(cx + sign * step * spacing)) for step in reach)
+                columns = [c for c in range(ends[0], ends[1] + 1) if 0 <= c < ink.shape[1]]
+                if columns and all(thick[y0:y1, c].any() for c in columns):
+                    return True
         return False
 
     drop: set[int] = set()
@@ -563,6 +565,8 @@ def _drop_beam_heads(
             continue
         for i in mine:
             hx, hy, _hollow = heads[i]
+            if any(_a_second(heads[i], heads[j], x, spacing) for j in mine):
+                continue  # The thick ink beside it is the other note of the second
             # On downward stems, a fractional secondary beam sits on the same side as the notehead near the primary beam: check its nearest stem end.
             end = min((y0, y1), key=lambda y: abs(y - hy))
             free = y0 + y1 - end
@@ -585,17 +589,20 @@ def _drop_beam_heads(
             if i in ends:
                 continue
             hx, hy, hollow = heads[i]
+            if any(_a_second(heads[i], heads[j], x, spacing) for j in mine):
+                continue
             # Preserve heads cleanly attached to an adjacent stem (e.g., when a preceding note's double-flag edge looks like a nearby stem).
             if any(0.3 * spacing <= abs(ox - hx) <= 0.9 * spacing and abs(hy - (oy1 if ox > hx else oy0)) <= 0.6 * spacing for ox, oy0, oy1 in stems if ox != x):
                 continue
-            if any((hx - x) * (heads[j][0] - x) < 0 and abs(hy - heads[j][1]) >= 1.0 * spacing for j in ends):
+            if any((hx - x) * (heads[j][0] - x) < 0 and abs(hy - heads[j][1]) >= 1.0 * spacing for j in ends) and not any((hx - x) * (heads[j][0] - x) > 0 for j in ends):
                 drop.add(i)
             elif not ends and not hollow and y1 - y0 <= 5.0 * spacing:
                 # No end heads yet (true head is an undetected X dead note): a mid-stem solid blob can only be a fractional beam.
                 drop.add(i)
         # When the true head is an undetected X, drop blobs near the beamed end if the opposite end matches an X-head.
         for end, other, side in ((y0, y1, -1), (y1, y0, 1)):
-            fake = [i for i in mine if i not in drop and abs(heads[i][1] - end) < abs(heads[i][1] - other)]
+            # Chord notes above an X keep a stem's length from the beam.
+            fake = [i for i in mine if i not in drop and abs(heads[i][1] - end) < min(abs(heads[i][1] - other), 2.0 * spacing)]
             if fake and _beam_from(thick, x, end, spacing):
                 if _x_shaped(ink, _line_rows(ink.shape[0], list(lines), spacing), x + side * 0.6 * spacing, other - side * 0.25 * spacing, spacing):
                     drop.update(fake)
@@ -657,6 +664,12 @@ def _head_event(
         beam_ink = solid if solid is not None else original
         free_end = y0 if stem_up else y1
         beams = _count_beams(beam_ink, x, free_end, stem_up, spacing, flags_ink=original, head_y=head_y)
+        if not beams and not hollow and lines:
+            # A dead voice's X at that end of the stem: the chord hangs the other way round.
+            side = 1 if stem_up else -1
+            if _x_shaped(original, _line_rows(original.shape[0], list(lines), spacing), x + side * 0.6 * spacing, free_end - side * 0.25 * spacing, spacing):
+                stem_up, free_end = not stem_up, y0 + y1 - free_end
+                beams = _count_beams(beam_ink, x, free_end, stem_up, spacing, flags_ink=original, head_y=head_y)
         if beams and not dots and stem_up and lines:
             # A standalone upward flag curves down-right, pushing an augmentation dot ~0.5 Sp further right.
             dots = _dot_past_flag(original if dot_ink is None else dot_ink, x, head_x, head_y, spacing, lines)
@@ -771,8 +784,40 @@ def link_added(image: np.ndarray, events: list[Event], added: list[Event], spaci
             first.beam_next = first.beam_next or None
 
 
+def _a_second(first: tuple[float, float], second: tuple[float, float], x: float, spacing: float) -> bool:
+    """Return True if two heads lie half a space apart on opposite sides of the stem at `x`: the two notes of a second."""
+    return (first[0] < x) != (second[0] < x) and 0.35 * spacing <= abs(first[1] - second[1]) <= 0.65 * spacing and abs(first[0] - second[0]) <= 1.5 * spacing
+
+
+def _displaced(events: list[Event], spacing: float) -> list[Event]:
+    """Chord heads moved to the far side of their stem because a neighbor a second away holds the normal side."""
+    aside = []
+    for event in events:
+        chord = [other for other in events if event.stem and other.stem == event.stem]
+        if any(_a_second((event.x, event.head_y), (other.x, other.head_y), event.stem[0], spacing) for other in chord):
+            _x, y0, y1 = event.stem
+            up = min(other.head_y for other in chord) - y0 > y1 - max(other.head_y for other in chord)
+            if (event.x > event.stem[0]) == up:
+                aside.append(event)
+    return aside
+
+
 def _merge_chords(events: list[Event], spacing: float) -> list[Event]:
-    """Merge noteheads sharing a stem (within 0.5 Sp horizontally) into a single chord Event."""
+    """Merge noteheads sharing a stem (within 0.5 Sp horizontally, or a second apart on either side of it) into a single chord Event."""
+    aside = _displaced(events, spacing)
+    merged = _merge_columns([event for event in events if not any(event is other for other in aside)], spacing)
+    for head in aside:
+        chord = next((event for event in merged if event.stem == head.stem), None)
+        if chord is None:
+            merged = sorted((*merged, head), key=lambda item: item.x)
+            continue
+        chord.head_ys = tuple(sorted((*(chord.head_ys or (chord.head_y,)), head.head_y)))
+        chord.heads += 1
+    return merged
+
+
+def _merge_columns(events: list[Event], spacing: float) -> list[Event]:
+    """Merge noteheads standing above one another on one stem."""
     merged: list[Event] = []
     for event in sorted(events, key=lambda item: item.x):
         if merged and abs(event.x - merged[-1].x) < 0.5 * spacing:
@@ -1766,7 +1811,7 @@ def whole_event(
     """
     spacing = staff.spacing
     top = int(max(0, staff.top - 4.0 * spacing))
-    bottom = int(min(image.shape[0], staff.bottom + 4.0 * spacing))
+    bottom = int(min(image.shape[0], staff.bottom + 5.5 * spacing))
     if limit is not None:
         top = max(top, int(limit[0]))
         bottom = min(bottom, int(limit[1]))
@@ -1784,8 +1829,8 @@ def whole_event(
     grown = cv2.dilate(ink.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
     line_rows = _line_rows(ink.shape[0], lines, spacing)
     best: tuple[float, float, float] | None = None
-    # Notehead centers sit on lines or spaces (0.5 Sp steps, covering 3 ledger lines above/below); TAB frets can offset horizontally by > 0.5 Sp.
-    for step in range(-7, 16):
+    # Notehead centers sit on lines or spaces (0.5 Sp steps, covering 3 ledger lines above and 4 below, as low as a detuned guitar goes); TAB frets can offset horizontally by > 0.5 Sp.
+    for step in range(-7, 18):
         cy = staff.top + 0.5 * step * spacing - top
         for dx in np.arange(-0.9, 0.91, 0.1):
             score = _ring_score(ink, grown, line_rows, x + dx * spacing, cy, spacing, black, floor=0.85)

@@ -7,6 +7,7 @@ Re-exported from `tab`.
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import Sequence
 import cv2
 import numpy as np
 from video2score.numbers import _fit_glyph
@@ -658,10 +659,12 @@ def palm_spans(image: np.ndarray, staff: TabStaff, bars: tuple[int, int], held: 
     boxes = sorted((int(x), int(y), int(w), int(h), index) for index, (x, y, w, h, _area) in enumerate(stats[1:], start=1))
     dashes = [box for box in boxes if box[3] <= 0.3 * spacing and 0.15 * spacing <= box[2] <= 0.7 * spacing and box[2] >= 1.3 * box[3]]
 
-    def line_from(start: float, top: float, bottom: float) -> tuple[float, bool] | None:
-        """Follow dashes from `start` on: returns `(right end, running up to the right barline)`; None for fewer than three."""
+    def line_from(start: float, top: float, bottom: float, stop: int = 0) -> tuple[float, bool] | None:
+        """Follow dashes from `start` on: returns `(right end, running up to the right barline)`; None for fewer than three. `stop`: the label's closing period, which is no dash."""
         end, middle, count = start, None, 0
-        for x, y, w, h, _index in dashes:
+        for x, y, w, h, index in dashes:
+            if index == stop:
+                continue
             centre = y + h / 2.0
             if x < end - 0.2 * spacing or not top <= centre <= bottom or (middle is not None and abs(centre - middle) > 0.12 * spacing):
                 continue
@@ -691,7 +694,7 @@ def palm_spans(image: np.ndarray, staff: TabStaff, bars: tuple[int, int], held: 
         dot = any(_period(box, x + w, y + h, spacing) for box in boxes)
         if not (0.75 if dot else 1.1) * h <= wide <= 1.7 * h or not _m_shaped(ink[y : y + h, start : int(right)] > 0):
             continue
-        line = line_from(right, y, y + h)
+        line = line_from(right, y, y + h, next((box[4] for box in boxes if _period(box, right, y + h, spacing)), 0))
         spans.append((bars[0] + x, bars[0] + (line[0] if line is not None else right)))
         runs_on = line is not None and line[1]
     return spans, runs_on
@@ -859,10 +862,30 @@ def _dot_pair(image: np.ndarray, lines: tuple[float, ...], spacing: float, x0: f
     )
 
 
-def bends(
-    image: np.ndarray, staff: TabStaff, bank: Bank, bars: tuple[int, int] | None = None, ceiling: float | None = None
-) -> list[tuple[float, float]]:
-    """Detect bend arrows above the TAB: returns `(tip_x, semitones)`.
+def _bend_tips(ink: np.ndarray, spacing: float, broad: float = 0.25) -> list[tuple[float, int]]:
+    """Find the `(x, y)` tips of solid triangular arrowheads, at least `broad` spacings wide, on top of a shaft (see `bends`) in a 0/1 ink map."""
+    count, labels, stats, _centroids = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    found = []
+    for index in range(1, count):
+        x, y, w, h = (int(value) for value in stats[index, :4])
+        if y == 0 or h < 1.0 * spacing:
+            continue
+        mask = labels[y : y + h, x : x + w] == index
+        head = mask[: max(3, int(round(0.5 * spacing)))]
+        widths = head.sum(axis=1)
+        if widths[0] > 3 or widths.max() < broad * spacing:
+            continue
+        # Solid triangle: widens past 2 px within the first 0.2 spacings (unlike long thin upward stems), with a single contiguous ink run per row above the widest row.
+        thin = int(np.argmax(widths > 2)) if (widths > 2).any() else len(widths)
+        widest = int(np.argmax(widths))
+        if thin > 0.2 * spacing + 1 or any(_runs(row) > 1 for row in head[: widest]):
+            continue
+        found.append((x + float(np.flatnonzero(mask[0]).mean()), y))
+    return found
+
+
+def _bend_arrows(image: np.ndarray, staff: TabStaff, bank: Bank, bars: tuple[int, int] | None, ceiling: float | None) -> list[tuple[float, int, float, bool]]:
+    """Detect bend arrows above the TAB: returns `(tip_x, tip_y, semitones, pale)`, `pale` for a broken head.
 
     `ceiling`: bottom y of the standard staff above (never search above it; when the standard staff
     sits close to the TAB in page view, a solid notehead on the bottom line tapers upward like an arrow).
@@ -881,31 +904,22 @@ def bends(
     ink = (image[y0:y1, x0:x1] < 128).astype(np.uint8)
     if ink.size == 0:  # Staff sits flush with the top edge or empty crop: connectedComponents throws on empty input.
         return []
-    count, labels, stats, _centroids = cv2.connectedComponentsWithStats(ink, connectivity=8)
-    boxes = [tuple(int(value) for value in stats[index, :4]) for index in range(1, count)]
-    found: list[tuple[float, float]] = []
-    for index in range(1, count):
-        x, y, w, h = boxes[index - 1]
-        if y == 0 or h < 1.0 * spacing:
-            continue
-        mask = labels[y : y + h, x : x + w] == index
-        head = mask[: max(3, int(round(0.5 * spacing)))]
-        widths = head.sum(axis=1)
-        if widths[0] > 3 or widths.max() < 0.25 * spacing:
-            continue
-        # Solid triangle: widens past 2 px within the first 0.2 spacings (unlike long thin upward stems), with a single contiguous ink run per row above the widest row.
-        thin = int(np.argmax(widths > 2)) if (widths > 2).any() else len(widths)
-        widest = int(np.argmax(widths))
-        if thin > 0.2 * spacing + 1 or any(_runs(row) > 1 for row in head[: widest]):
-            continue
-        tip_x = x0 + x + float(np.flatnonzero(mask[0]).mean())
-        tip_y = y
+    stats = cv2.connectedComponentsWithStats(ink, connectivity=8)[2]
+    boxes = [tuple(int(value) for value in row[:4]) for row in stats[1:]]
+    tips = _bend_tips(ink, spacing)
+    solid = len(tips)
+    # In large print a pale row parts the head from its shaft, and the line of a held or released bend runs on from the tip: bridge the one and take the thin flat line off
+    # (and with it the lowest corners of the triangle).
+    upright = cv2.morphologyEx(cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((3, 1), np.uint8)), cv2.MORPH_OPEN, np.ones((max(3, int(round(0.12 * spacing))), 1), np.uint8))
+    tips += [tip for tip in _bend_tips(upright, spacing, 0.2) if all(abs(tip[0] - other[0]) > 0.6 * spacing for other in tips)]
+    found: list[tuple[float, int, float, bool]] = []
+    for index, (tip_x, tip_y) in enumerate(tips):
         above = [
             box
             for box in boxes
             if 0.25 * spacing <= box[3] <= 0.8 * spacing
             and tip_y - 1.5 * spacing <= box[1] + box[3] <= tip_y
-            and abs(x0 + box[0] + box[2] / 2.0 - tip_x) <= 1.0 * spacing
+            and abs(box[0] + box[2] / 2.0 - tip_x) <= 1.0 * spacing
         ]
         # Every bend arrow carries an amount label (fraction or "full"); reject unlabeled arrows.
         if not above:
@@ -913,17 +927,131 @@ def bends(
         digits = [box for box in above if box[3] <= 0.55 * spacing]
         amount = 2.0
         if len(digits) >= 2:
-            # Numerator on upper-left, denominator on lower-right.
+            # Numerator on upper-left, denominator on lower-right: quarters and halves only (the letters of a small "full" stand on one line).
             digits.sort(key=lambda box: box[0])
             read = []
-            for bx, by, bw, bh in (digits[0], digits[-1]):
+            for (bx, by, bw, bh), allowed in ((digits[0], "13"), (digits[-1], "24")):
                 glyph = ink[by : by + bh, bx : bx + bw] > 0
-                label, _score, _second = classify(_fit_glyph(glyph), bank)
-                read.append(label)
-            if all(label is not None and label.isdigit() and label != "0" for label in read):
-                amount = 2.0 * int(read[0]) / int(read[1])
-        found.append((tip_x, amount))
+                label, score, _second = classify(_fit_glyph(glyph), tuple(item for item in bank if item[0] in allowed))
+                read.append((label, score))
+            (top, sure), (bottom, certain) = read
+            # Small italics read weakly, but seldom both at once.
+            if top and bottom and min(sure, certain) >= 0.5 and sure + certain >= 1.2 and digits[0][1] + digits[0][3] + 0.1 * spacing <= digits[-1][1] + digits[-1][3]:
+                amount = 2.0 * int(top) / int(bottom)
+        found.append((x0 + tip_x, y0 + tip_y, amount, index >= solid))
     return found
+
+
+def _trace(ink: np.ndarray, x: float, y: float, dx: float, dy: float, lines: Sequence[float], spacing: float) -> list[tuple[float, float, bool]]:
+    """Follow a thin curve that keeps turning one way, pixel by pixel from `(x, y)` in direction `(dx, dy)`, upright or level: returns its `(x, y, steep)` points.
+    String lines are crossed straight on, and the blank around a number that cuts a flat stretch too, if the curve goes on behind it.
+    The trace ends where the curve does, turns back, or runs into something broader."""
+    half, thick = max(3, int(round(0.2 * spacing))), max(3.0, 0.2 * spacing)
+    upright, bent, turned = dy > dx, 0.0, 0  # How far it has turned (0-1), and where that was
+    path: list[tuple[float, float, bool]] = []
+    pieces: list[list[int]] = []  # Of each stretch without a gap: first and last + 1 index in `path`, gap before it
+    lost, offsets, heading = 3, np.arange(-half, half + 1), [float(np.arctan2(dy, dx))]
+    bow = max(8, int(round(0.6 * spacing)))
+    while lost <= (0.6 * spacing if abs(dx) > abs(dy) else 0.8 * spacing if 0.1 < bent and upright else 3) and len(path) < 20 * spacing:
+        if lost and len(heading) > bow:
+            # Out of sight it goes on turning as before, until level.
+            angle = np.arctan2(dy, dx) + (heading[-1] - heading[-1 - bow]) / bow
+            dx, dy = (float(np.cos(angle)), float(np.sin(angle))) if not upright or angle < np.pi else (-1.0, 0.0)
+        x, y = x + dx, y + dy
+        columns, rows = np.round(x - dy * offsets).astype(int), np.round(y + dx * offsets).astype(int)
+        if rows.min() < 0 or rows.max() >= ink.shape[0] or columns.min() < 0 or columns.max() >= ink.shape[1]:
+            break
+        path.append((x, y, abs(dy) >= abs(dx)))
+        if min(abs(y - line) for line in lines) <= 2:
+            lost += abs(dx) > abs(dy)
+            continue  # Ink of the string line says nothing about the curve, which does not run along it for long either
+        edges = np.flatnonzero(np.diff(np.concatenate(([0], ink[rows, columns].astype(np.int8), [0]))))
+        runs = [((first + end - 1) / 2.0 - half, end - first) for first, end in zip(edges[::2], edges[1::2])]
+        shift, width = min(runs, key=lambda run: abs(run[0]), default=(0.0, 0))
+        # Nothing lies right above a level stretch; a stroke inside a number passes for one, but has more of the number over it.
+        first, last = max(0, int(y - 0.45 * spacing)), max(0, int(y - max(2.5, 0.12 * spacing)))
+        over = abs(dx) > 2 * abs(dy) and ink[first:last, int(round(x))].any() and not any(first - 2 <= line <= last + 2 for line in lines)
+        if not width or width > thick or abs(shift) > 0.5 * half + (lost <= 2) or over:
+            lost += 1
+            continue
+        if lost > 2:
+            pieces.append([len(path) - 1, 0, lost])
+        lost, pieces[-1][1] = 0, len(path)
+        x, y = x - dy * shift, y + dx * shift
+        path[-1] = (x, y, path[-1][2])
+        back = path[max(pieces[-1][0], len(path) - 1 - max(5, int(round(0.3 * spacing))))]
+        length = float(np.hypot(x - back[0], y - back[1]))
+        if length >= 2:
+            dx, dy = (x - back[0]) / length, (y - back[1]) / length
+        heading.append(float(np.arctan2(dy, dx)))
+        turn = 1.0 - dy if upright else dy
+        if turn >= bent:
+            bent, turned = turn, len(path)
+        elif turn < bent - 0.35 or upright and dx > 0.2:
+            pieces = [[first, min(end, turned), gap] for first, end, gap in pieces if first < turned]
+            break
+    # What follows a gap for a moment only is a stroke of the number.
+    while len(pieces) > 1 and pieces[-1][1] - pieces[-1][0] < (0.4 if pieces[-1][2] <= 0.35 * spacing else 0.7) * spacing:
+        pieces.pop()
+    return path[: pieces[-1][1]] if pieces else []
+
+
+def _paint_over(image: np.ndarray, rows: slice, columns: slice, across: bool) -> None:
+    """Lighten a patch to what lies beside it (`across`: left and right, otherwise above and below), in place; string lines running through stay."""
+    y0, y1, x0, x1 = max(0, rows.start), min(image.shape[0], rows.stop), max(0, columns.start), min(image.shape[1], columns.stop)
+    if y1 <= y0 or x1 <= x0:
+        return
+    if across:
+        beside = np.maximum(image[y0:y1, max(0, x0 - 1)], image[y0:y1, min(image.shape[1] - 1, x1)])[:, None]
+    else:
+        beside = np.maximum(image[max(0, y0 - 1), x0:x1], image[min(image.shape[0] - 1, y1), x0:x1])[None, :]
+    image[y0:y1, x0:x1] = np.maximum(image[y0:y1, x0:x1], beside)
+
+
+def lift_bends(
+    image: np.ndarray, staff: TabStaff, bank: Bank, bars: tuple[int, int], ceiling: float | None = None
+) -> tuple[np.ndarray, list[tuple[float, float, float, int]]]:
+    """Take the curves of the bend arrows (`_bend_arrows`) off the image, where they pass for slides, arcs, and digits: returns `(image, [(tip_x, semitones, foot_x, string)])`.
+    The foot is where the curve starts, beside or on top of the bent number, or at the left barline when it comes from the previous measure
+    (half a spacing left of the tip when the curve cannot be followed). `string` is the one it starts on, 0 when it comes straight down on a number."""
+    spacing = staff.spacing
+    arrows = _bend_arrows(image, staff, bank, bars, ceiling)
+    if not arrows:
+        return image, []
+    out = image.copy()
+    ink = image < 145
+    reach = max(2, int(round(0.16 * spacing)))
+    found = []
+    for tip_x, tip_y, amount, pale in arrows:
+        # Below the head the shaft is one thin run; the corners of the head may hang down beside it.
+        neck = tip_y + int(round(0.6 * spacing))
+        side = int(round(0.3 * spacing))
+        near = np.flatnonzero(ink[min(neck, len(ink) - 1), max(0, int(tip_x) - side) : int(tip_x) + side + 1])
+        if not near.size:
+            if pale:
+                continue
+            found.append((tip_x, amount, tip_x - 0.5 * spacing, 0))
+            continue
+        path = _trace(ink, max(0, int(tip_x) - side) + float(near.mean()), neck, 0.0, 1.0, staff.lines, spacing)
+        if pale and (not path or path[-1][1] < staff.top - 0.8 * spacing):
+            continue  # Lettering above the TAB (a bold "mf"): no shaft comes down from it
+        # A released bend runs on from the tip and comes down to a second arrowhead.
+        down = _trace(ink, tip_x + 0.3 * spacing, tip_y + 1, 1.0, 0.0, staff.lines, spacing)
+        released = down and down[-1][2] and down[-1][1] - tip_y >= 0.8 * spacing
+        for x, y, steep in path + (down if released else []):
+            row, column = int(round(y)), int(round(x))
+            if steep:
+                _paint_over(out, slice(row, row + 1), slice(column - reach, column + reach + 1), True)
+            else:
+                _paint_over(out, slice(row - reach, row + reach + 1), slice(column, column + 1), False)
+        # Each head, from its tip to its base: a number may stand right beside the one that points down.
+        for x, tip, step in [(tip_x, tip_y - 1, 1)] + ([(down[-1][0], int(down[-1][1] + 0.6 * spacing), -1)] if released else []):
+            for index in range(neck - tip_y + 1):
+                row, wide = tip + step * index, 1 + 0.28 * spacing * index / (neck - tip_y)
+                _paint_over(out, slice(row, row + 1), slice(int(round(x - wide)), int(round(x + wide)) + 1), True)
+        string = 1 + int(np.argmin([abs(path[-1][1] - line) for line in staff.lines])) if path and not path[-1][2] else 0
+        found.append((tip_x, amount, path[-1][0] if path else tip_x - 0.5 * spacing, string))
+    return out, found
 
 
 def hooked_bends(image: np.ndarray, staff: TabStaff, bank: Bank) -> list[tuple[float, float]]:

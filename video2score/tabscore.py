@@ -33,7 +33,6 @@ from video2score.tab import (
     adapted_tab_bank,
     bass_attacks,
     legato_letters,
-    bends,
     drop_ghost_slides,
     ending_bracket,
     fill_frets,
@@ -47,7 +46,7 @@ from video2score.tab import (
     vibratos,
     vote_frets,
 )
-from video2score.tab_marks import hooked_bends, loose_exits, palm_spans
+from video2score.tab_marks import hooked_bends, lift_bends, loose_exits, palm_spans
 from video2score.tabrhythm import Meter, multirest_digits, read_multirest, read_tab_rhythm, rest_digits_cut, time_signature
 from video2score.tidy import geometry, has_multirest, simile_mark
 
@@ -67,7 +66,7 @@ from video2score.tabscore_meter import (  # noqa: F401
 )
 from video2score.tabscore_link import (  # noqa: F401
     _clear_tied, _from_reserve, _link_across_bars, _link_arcs, _link_bends, _link_filled, _link_slides, _link_ties, _link_vibrato, _merge_slurs,
-    _PAIRS, _pair, _repair_pairs, _score_note, _slide_owners, _tie_arcs, _x_frets,
+    _PAIRS, _STEP, _pair, _repair_pairs, _score_note, _slide_owners, _tie_arcs, _x_frets,
 )
 from video2score.tabscore_xml import (  # noqa: F401
     _LEVELS, _articulations_xml, _attributes, _beams, _mark_xml, _note_xml, _ornaments_xml, _spell,
@@ -682,6 +681,12 @@ def _read_measure(
     number = record.get("number")
     if tab is None or not images:
         return [(1, ScoreMeasure(number, [], Fraction(1), 4, issues=["没有 TAB" if images else "小节图读不出"]))]
+    # Bend curves run through the strings and across numbers: read them first and take them off the frames.
+    ceiling = staff.bottom + 0.6 * staff.spacing if staff is not None else None
+    lifted = [lift_bends(frame, tab, bank, (bars[0], bars[-1]), ceiling) for frame in images + ([clean] if clean is not None and clean.shape == images[0].shape else [])]
+    images, clean = [frame for frame, _arrows in lifted[: len(images)]], lifted[-1][0] if len(lifted) > len(images) else clean
+    arrows = _vote_bends([found for _frame, found in lifted], tab.spacing)
+    bent = [(foot + 0.5 * tab.spacing, amount, tab.spacing, False, int(string)) for _tip, amount, foot, string in arrows]
     image = images[0]
     readings = [read_frets(frame, tab, bank, bars=bars) for frame in images]
     frets = vote_frets(readings, tab.spacing)
@@ -709,7 +714,6 @@ def _read_measure(
         trusted = len(frames) > len(images)
         waves = [vibratos(frame, tab, (bars[0], bars[-1])) for frame in frames]
         dots = [[(x, "staccato") for x in staccato_dots(frame, tab, (bars[0], bars[-1]))] for frame in frames]
-        arrows = _vote_bends([bends(frame, tab, bank, (bars[0], bars[-1])) for frame in frames], tab.spacing)
         hooks = _vote_bends([hooked_bends(frame, tab, bank) for frame in frames], tab.spacing)
         out: list[tuple[int, ScoreMeasure]] = []
         for votes, found in _distinct(results, lambda result: tuple((e.duration, e.rest, bool(e.notes)) for e in result.events)):
@@ -720,7 +724,7 @@ def _read_measure(
             total = sum((note.duration for note in notes), Fraction(0))
             measure = ScoreMeasure(number, notes, total, tab.strings, issues=list(found.issues))
             measure.signature, measure.new_meter = found.meter, found.signature_seen
-            measure.bends = [(x, amount, tab.spacing) for x, amount in arrows] + [(x, amount, tab.spacing, True) for x, amount in hooks]
+            measure.bends = bent + [(x, amount, tab.spacing, True) for x, amount in hooks]
             out.append((votes, measure))
         return out
     # Time signature at the start of the staff: bold digits are often misread as hollow whole noteheads; accept only when readable in >=50% of frames.
@@ -823,8 +827,6 @@ def _read_measure(
         event.heads = max(seen, key=lambda number: (seen[number], -number))
     waves = [vibratos(frame, tab, (bars[0], bars[-1])) for frame in frames]
     holds = [fermatas(frame, staff, (bars[0], bars[-1])) for frame in frames]
-    ceiling = staff.bottom + 0.6 * staff.spacing
-    arrows = _vote_bends([bends(frame, tab, bank, (bars[0], bars[-1]), ceiling) for frame in frames], tab.spacing)
     hooks = _vote_bends([hooked_bends(frame, tab, bank) for frame in frames], tab.spacing)
     out = []
     direct: dict[int, int] = {}  # Number of TAB onsets directly matched to a detected staff notehead per reading
@@ -837,11 +839,11 @@ def _read_measure(
         if start is not None:
             # Drop false rests misread from line-start clefs and key-signature accidentals.
             events = [event for event in events if event.x > start]
-        for tip, _amount in arrows:
+        for tip, *_rest in arrows:
             # Bends are notated on the staff as a small target notehead (often with an accidental) right of the bent note aligned with the TAB arrow; drop any "rests" read in that span.
-            bent = max((event.x for event in events if not event.rest and event.x < tip), default=None)
-            if bent is not None:
-                events = [event for event in events if not (event.rest and bent < event.x <= tip + 0.5 * staff.spacing)]
+            source = max((event.x for event in events if not event.rest and event.x < tip), default=None)
+            if source is not None:
+                events = [event for event in events if not (event.rest and source < event.x <= tip + 0.5 * staff.spacing)]
         notes, issues = _pair(
             events, groups, tab.spacing, staff, lambda x: _voted_stem(frames, staff, bars, x, limit) or whole_event(image, staff, x, reach) or dashed_stem_event(image, staff, bars, x, limit),
             [note for note in reserve if start is None or note.x > start],
@@ -859,7 +861,7 @@ def _read_measure(
         measure = ScoreMeasure(number, notes, total, tab.strings, issues=issues)
         measure.signature, measure.new_meter = meter, meter is not None
         measure.fifths = key[0] if key is not None else None
-        measure.bends = [(x, amount, tab.spacing) for x, amount in arrows] + [(x, amount, tab.spacing, True) for x, amount in hooks]
+        measure.bends = bent + [(x, amount, tab.spacing, True) for x, amount in hooks]
         direct[id(measure)] = sum(any(not event.rest and abs(event.x - group.x) <= 0.5 * tab.spacing for event in events) for group in groups)
         out.append((votes, measure))
     if thick and meter is not None and all(measure.meter != meter for _votes, measure in out):
@@ -984,10 +986,11 @@ def _tempo_changes(measures: list[ScoreMeasure], loaded: list[_LoadedMeasure], t
         measure.issues.append(f"这里印着速度 {value}，只写了开头的速度，请自己改")
 
 
-def _vote_bends(readings: list[list[tuple[float, float]]], spacing: float) -> list[tuple[float, float]]:
-    """Cluster bend arrows across frames by horizontal position: keep clusters seen in >50% of frames within 0.6 Sp and take the modal bend amount."""
-    pooled = sorted((x, amount) for frame in readings for x, amount in frame)
-    clusters: list[list[tuple[float, float]]] = []
+def _vote_bends(readings: list[list[tuple[float, ...]]], spacing: float) -> list[tuple[float, ...]]:
+    """Cluster bend arrows `(x, amount, ...)` across frames by horizontal position: keep clusters seen in >50% of frames within 0.6 Sp and take the modal bend amount
+    and the median of every other value."""
+    pooled = sorted(item for frame in readings for item in frame)
+    clusters: list[list[tuple[float, ...]]] = []
     for item in pooled:
         if clusters and item[0] - clusters[-1][-1][0] <= 0.6 * spacing:
             clusters[-1].append(item)
@@ -996,8 +999,8 @@ def _vote_bends(readings: list[list[tuple[float, float]]], spacing: float) -> li
     out = []
     for cluster in clusters:
         if len(cluster) * 2 > len(readings):
-            amounts = [amount for _x, amount in cluster]
-            out.append((float(np.median([x for x, _a in cluster])), max(amounts, key=amounts.count)))
+            xs, amounts, *others = zip(*cluster)
+            out.append((float(np.median(xs)), max(amounts, key=amounts.count), *(float(np.median(values)) for values in others)))
     return out
 
 

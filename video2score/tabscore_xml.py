@@ -290,8 +290,6 @@ def _note_xml(
         lines.append("      </note>")
         return lines
     number = 2 if tab else 1
-    # In a chord only partly tied over, note-level techniques belong to the newly struck voice (tuplet, fermata, and slap/pop stay on the first note: they apply to the beat).
-    lead = next((index for index, fret in enumerate(note.frets) if fret.string not in note.tied_in), 0)
     lines: list[str] = []
     for index, fret in enumerate(note.frets):
         ends = [end for end, strings in (("stop", note.tied_in), ("start", note.tied_out)) if fret.string in strings]
@@ -315,19 +313,18 @@ def _note_xml(
             + f"<staff>{staff}</staff>"
             + beam_xml
         )
-        first = index == 0
+        first = index == 0  # Tuplet, fermata, and slap/pop stay on the first note: they apply to the beat
+        marks = note.marks_on(fret.string)
         inner = tied
         if first:
             inner += tuplet
-        if index == lead:
-            inner += _mark_xml(note.marks, number)
-        technical = _technical_xml(note.marks, number) if index == lead else ""
+        inner += _mark_xml(marks, number)
+        technical = _technical_xml(marks, number)
         if tab:
             technical = f"<string>{fret.string}</string><fret>{fret.fret}</fret>" + technical
         if technical:
             inner += f"<technical>{technical}</technical>"
-        if index == lead:
-            inner += _ornaments_xml(note.marks, number) + _articulations_xml(note.marks)
+        inner += _ornaments_xml(marks, number) + _articulations_xml(marks)
         if first:
             if "fermata" in note.marks:
                 inner += '<fermata type="upright"/>'
@@ -337,7 +334,7 @@ def _note_xml(
                     inner += f'<?GP <root><bass-attack type="{attack}"/></root>?>'
         if inner:
             lines.append(f"        <notations>{inner}</notations>")
-        if index == lead and "vibrato-start" in note.marks:
+        if "vibrato-start" in marks:
             lines.append('        <?GP <root><vibrato type="Slight"/></root>?>')
         if fret.dead:
             lines.append("        <play><mute>straight</mute></play>")
@@ -347,21 +344,17 @@ def _note_xml(
     return lines
 
 
-def _mark_xml(marks: set[str], number: int = 1) -> str:
-    """Emit paired <slide> and <slur> start/stop elements between notes. Numbered 1 on the standard staff and 2 on TAB."""
-    out = ""
-    if "slide-stop" in marks:
-        out += f'<slide type="stop" number="{number}" line-type="solid"/>'
-    if "slide-start" in marks:
-        out += f'<slide type="start" number="{number}" line-type="solid"/>'
-    if "slur-stop" in marks:
-        out += f'<slur type="stop" number="{number}" placement="above"/>'
-    if "slur-start" in marks:
-        out += f'<slur type="start" number="{number}" placement="above"/>'
-    return out
+def _mark_xml(marks: dict[str, int], number: int = 1) -> str:
+    """Emit paired <slide> and <slur> start/stop elements between notes. Numbered 1, 3, 5... by voice on the standard staff and 2, 4, 6... on TAB."""
+    return "".join(
+        f'<{tag} type="{end}" number="{number + 2 * marks[f"{tag}-{end}"]}" {look}/>'
+        for tag, look in (("slide", 'line-type="solid"'), ("slur", 'placement="above"'))
+        for end in ("stop", "start")
+        if f"{tag}-{end}" in marks
+    )
 
 
-def _technical_xml(marks: set[str], number: int = 1) -> str:
+def _technical_xml(marks: dict[str, int], number: int = 1) -> str:
     """Emit hammer-on/pull-off (start with H/P label on the first note, stop on the second) and bends (in semitones; GP displays whole steps)."""
     out = ""
     for mark in sorted(marks):
@@ -369,14 +362,14 @@ def _technical_xml(marks: set[str], number: int = 1) -> str:
             out += f"<bend><bend-alter>{mark[5:]}</bend-alter></bend>"
     for kind, element in (("hammer", "hammer-on"), ("pull", "pull-off")):
         if f"{kind}-stop" in marks:
-            out += f'<{element} type="stop" number="{number}"/>'
+            out += f'<{element} type="stop" number="{number + 2 * marks[f"{kind}-stop"]}"/>'
     for kind, element, text in (("hammer", "hammer-on", "H"), ("pull", "pull-off", "P")):
         if kind in marks:
-            out += f'<{element} type="start" number="{number}">{text}</{element}>'
+            out += f'<{element} type="start" number="{number + 2 * marks[kind]}">{text}</{element}>'
     return out
 
 
-def _ornaments_xml(marks: set[str], number: int = 1) -> str:
+def _ornaments_xml(marks: dict[str, int], number: int = 1) -> str:
     """Emit vibrato wavy lines as GP exports them: start on the vibrato note, stop on the following note."""
     items = ""
     if "vibrato-stop" in marks:
@@ -386,7 +379,7 @@ def _ornaments_xml(marks: set[str], number: int = 1) -> str:
     return f"<ornaments>{items}</ornaments>" if items else ""
 
 
-def _articulations_xml(marks: set[str]) -> str:
+def _articulations_xml(marks: dict[str, int]) -> str:
     """Emit slide-ins, slide-outs, staccato, and accents inside <articulations> (GP recognizes scoop / plop / doit / falloff)."""
     items = [f"<{name}/>" for name in ("scoop", "plop", "doit", "falloff", "staccato", "accent") if name in marks]
     if "strong-accent" in marks:

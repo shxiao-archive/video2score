@@ -60,17 +60,24 @@ def content_start(measure: CleanMeasure, header: Header) -> int | None:
             patch = ink[:, x0 - left : x0 - left + width]
             unlined[x0 - left] = cv2.subtract(patch, _long_lines(patch, header.spacing))
     # Staff spacing and vertical position can differ by 1-2 px after rounding across systems, and crop heights may vary slightly: search +-2 px vertically, treating out-of-bounds rows as white.
+    # Page layouts vary the gap between staff and TAB from system to system: the clef and key on the staff alone settle it too, if they agree more closely.
+    staff_end = min(height, top + int(round(5.5 * header.spacing)))
     for down in range(-2, 3):
         y0 = offset + down
         rows = slice(max(0, -y0), min(height, measure.image.shape[0] - y0))
-        if rows.stop - rows.start < height - 4:
+        whole = rows.stop - rows.start >= height - 4
+        if not whole and rows.stop < staff_end:
             continue
         window = slice(y0 + rows.start, y0 + rows.stop)
         bars = _long_bars(ink[window], header.spacing)
         for x0, patch in unlined.items():
             patch = cv2.subtract(patch[window], bars[:, x0 : x0 + width]).astype(np.float32)
-            overlap = float((patch * template[rows]).sum())
-            if 2 * overlap / float(patch.sum() + template.sum() + 1e-6) >= 0.6:
+            overlap = patch * template[rows]
+            if whole and 2 * float(overlap.sum()) / float(patch.sum() + template.sum() + 1e-6) >= 0.6:
+                return measure.left_bar + width
+            upper = slice(0, staff_end - rows.start)
+            clef = float(patch[upper].sum() + template[rows][upper].sum())
+            if clef >= 40 and 2 * float(overlap[upper].sum()) / clef >= 0.75:
                 return measure.left_bar + width
     return None
 

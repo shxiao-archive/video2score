@@ -48,6 +48,8 @@ class ScoreNote:
     # Playing techniques: slide-start / slide-stop (between two notes), scoop (slide-in from below), plop (slide-in from above),
     # doit (slide-out upward), falloff (slide-out downward), hammer, pull, staccato.
     marks: set[str] = field(default_factory=set)
+    # Strings that slide and bend marks belong to; a mark not listed goes to the first newly struck voice.
+    voiced: dict[str, frozenset[int]] = field(default_factory=dict)
     # Grace note: zero rhythmic duration, written before the following principal note.
     grace: bool = False
     # Staff stem direction ("up" / "down", or None if unknown) and whether beamed to the next note (None if unknown).
@@ -64,6 +66,19 @@ class ScoreNote:
     altered: bool = False
     # Slash in place of the frets: the previous chord struck again (`_link_ties` copies its frets).
     strum: bool = False
+
+    def mark(self, name: str, string: int) -> None:
+        """Add a mark to the voice on `string`."""
+        self.marks.add(name)
+        self.voiced[name] = self.voiced.get(name, frozenset()) | {string}
+
+    def marks_on(self, string: int) -> dict[str, int]:
+        """Marks to write on the voice on `string`, each with the voice's place among those sharing it (lines running side by side need numbers of their own).
+        In a chord only partly tied over, marks of no particular voice belong to the newly struck one."""
+        lead = next((fret.string for fret in self.frets if fret.string not in self.tied_in), self.frets[0].string)
+        strings = {fret.string for fret in self.frets}
+        owners = {name: sorted(self.voiced.get(name, frozenset()) & strings or {lead}) for name in self.marks}
+        return {name: voices.index(string) for name, voices in owners.items() if string in voices}
 
     @property
     def tied_in(self) -> frozenset[int]:
@@ -111,7 +126,7 @@ class ScoreMeasure:
     new_meter: bool = False
     # Key signature fifths read at the start of the measure (sharps positive); None if absent or unreadable (inherits previous key).
     fifths: int | None = None
-    # Bend arrows in this cell: (x-coordinate, semitones, TAB staff space), plus True for an arrow hooked to its fret number (semitones 0 when no amount is printed). Ownership may refer to an earlier measure and is resolved by _link_bends.
+    # Bend arrows in this cell: (x-coordinate, semitones, TAB staff space), plus True for an arrow hooked to its fret number (semitones 0 when no amount is printed), plus the string the curve starts on (0 if unknown). Ownership may refer to an earlier measure and is resolved by _link_bends.
     bends: list = field(default_factory=list)
     # First appearance timestamp (seconds) and frame count in the video, used for tempo estimation.
     seconds: float | None = None

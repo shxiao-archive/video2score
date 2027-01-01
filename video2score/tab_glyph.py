@@ -274,8 +274,7 @@ def _glyphs(region: np.ndarray, lines: list[float], spacing: float, size: float 
     """Extract glyph-sized ink components near the string lines. `size` is the effective glyph height (`TabStaff.size`, floored at `spacing`)."""
     size = max(size, spacing)
     ink = (region >= 110).astype(np.uint8)
-    if size > spacing:
-        ink = _without_rings(ink, lines, size)
+    ink = _without_rings(ink, lines, size) if size > spacing else _without_ovals(ink, lines, spacing)
     # First erase stems and barlines: vertical lines longer than 1.1x glyph size (no single digit stroke is that tall).
     # Must happen before erasing string lines while stems are still unbroken across strings.
     tall = max(9, int(round(1.1 * size)))
@@ -294,6 +293,7 @@ def _glyphs(region: np.ndarray, lines: list[float], spacing: float, size: float 
         sides = cv2.dilate(through, np.ones((1, 3), np.uint8)) & thin
         return cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((tall, 1), np.uint8)) | through | sides
 
+    _part_brackets(ink, long_runs & band, lines, size)
     stems = erect()
     if _part_stacked(ink, stems, long_runs & band, lines, size, reach):
         stems = erect()
@@ -376,6 +376,41 @@ def _glyphs(region: np.ndarray, lines: list[float], spacing: float, size: float 
     return kept
 
 
+def _part_brackets(ink: np.ndarray, strings: np.ndarray, lines: list[float], size: float) -> None:
+    """Part the parentheses of a chord held on neighbouring strings, which touch end to end in large print and would go as a stem: blank `ink` in-place
+    midway between the strings. Every part must bulge to the same side, which no stem, rest or digit does."""
+    text = cv2.subtract(ink, strings)
+    # Without the flat strokes, which belong to tie arcs touching the parentheses.
+    text = cv2.subtract(text, cv2.morphologyEx(text, cv2.MORPH_OPEN, np.ones((1, int(round(0.3 * size)) + 1), np.uint8)))
+    count, labels, stats, _centroids = cv2.connectedComponentsWithStats(text, connectivity=8)
+    for index in range(1, count):
+        x, y, width, height, _area = (int(value) for value in stats[index])
+        if height <= 1.5 * size or not 0.15 * size <= width <= 0.6 * size:
+            continue
+        mask = labels[y : y + height, x : x + width] == index
+        columns = np.array([np.flatnonzero(row).mean() if row.any() else np.nan for row in mask])
+        aside = np.nan_to_num(np.abs(columns - np.nanmedian(columns)))
+        near = int(round(0.15 * size))
+        cuts = [
+            cut - near + int(aside[cut - near : cut + near + 1].argmax())  # The tips meet there
+            for upper, lower in zip(lines, lines[1:])
+            if 0.3 * size < (cut := int(round((upper + lower) / 2.0)) - y) < height - 0.3 * size
+        ]
+        sides = set()
+        for first, last in zip([0, *cuts], [*cuts, height - 1]):
+            part = columns[first : last + 1][~np.isnan(columns[first : last + 1])]
+            if part.size < 0.7 * size:
+                break
+            bulge = part[[0, -1]] - part[part.size // 3 : 2 * part.size // 3 + 1].mean()
+            if np.abs(bulge).min() < 0.08 * size or bulge[0] * bulge[1] < 0:
+                break
+            sides.add(bulge[0] > 0)
+        else:
+            if cuts and len(sides) == 1:
+                for cut in cuts:
+                    ink[y + cut, x : x + width][mask[cut]] = 0
+
+
 def _without_rings(ink: np.ndarray, lines: list[float], size: float) -> np.ndarray:
     """Erase thin circular rings around oversized digits (half/whole notes) on the raw ink image so the inner digit survives string erasure.
 
@@ -406,6 +441,51 @@ def _without_rings(ink: np.ndarray, lines: list[float], size: float) -> np.ndarr
             distance = np.hypot(ys - line, xs - column)
             result[np.abs(distance - radii[index]) <= max(2.5, 0.1 * size)] = 0
             cover[:, max(0, column - int(size)) : column + int(size)] = 0.0
+    return result
+
+
+def _without_ovals(ink: np.ndarray, lines: list[float], spacing: float) -> np.ndarray:
+    """Erase the upright ovals around the stacked digits of a chord held for a half or whole note (one digit alone: `_open_circle`).
+
+    Halfway between two strings no digit reaches, so an oval shows there as two thin strokes with a blank between them;
+    the ellipse through them that encloses the strings it spans must then be inked nearly all around."""
+    height, width = ink.shape
+    angles = np.linspace(0.0, 2.0 * np.pi, 90, endpoint=False)
+    near = cv2.dilate(ink, np.ones((3, 3), np.uint8)).astype(bool)
+    result = ink
+    for index, (upper, lower) in enumerate(zip(lines, lines[1:])):
+        middle = (upper + lower) / 2.0
+        row = ink[min(height - 1, int(round(middle)))]
+        edges = np.flatnonzero(np.diff(np.concatenate(([0], row.astype(np.int8), [0]))))
+        strokes = [(first, end) for first, end in zip(edges[::2], edges[1::2])]
+        for (x0, x1), (x2, x3) in zip(strokes, strokes[1:]):
+            half = (x3 - 1 - x0) / 2.0 - 0.5 * min(x1 - x0, x3 - x2) + 0.5
+            if max(x1 - x0, x3 - x2) > max(3, 0.25 * spacing) or not 0.45 * spacing <= half <= 1.1 * spacing:
+                continue
+            centre = (x0 + x3 - 1) / 2.0
+            best = (0.0, 0.0, 0.0, 0.0)
+            # The strokes may belong to any part of an oval over more than two strings; `first` is the one it starts on.
+            for first in range(index + 1):
+                for last in range(index + 1, len(lines)):
+                    cy = (lines[first] + lines[last]) / 2.0
+                    for extra in np.arange(0.6, 1.1, 0.05) * spacing:
+                        tall = (lines[last] - lines[first]) / 2.0 + extra
+                        wide = half / np.sqrt(1.0 - ((middle - cy) / tall) ** 2)
+                        ys, xs = np.round(cy + tall * np.sin(angles)).astype(int), np.round(centre + wide * np.cos(angles)).astype(int)
+                        inside = (ys >= 0) & (ys < height) & (xs >= 0) & (xs < width)
+                        cover = float((near[np.clip(ys, 0, height - 1), np.clip(xs, 0, width - 1)] & inside).mean())
+                        if cover > best[0]:
+                            best = (cover, cy, tall, wide)
+            cover, cy, tall, wide = best
+            if cover < 0.9:
+                continue
+            ys, xs = np.mgrid[0:height, 0:width]
+            dy, dx = (ys - cy) / tall, (xs - centre) / wide
+            radius = np.maximum(np.hypot(dy, dx), 1e-6)
+            slope = np.hypot(dy / tall, dx / wide) / radius  # How fast `radius` grows per pixel
+            if result is ink:
+                result = ink.copy()
+            result[np.abs(radius - 1.0) / np.maximum(slope, 1e-6) <= max(1.6, 0.1 * spacing)] = 0
     return result
 
 
@@ -712,6 +792,9 @@ def _rejoin(
                     continue
                 # A rhythm stem starting right below a whole digit and running out of the strip is not the digit's foot.
                 if not rows.any() and lower.y1 >= ink.shape[0] and lower.width <= 0.3 * spacing and _on_string(upper, centres, spacing) is not None:
+                    continue
+                # The end of a tie arc right under (or over) a complete parenthesis is not part of it.
+                if not rows.any() and any(piece.width <= 0.35 * piece.height and piece.height >= 0.95 * spacing and _on_string(piece, centres, spacing) is not None for piece in (upper, lower)):
                     continue
                 # Vertically stacked chord digits on adjacent strings (e.g. stacked 'X' or '10') are also only 2–3 rows apart, but each sits centered on its own string.
                 if not rows.any():

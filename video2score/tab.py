@@ -21,20 +21,20 @@ from video2score.ocr import _font_paths, fit_gray
 from video2score.tab_glyph import (  # noqa: F401
     _CLEAR_MARGIN, _EXTRA, _TWIN, MIN_MARGIN, MIN_SCORE, _Glyph, Bank, BendHook, FretNote, Onset, TabStaff,
     _chamfer_decide, _circle_digit, _claim, _cluster, _columns, _digit_scores, _distinct, _end_height, _glyph_region, _glyphs, _keep_brackets,
-    _large_digits, _longest_run, _on_string, _open_circle, _part_stacked, _ranked, _rejoin, _render, _shifted_corr,
-    _stem_link, _string_bands, _tab_bank_from_fonts, _through_line, _trim_line_stubs, _union, _unit_rows, _widen, _without_rings,
+    _large_digits, _longest_run, _on_string, _open_circle, _part_brackets, _part_stacked, _ranked, _rejoin, _render, _shifted_corr,
+    _stem_link, _string_bands, _tab_bank_from_fonts, _through_line, _trim_line_stubs, _union, _unit_rows, _widen, _without_ovals, _without_rings,
     adapted_tab_bank, bend_hooks, classify, tab_bank,
 )
 from video2score.tab_segment import (  # noqa: F401
     _MAX_SPLITS, _arc_side, _below_arc, _by_shape, _crop, _even_split, _join_slash, _largest_part, _looks_like_rest,
     _cut_digit, _footed, _hole_shapes, _in_symbol, _looks_like_x, _mend, _narrow, _paren_side, _read_glyph, _segment_note, _segments, _single_stroke,
-    _slash_direction, _slash_prefix, _split_count, _split_pair, _split_run, _split_slash, _thick_stroke, _top_bar,
+    _soft_edged, _slash_direction, _slash_prefix, _split_count, _split_pair, _split_run, _split_slash, _thick_stroke, _top_bar,
     _trim_sparse_edges, _without_tails, _x_beside,
 )
 from video2score.tab_marks import (  # noqa: F401
-    _arc_ends, _arcs, _attach_slashes, _attack_letter, _between_slide, _cut_arc, _deepest, _dot_pair, _exit_slide,
-    _flat_slash, _joined_sl, _legato_text, _lone_slash, _loose_exit, _m_shaped, _p_shaped, _period, _runs, _slung, _slung_ties, _stem_arcs, _waves, bass_attacks, bends, legato_letters,
-    drop_ghost_slides, ending_bracket, hooked_bends, loose_exits, mark_arcs, palm_spans, repeat_signs, staccato_dots, staff_attacks, vibratos,
+    _arc_ends, _arcs, _attach_slashes, _attack_letter, _bend_arrows, _bend_tips, _between_slide, _cut_arc, _deepest, _dot_pair, _exit_slide,
+    _flat_slash, _joined_sl, _legato_text, _lone_slash, _loose_exit, _m_shaped, _p_shaped, _paint_over, _period, _runs, _slung, _slung_ties, _stem_arcs,
+    _trace, _waves, bass_attacks, legato_letters, drop_ghost_slides, ending_bracket, hooked_bends, lift_bends, loose_exits, mark_arcs, palm_spans, repeat_signs, staccato_dots, staff_attacks, vibratos,
 )
 
 
@@ -115,7 +115,10 @@ def read_frets(
         # Note after a slash fell into the next group (slightly wider gap): if within 1.2 glyph widths of the slash, treat as a between-note slide.
         ordered = sorted(found, key=lambda note: note.x)
         for first, second in zip(ordered, ordered[1:]):
-            if first.slide and not first.slide_next and first.slide_x is not None and second.left - first.slide_x <= 1.2 * typical:
+            if second.paren and not first.dead and second.fret == first.fret:
+                # Held, not slid: the strokes in between are the two ends of a tie arc.
+                first.slide, first.slide_x, first.slide_next, first.legato, second.slide_in = None, None, False, False, None
+            elif first.slide and not first.slide_next and first.slide_x is not None and second.left - first.slide_x <= 1.2 * typical:
                 first.slide_next = True
             elif first.slide is None and second.slide_in is not None and second.left - first.right <= 2.0 * typical:
                 # The slash grouped with the following digit (slightly farther from the preceding digit): wedged between two adjacent notes, so it connects them.
@@ -196,8 +199,9 @@ def _read_group(
         if read and read[-1][0].x0 <= glyph.x0 and glyph.x1 <= read[-1][0].x1 and glyph is not read[-1][0]:
             continue
         # A narrow piece mostly overlapping a wider glyph in the same group is a detached stroke of that glyph (e.g. X, 0), not a slash or separate digit.
+        # A parenthesis with a tie arc hanging from it is taller than any digit and reaches under the digit before it.
         if any(
-            other is not glyph and other.width > glyph.width and min(glyph.x1, other.x1) - max(glyph.x0, other.x0) >= 0.6 * glyph.width
+            other is not glyph and other.width > glyph.width and not (typical and other.height > 1.5 * typical) and min(glyph.x1, other.x1) - max(glyph.x0, other.x0) >= 0.6 * glyph.width
             for other in group
         ):
             continue
@@ -209,8 +213,8 @@ def _read_group(
             read.append((glyph, slash, 0.0, np.zeros((20, 12), np.float32)))
             continue
         label, score, canvas = _read_glyph(glyph, region, bank)
-        # Two bold digits touching: wider than one digit is tall, but no taller.
-        pair = _split_pair(glyph, region, bank, typical) if typical and label is None and glyph.width >= typical and 0.85 * typical <= glyph.height <= 1.2 * typical else None
+        # Two digits touching: wider than one digit is tall, but no taller. Together they may pass for a letter ("13" for 'B').
+        pair = _split_pair(glyph, region, bank, typical) if typical and not (label or "").isdigit() and label not in ("x", "X") and glyph.width >= typical and 0.85 * typical <= glyph.height <= 1.2 * typical else None
         if pair is not None:
             read.extend(pair)
             continue
@@ -341,14 +345,16 @@ def _read_group(
             # When a measure only contains a single "(5)", `typical` comes from the parentheses; match the paired parenthesis height above adjacent digits.
             pair = bool(brackets and digits) and glyph.height >= max(0.9 * max(brackets), 1.15 * max(digits))
             tall_one = label == "1" and (glyph.height >= 1.15 * typical or pair)
-            if label not in ("(", ")") and not tall_one:
+            # Parentheses stacked in a chord lose their tips where they touch, and run on over the next string like a symbol.
+            clipped = label in (None, "rest") and bool(digits) and 0.95 * typical <= glyph.height and glyph.width <= 0.45 * glyph.height
+            if label not in ("(", ")") and not tall_one and not clipped:
                 continue
             after = read[index + 1][1] if index + 1 < len(read) else None
             before = read[index - 1][1] if index else None
             # A tall '1' can only be a parenthesis when next to a digit, parenthesis, or unreadable blob (parenthesized digits are often very faint).
             neighbours = [read[other][1] for other in (index - 1, index + 1) if 0 <= other < len(read)]
             beside = any(item is None or item.isdigit() or item in ("(", ")") for item in neighbours)
-            side = _paren_side(glyph, typical) if label != "1" or beside else None
+            side = _paren_side(glyph, typical, 0.06 if clipped else 0.1) if label != "1" or beside else None
             if side is not None:
                 read[index] = (glyph, side, score, canvas)
             elif label != "1" and len(read) == 1 and glyph.height <= 1.1 * typical and not _in_symbol(glyph, region, typical):
@@ -395,19 +401,22 @@ def _read_group(
             note.slide, note.slide_x = slides[index]
             note.legato = note.slide_x in joined
         note.arc = next((arcs[id(item[0])] for item in segment if id(item[0]) in arcs), None)
-        digits = [item[0] for item in segment if item[1] is not None and item[1].isdigit()]
+        digits = [item[:2] for item in segment if item[1] is not None and item[1].isdigit()]
         # Exclude parenthesized tied notes (parentheses inflate height) and 1–2 px slivers (barline/string fragments).
         # True grace-note digits scale down proportionally (aspect ratio >= 1.4, or >= 1.15 with width < 0.6*typical for bold '4');
         # ordinary digits clipped by a string line or playhead lose height without narrowing.
+        # Soft edges add a row: a slightly taller digit still counts when it is clearly narrow ('1' always is).
         note.small = bool(
             typical
             and digits
             and not note.paren
             and all(
-                glyph.height < 0.8 * typical and glyph.width >= max(3, int(0.2 * typical)) and (glyph.height >= 1.3 * glyph.width or 1.15 * glyph.width <= glyph.height and glyph.width < 0.6 * typical)
-                for glyph in digits
+                glyph.height < (0.85 if label != "1" and glyph.width < 0.6 * typical else 0.8) * typical
+                and glyph.width >= max(3, int(0.2 * typical))
+                and (glyph.height >= 1.3 * glyph.width or 1.15 * glyph.width <= glyph.height and glyph.width < 0.6 * typical)
+                for glyph, label in digits
             )
-        ) or any(glyph is grace for glyph in digits for grace in graces)
+        ) or any(glyph is grace for glyph, _label in digits for grace in graces)
         if not notes:
             note.slide_in = leading
         notes.append(note)
@@ -419,17 +428,19 @@ def _read_group(
 def onsets(notes: list[FretNote], spacing: float) -> list[Onset]:
     """Group notes within half a staff space horizontally on distinct strings into simultaneous chord onsets."""
     groups: list[Onset] = []
-    for note in sorted(notes, key=lambda item: item.x):
+    # A grace digit squeezed against its main digit stands hardly left of the chord it leads into.
+    graces = {id(note) for note in notes if note.small and any(not item.small and item.string == note.string and 0 < item.x - note.x <= spacing for item in notes)}
+    for note in sorted(notes, key=lambda item: (id(item) not in graces, item.x)):
         if groups:
             last = groups[-1]
-            if abs(note.x - last.x) <= 0.5 * spacing and all(item.string != note.string for item in last.notes):
+            if abs(note.x - last.x) <= 0.5 * spacing and all(item.string != note.string for item in last.notes) and (id(note) in graces) == (id(last.notes[0]) in graces):
                 last.notes.append(note)
                 last.x = float(np.mean([item.x for item in last.notes]))
                 continue
         groups.append(Onset(x=note.x, notes=[note]))
     for group in groups:
         group.notes.sort(key=lambda item: item.string)
-    return groups
+    return sorted(groups, key=lambda group: group.x)
 
 
 def vote_frets(readings: list[list[FretNote]], spacing: float) -> list[FretNote]:

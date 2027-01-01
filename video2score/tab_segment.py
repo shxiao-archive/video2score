@@ -124,11 +124,11 @@ def _segments(
     return segments, slides, leading
 
 
-def _paren_side(glyph: _Glyph, typical: float) -> str | None:
+def _paren_side(glyph: _Glyph, typical: float, least: float = 0.1) -> str | None:
     """Determine parenthesis orientation from curvature: middle band shifted left of top/bottom mean -> "(", right -> ")".
 
     Uses curvature rather than offset from top so slanted straight strokes (italic '1') are rejected;
-    returns None if deflection is <0.1 glyph heights or any band is empty.
+    returns None if deflection is under `least` glyph heights or any band is empty.
     """
     height = glyph.mask.shape[0]
     band = max(1, height // 5)
@@ -139,7 +139,7 @@ def _paren_side(glyph: _Glyph, typical: float) -> str | None:
             return None
         centers.append(float(columns.mean()))
     bend = centers[1] - 0.5 * (centers[0] + centers[2])
-    if abs(bend) < 0.1 * typical:
+    if abs(bend) < least * typical:
         return None
     return "(" if bend < 0 else ")"
 
@@ -236,14 +236,14 @@ def _split_slash(glyph: _Glyph, region: np.ndarray, bank: Bank, tall: float = 0.
 
 
 def _split_pair(glyph: _Glyph, region: np.ndarray, bank: Bank, typical: float) -> list[tuple[_Glyph, str | None, float, np.ndarray]] | None:
-    """Part the two digits of a fret number whose bold strokes touch ("12"): cut where both sides read best, as full-height digits (score >= 0.75) of a fret from 10 to 24."""
+    """Part two digits whose strokes touch, those of a fret number ("12") or a grace note's and the next one's ("68"): cut where both sides read best, as digits about full height (score >= 0.75)."""
     best = None
     for cut in range(int(0.35 * glyph.width), int(0.65 * glyph.width) + 1):
         halves = _crop(glyph, 0, cut), _crop(glyph, cut, glyph.width)
         if any(half is None or half.height < 0.85 * typical for half in halves):
             continue
         read = [(half, *_read_glyph(half, region, bank)) for half in halves]
-        if not all((label or "").isdigit() for _half, label, _score, _canvas in read) or not 10 <= int(read[0][1] + read[1][1]) <= 24:
+        if not all((label or "").isdigit() for _half, label, _score, _canvas in read) or read[0][1] == "0":
             continue
         score = min(read[0][2], read[1][2])
         if score >= (best[0] if best else 0.75):
@@ -543,8 +543,29 @@ def _read_glyph(glyph: _Glyph, region: np.ndarray, bank: Bank) -> tuple[str | No
             label3, score3, margin3 = classify(canvas3, bank, narrow=_narrow(part))
             if label3 is not None and label3.isdigit() and score3 >= 0.85 and margin3 >= MIN_MARGIN:
                 return label3, score3, canvas3
+        soft = _soft_edged(glyph, region)
+        canvas4 = fit_gray(np.where(soft.mask, region[soft.y0 : soft.y1, soft.x0 : soft.x1], 0))
+        if _looks_like_x(soft):
+            return "X", 0.6, canvas4
+        label4, score4, margin4 = classify(canvas4, bank)
+        # '1' and '7' are left out: a slash or stem comes close to them.
+        if score4 >= 0.8 and margin4 >= 0.1 and label4 in tuple("02345689"):
+            return label4, score4, canvas4
         return None, score, canvas
     return label, score, canvas
+
+
+def _soft_edged(glyph: _Glyph, region: np.ndarray) -> _Glyph:
+    """The glyph with the faint rims of its strokes: thin soft print loses whole columns and the tips of an 'X' to the ink threshold, and looks as narrow as a '1'."""
+    y0, x0 = max(0, glyph.y0 - 1), max(0, glyph.x0 - 1)
+    faint = (region[y0 : glyph.y1 + 1, x0 : glyph.x1 + 1] >= 55).astype(np.uint8)
+    _count, parts = cv2.connectedComponents(faint, connectivity=8)
+    held = np.unique(parts[glyph.y0 - y0 : glyph.y1 - y0, glyph.x0 - x0 : glyph.x1 - x0][glyph.mask.astype(bool)])
+    mask = np.isin(parts, held[held > 0])
+    rows, columns = np.flatnonzero(mask.any(axis=1)), np.flatnonzero(mask.any(axis=0))
+    top, left = int(rows[0]), int(columns[0])
+    bottom, right = int(rows[-1]) + 1, int(columns[-1]) + 1
+    return _Glyph(x0 + left, y0 + top, x0 + right, y0 + bottom, mask[top:bottom, left:right], glyph.string)
 
 
 def _trim_sparse_edges(glyph: _Glyph) -> _Glyph | None:

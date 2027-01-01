@@ -91,10 +91,10 @@ def read_tab_rhythm(
         groups = [group for group in groups if not signature[0] - 0.3 * spacing <= group.x <= signature[1] + 0.3 * spacing]
     stems = _stems(ink, staff, bars)
     # Quarter rests (vertical zigzags spanning 3 strings) get split by string erasure into fragments misread as '1' or '11';
-    # detect them first without fret masking and discard overlapping false digits.
+    # detect them first without fret masking and discard overlapping false digits. Other digits are real: numbers stacked in a chord look like a zigzag too.
     for rest in _rests(ink, staff, bars, [], stems, signature):
         if rest.duration == Fraction(1, 4):
-            groups = [group for group in groups if abs(group.x - rest.x) > 0.6 * spacing]
+            groups = [group for group in groups if abs(group.x - rest.x) > 0.6 * spacing or any(not set(str(note.fret)) <= {"1", "7"} for note in group.notes)]
     horizontal = cv2.morphologyEx(
         ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(5, int(round(0.5 * spacing))), 1))
     )
@@ -121,6 +121,8 @@ def read_tab_rhythm(
             issues.append(f"x={stem.x} 有符干、TAB 数字没读到")
         events.append(Event(x=float(stem.x), duration=duration, dots=dots, beams=beams, notes=notes, strum=strum))
     for group in remaining:
+        if group.x <= bars[0] + 1.2 * spacing:
+            continue  # Letters of the TAB clef
         if not stems:
             # Unstemmed onset: whole note.
             events.append(Event(x=group.x, duration=Fraction(1, 1), notes=list(group.notes)))
@@ -153,7 +155,8 @@ def _stems(ink: np.ndarray, staff: TabStaff, bars: tuple[int, int]) -> list[_Ste
         candidates.append(_Stem(centre, y, y + height))
     if not candidates:
         return []
-    baseline = float(np.median([stem.bottom for stem in candidates]))
+    # Most stems end there; the free tip of a flag may count as one more, but ends higher.
+    baseline = max((stem.bottom for stem in candidates), key=lambda bottom: (sum(abs(stem.bottom - bottom) <= 0.45 * spacing for stem in candidates), bottom))
     stems = [stem for stem in candidates if abs(stem.bottom - baseline) <= 0.45 * spacing]
     # Flags can leave a short vertical stub close to the stem; keep only the taller of very close pairs.
     stems.sort(key=lambda stem: stem.x)
@@ -206,8 +209,9 @@ def _count_flags(ink: np.ndarray, horizontal: np.ndarray, stem: _Stem, spacing: 
     column = max(3, int(round(0.3 * spacing))) + 1
     if column >= window.shape[1]:
         return 0
-    runs = [length for length in _runs(attached[:, column]) if length >= 2]
-    return min(len(runs), 3)
+    # The broad foot of one large flag has rows as wide as a beam, taken off above: they part no flags.
+    edges = np.flatnonzero(np.diff(np.concatenate(([0], ink[y0:y1, x0 + column].astype(np.int8), [0]))))
+    return min(sum(int(attached[first:end, column].sum()) >= 2 for first, end in zip(edges[::2], edges[1::2])), 3)
 
 
 def _slashed(ink: np.ndarray, staff: TabStaff, stem: _Stem) -> bool:
@@ -339,7 +343,7 @@ def _rests(
             # Eighth rest is ~1.1 spacings tall; sixteenth rest is 1.4–1.8 (stem slightly clipped by string lines).
             duration = BASE[1] if height < 1.35 * spacing else BASE[2]
             # A sixteenth rest ends in its thin stem, a smaller quarter rest in a hook.
-            tail = [np.flatnonzero(row) for row in mask[int(0.7 * height) :] if row.any()]
+            tail = [np.flatnonzero(row) for y, row in enumerate(mask) if y >= int(0.7 * height) and row.any() and not band[top + y, 0]]  # Stubs of string lines aside
             if duration == BASE[2] and fill >= 0.28 and max((float(np.ptp(columns)) + 1 for columns in tail), default=0.0) >= 0.35 * spacing:
                 duration = Fraction(1, 4)
         if duration is not None:
@@ -583,6 +587,9 @@ def _signature_span(bold: np.ndarray, staff, y0: int, middle: float, size: int, 
         )
         # The denominator fills the lower half down to the bottom staff line; an eighth note right after the barline (flag above, notehead below) falls short.
         reaches = max(item[3] for item in lower) >= staff.lines[-1] - y0 - 0.5 * spacing
+        # On six strings the digits are no larger and stand in the middle; the numbers of a chord spread wider.
+        if len(staff.lines) >= 6 and not reaches:
+            reaches = all(1.2 * spacing <= abs(edge - middle) <= 1.7 * spacing for edge in (min(item[1] for item in upper), max(item[3] for item in lower)))
         # Numerator and denominator align vertically; an eighth note's flag sits >0.5 spacings right of its notehead.
         centre = [(min(item[0] for item in half) + max(item[2] for item in half)) / 2.0 for half in (upper, lower)]
         aligned = abs(centre[0] - centre[1]) <= 0.35 * spacing
@@ -806,9 +813,8 @@ def _apply_tuplets(ink: np.ndarray, events: list[Event], baseline: int, bars: tu
     if y1 <= y0:
         return
     region = ink[y0:y1]
-    thin = cv2.morphologyEx(
-        region, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(5, int(round(0.8 * spacing))), 1))
-    )
+    long = max(5, int(round(0.8 * spacing)))
+    thin = cv2.morphologyEx(region, cv2.MORPH_OPEN, np.ones((1, max(5, int(round(0.35 * spacing)))), np.uint8))
     count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(thin, connectivity=8)
     segments = sorted(
         (int(x), int(y), int(x + w))
@@ -824,12 +830,20 @@ def _apply_tuplets(ink: np.ndarray, events: list[Event], baseline: int, bars: tu
             gap = bx0 - ax1
             if used[j] or abs(by - ay) > 2 or not 0.4 * spacing <= gap <= 2.5 * spacing:
                 continue
+            if min(ax1 - ax0, bx1 - bx0) < long and not all(_ticked(region, x, ay, spacing) for x in (ax0, bx1 - 1)):
+                continue
             number = _tuplet_number(region, ax1, bx0, ay, spacing)
             if number is None:
                 continue
             used[i] = used[j] = True
             _scale(events, ax0 - 0.4 * spacing, bx1 + 0.4 * spacing, number)
             break
+
+
+def _ticked(region: np.ndarray, x: int, y: int, spacing: float) -> bool:
+    """True if a bracket line ending at `x` turns up (or down) there: the stubs left beside the numeral of a narrow bracket are no longer than a stroke of it."""
+    reach = max(3, int(round(0.2 * spacing)))
+    return any(0 <= first and bool(region[first : first + reach, max(0, x - 1) : x + 2].any(axis=1).all()) for first in (y - reach, y + 1) if first + reach <= len(region))
 
 
 def _tuplet_number(region: np.ndarray, x0: int, x1: int, y: int, spacing: float) -> int | None:
