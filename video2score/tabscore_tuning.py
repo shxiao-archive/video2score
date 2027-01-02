@@ -191,21 +191,51 @@ def tuning_from_heads(measures: list[ScoreMeasure], marks: Marks) -> tuple[int, 
 
     votes: list[Counter] = [Counter() for _ in range(strings)]
     heads: list[tuple[int, int, int, int, bool]] = []  # (string, semitone offset, written notehead pitch, key fifths, accidental in force)
+    chord_votes: list[Counter] = [Counter() for _ in range(strings)]
+    chord_heads: list[tuple[int, int, int, int, bool]] = []
     for measure, fifths in zip(measures, _measure_keys(measures, marks.key)):
         signed: list[float] = []  # Notehead heights with an accidental, which stays in force to the end of the measure
         for note in measure.notes:
             if note.altered and note.staff_y is not None:
                 signed.append(note.staff_y)
-            # Single notes only: chord noteheads cannot be unambiguously paired to strings; skip ties, grace notes, and dead notes.
-            if note.rest or note.grace or note.tie_from_previous or note.staff_y is None or len(note.frets) != 1:
+            if note.rest or note.grace or note.tie_from_previous:
                 continue
-            fret = note.frets[0]
-            if fret.dead or fret.paren or not 1 <= fret.string <= strings:
-                continue
-            written = _written_from_head(note.staff_y, fifths, bass)
-            off = written - 12 - fret.fret - standard[fret.string - 1]
-            votes[fret.string - 1][off] += 1
-            heads.append((fret.string, off, written, fifths, any(abs(note.staff_y - y) < 0.3 for y in signed)))
+            if note.staff_y is not None and len(note.frets) == 1 and note.heads <= 1:
+                fret = note.frets[0]
+                if fret.dead or fret.paren or not 1 <= fret.string <= strings:
+                    continue
+                written = _written_from_head(note.staff_y, fifths, bass)
+                off = written - 12 - fret.fret - standard[fret.string - 1]
+                votes[fret.string - 1][off] += 1
+                heads.append((fret.string, off, written, fifths, any(abs(note.staff_y - y) < 0.3 for y in signed)))
+            elif note.head_ys and (len(note.frets) > 1 or note.heads > 1):
+                # Fingerstyle / chordal scores may lack enough single notes on outer strings:
+                # the lowest string at low frets (<=4, strictly below the next open string even in Drop tuning) pairs with the lowest notehead,
+                # and string 1 pairs with the highest notehead when all live voices are present and string 1 is strictly highest.
+                live = [item for item in note.frets if not item.dead and not item.paren and 1 <= item.string <= strings]
+                if not live:
+                    continue
+                low_frets = [item for item in live if item.string == strings]
+                if len(low_frets) == 1 and low_frets[0].fret <= 4:
+                    low_y = max(note.head_ys)
+                    written = _written_from_head(low_y, fifths, bass)
+                    off = written - 12 - low_frets[0].fret - standard[strings - 1]
+                    chord_votes[strings - 1][off] += 1
+                    chord_heads.append((strings, off, written, fifths, any(abs(low_y - y) < 0.3 for y in signed)))
+                top_frets = [item for item in live if item.string == 1]
+                if len(top_frets) == 1 and len(note.head_ys) == len(live) and all(
+                    standard[0] + top_frets[0].fret > standard[other.string - 1] + other.fret for other in live if other is not top_frets[0]
+                ):
+                    hi_y = min(note.head_ys)
+                    written = _written_from_head(hi_y, fifths, bass)
+                    off = written - 12 - top_frets[0].fret - standard[0]
+                    chord_votes[0][off] += 1
+                    chord_heads.append((1, off, written, fifths, any(abs(hi_y - y) < 0.3 for y in signed)))
+    # Fall back to unambiguous chord endpoints only on strings with too few single-note samples.
+    for index in range(strings):
+        if sum(votes[index].values()) < _TUNE_SAMPLES and chord_votes[index]:
+            votes[index] += chord_votes[index]
+            heads.extend(item for item in chord_heads if item[0] == index + 1)
     seen: dict[int, int] = {}
     for string, counter in enumerate(votes, start=1):
         ranked = counter.most_common(2) + [(0, 0)] * 2
@@ -219,11 +249,45 @@ def tuning_from_heads(measures: list[ScoreMeasure], marks: Marks) -> tuple[int, 
             return None
         shift = upper.pop()
         if not -2 <= shift <= 0 or lowest not in (None, shift, shift - 2):
-            return None
-        low = shift if lowest is None else lowest
+            shift = low = None
+        else:
+            low = shift if lowest is None else lowest
     elif lowest is not None and -4 <= lowest <= 0:
         shift, low = (lowest, lowest) if lowest >= -1 else (lowest + 2, lowest)
     else:
+        shift = low = None
+    if shift is None:
+        # When sharps are all written as accidentals (key=0), a string's votes split roughly evenly between its true offset `s` (naturals)
+        # and `s - 1` (sharpened notes, whose pitch+1 is non-diatonic): pair `{s, s-1}` per string when the `s-1` bin shows <=5% diatonic pitch+1.
+        paired: dict[int, int] = {}
+        for string, counter in enumerate(votes, start=1):
+            if sum(counter.values()) < _TUNE_SAMPLES:
+                continue
+            best_s = max(range(-4, 1), key=lambda s: counter[s] + counter[s - 1])
+            pair_n = counter[best_s] + counter[best_s - 1]
+            other_n = sum(v for k, v in counter.items() if k not in (best_s, best_s - 1))
+            sharp_bin = [
+                natural(written + 1, fifths)
+                for st, off, written, fifths, _sign in heads
+                if st == string and off == best_s - 1
+            ]
+            if (
+                counter[best_s] > 0
+                and counter[best_s - 1] > 0
+                and pair_n >= _TUNE_SAMPLES
+                and pair_n - other_n > 2 * (pair_n + other_n) ** 0.5
+                and len(sharp_bin) >= 5
+                and sum(sharp_bin) <= 0.05 * len(sharp_bin)
+            ):
+                paired[string] = best_s
+        p_low = paired.pop(strings, None)
+        if paired and len(set(paired.values())) == 1:
+            p_shift = next(iter(paired.values()))
+            if -2 <= p_shift <= 0 and p_low in (None, p_shift, p_shift - 2):
+                return tuple(pitch + p_shift for pitch in standard[:-1]) + (standard[-1] + (p_shift if p_low is None else p_low),)
+        elif p_low is not None and -4 <= p_low <= 0:
+            p_shift = p_low if p_low >= -1 else p_low + 2
+            return tuple(pitch + p_shift for pitch in standard[:-1]) + (standard[-1] + p_low,)
         return None
     if shift < 0 and raised_by_accidentals():
         shift, low = shift + 1, low + 1

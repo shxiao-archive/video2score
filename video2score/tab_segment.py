@@ -229,9 +229,18 @@ def _split_slash(glyph: _Glyph, region: np.ndarray, bank: Bank, tall: float = 0.
             if label is None or not label.isdigit() or score < (0.85 if tall else 0.7):
                 continue
             if best is None or score > best[0]:
-                slash_item = (slash_part, direction, 0.0, np.zeros((20, 12), np.float32))
+                # A tail whose ink sits overwhelmingly (>=80%) in the top or bottom quarter of the digit is an adjacent-string arc tail, not a slide slash.
+                ys = np.nonzero(slash_part.mask)[0] + slash_part.y0
+                edge_tail = bool(ys.size) and (
+                    float(np.percentile(ys, 80)) <= digit_part.y0 + 0.25 * digit_part.height
+                    or float(np.percentile(ys, 20)) >= digit_part.y1 - 0.25 * digit_part.height
+                )
                 digit_item = (digit_part, label, score, canvas)
-                best = (score, [slash_item, digit_item] if slash_first else [digit_item, slash_item])
+                if edge_tail:
+                    best = (score, [digit_item])
+                else:
+                    slash_item = (slash_part, direction, 0.0, np.zeros((20, 12), np.float32))
+                    best = (score, [slash_item, digit_item] if slash_first else [digit_item, slash_item])
     return best[1] if best else None
 
 
@@ -523,6 +532,9 @@ def _read_glyph(glyph: _Glyph, region: np.ndarray, bank: Bank) -> tuple[str | No
     patch = np.where(glyph.mask, region[glyph.y0 : glyph.y1, glyph.x0 : glyph.x1], 0)
     canvas = fit_gray(patch)
     label, score, margin = classify(canvas, bank, narrow=_narrow(glyph))
+    if label in ("/", "\\") and glyph.width < 0.4 * glyph.height and _paren_side(glyph, glyph.height, least=0.05) is not None:
+        # Narrow curved strokes (<0.4x height with C-shaped bend) are parted parentheses, not straight slide slashes.
+        label, score, margin = classify(canvas, tuple(item for item in bank if item[0] not in ("/", "\\")), narrow=_narrow(glyph))
     if glyph.stray and label in ("/", "\\"):
         return None, score, canvas
     if score < 0.9 and (label in ("0", "5", "6", "8", "9", "B") or label is None) and not _narrow(glyph):
@@ -541,6 +553,8 @@ def _read_glyph(glyph: _Glyph, region: np.ndarray, bank: Bank) -> tuple[str | No
             patch2 = np.where(trimmed.mask, region[trimmed.y0 : trimmed.y1, trimmed.x0 : trimmed.x1], 0)
             canvas2 = fit_gray(patch2)
             label2, score2, margin2 = classify(canvas2, bank, narrow=_narrow(trimmed))
+            if label2 in ("/", "\\") and trimmed.width < 0.4 * trimmed.height and _paren_side(trimmed, trimmed.height, least=0.05) is not None:
+                label2 = None
             if label2 is not None and score2 >= MIN_SCORE and margin2 >= MIN_MARGIN and score2 > score:
                 return label2, score2, canvas2
     if label is None or score < MIN_SCORE or margin < MIN_MARGIN:

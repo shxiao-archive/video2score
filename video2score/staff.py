@@ -458,7 +458,50 @@ def strum_arrow(ink: np.ndarray, top: float, bottom: float, spacing: float, x: i
     left[-far:] *= np.cumprod(solid[-far:])
     head = (left >= np.median(left[shaft]) + 2) & (right >= np.median(right[shaft]) + 2) & (left + right <= spacing)
     ends = (slice(0, far - near), slice(len(window) - far - int(round(0.7 * spacing)) - 1, len(window) - far - near - 1), slice(len(window) - far + near, None))
-    return any(int(head[rows].sum()) >= 2 for rows in ends)
+    if any(int(head[rows].sum()) >= 2 for rows in ends):
+        return True
+    # Wavy vertical arpeggio arrow: a single contiguous narrow shaft whose left edge, right edge, AND center ALL oscillate
+    # periodically by >=1.2 px across >=6 half-cycles, whereas real barlines (single, double, hollow-thick, one-sided noisy,
+    # or bicubic-flared symmetrically at string crossings) keep their center or at least one edge straight.
+    rad = max(3, int(round(0.35 * spacing)))
+    bx0, bx1 = max(0, x - rad), min(ink.shape[1], x + rad + 1)
+    max_w = max(4, int(round(0.30 * spacing)))
+    rows_ok: list[int] = []
+    lefts: list[float] = []
+    rights: list[float] = []
+    centers: list[float] = []
+    for row in range(max(0, y0), min(ink.shape[0], y1 + 1)):
+        cols = np.flatnonzero(ink[row, bx0:bx1] > 0)
+        if not cols.size or int(cols[-1] - cols[0] + 1) > max_w or np.any(np.diff(cols) > 1):
+            continue
+        rows_ok.append(row)
+        left_x, right_x = float(cols[0] + bx0), float(cols[-1] + bx0)
+        lefts.append(left_x)
+        rights.append(right_x)
+        centers.append(0.5 * (left_x + right_x))
+    if len(rows_ok) < max(12, int(0.4 * (y1 - y0))):
+        return False
+    step = max(2, int(round(0.15 * spacing)))
+
+    def _oscillates(values: list[float]) -> bool:
+        arr = np.array(values)
+        med = float(np.median(arr))
+        if float(np.percentile(arr, 95) - np.percentile(arr, 5)) < 1.2:
+            return False
+        state = flips = 0
+        last_row = -999
+        for row, value in zip(rows_ok, values):
+            if value >= med + 0.35 and state <= 0 and row - last_row >= step:
+                if state < 0:
+                    flips += 1
+                state, last_row = 1, row
+            elif value <= med - 0.35 and state >= 0 and row - last_row >= step:
+                if state > 0:
+                    flips += 1
+                state, last_row = -1, row
+        return flips >= 6
+
+    return _oscillates(centers) and _oscillates(lefts) and _oscillates(rights)
 
 
 def _beside_outline(ink: np.ndarray, staves: list[Staff], x: int) -> int:

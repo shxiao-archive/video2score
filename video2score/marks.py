@@ -291,6 +291,31 @@ def read_tempo(image: np.ndarray, staff_top: float, spacing: float, bars: tuple[
             return None
         pieces.append(mask[rows[0] : rows[-1] + 1, columns[0] : columns[-1] + 1])
     text = _digit_text(pieces)
+    value = int(text) if text is not None else 0
+    if 20 <= value <= 400:
+        return value
+    # Bold or tight tempo digits (such as "00" in "100") can touch by 1-2 px: only when unsplit reading fails,
+    # split wide blobs at their thinnest middle column and retry.
+    split_pieces = []
+    for piece in pieces:
+        h, w = piece.shape
+        if w >= 1.15 * h:
+            lo, hi = max(1, int(0.3 * w)), min(w - 1, int(0.7 * w))
+            col_ink = piece[:, lo:hi].sum(axis=0)
+            cut = lo + int(np.argmin(col_ink))
+            if col_ink[cut - lo] <= 0.35 * h:
+                halves_ok = []
+                for part in (piece[:, :cut], piece[:, cut + 1 :]):
+                    rs, cs = np.flatnonzero(part.any(axis=1)), np.flatnonzero(part.any(axis=0))
+                    if rs.size and cs.size and rs[-1] + 1 - rs[0] >= 0.8 * (bottom - top):
+                        halves_ok.append(part[rs[0] : rs[-1] + 1, cs[0] : cs[-1] + 1])
+                if len(halves_ok) == 2:
+                    split_pieces.extend(halves_ok)
+                    continue
+        split_pieces.append(piece)
+    if len(split_pieces) == len(pieces):
+        return None
+    text = _digit_text(split_pieces)
     if text is None:
         return None
     value = int(text)
@@ -357,14 +382,41 @@ def read_repeat_times(left: np.ndarray, right: np.ndarray, tops: tuple[float, fl
     while end + 1 < len(row) and row[end + 1][0] - row[end][1] < spacing:
         end += 1
     row = row[start : end + 1]
-    cross = row[-1]
-    if len(row) < 2 or cross[3] > 0.8 * tallest[3] or not 0.6 * cross[3] <= cross[1] - cross[0] <= 1.5 * cross[3]:
-        return None
     digits = []
-    for x, x_end, _bottom, _height, parts in row[:-1]:
-        mask = np.isin(labels[:, x:x_end], parts)
-        rows = np.flatnonzero(mask.any(axis=1))
-        digits.append(mask[rows[0] : rows[-1] + 1])
+    if len(row) == 1:
+        # Bold or tight repeat counts ("6x") can touch at one pixel across the stitch seam: split off a shorter, square trailing 'x'.
+        x0, x1, bot, tall, parts = row[0]
+        mask = np.isin(labels[max(0, bot - tall) : bot, x0:x1], parts)
+        h, w = mask.shape
+        if w >= 1.1 * h:
+            best = None
+            for cut in range(max(1, int(0.35 * w)), min(w - 1, int(0.75 * w))):
+                seam_ink = int(mask[:, cut].sum())
+                if seam_ink > 0.35 * h:
+                    continue
+                left_m, right_m = mask[:, :cut], mask[:, cut + 1 :]
+                lr, lc = np.flatnonzero(left_m.any(axis=1)), np.flatnonzero(left_m.any(axis=0))
+                rr, rc = np.flatnonzero(right_m.any(axis=1)), np.flatnonzero(right_m.any(axis=0))
+                if not (lr.size and lc.size and rr.size and rc.size):
+                    continue
+                lh, rh, rw = int(lr[-1] + 1 - lr[0]), int(rr[-1] + 1 - rr[0]), int(rc[-1] + 1 - rc[0])
+                if lh >= 0.85 * h and rh <= 0.8 * h and 0.6 * rh <= rw <= 1.5 * rh and abs(int(rr[-1]) - int(lr[-1])) <= max(1, int(round(0.15 * spacing))):
+                    score = (seam_ink, abs(rw - rh))
+                    if best is None or score < best[0]:
+                        best = (score, left_m[lr[0] : lr[-1] + 1, lc[0] : lc[-1] + 1])
+            if best is None:
+                return None
+            digits = [best[1]]
+        else:
+            return None
+    else:
+        cross = row[-1]
+        if cross[3] > 0.8 * tallest[3] or not 0.6 * cross[3] <= cross[1] - cross[0] <= 1.5 * cross[3]:
+            return None
+        for x, x_end, _bottom, _height, parts in row[:-1]:
+            mask = np.isin(labels[:, x:x_end], parts)
+            rows = np.flatnonzero(mask.any(axis=1))
+            digits.append(mask[rows[0] : rows[-1] + 1])
     text = _digit_text(digits)
     times = int(text) if text is not None and 2 <= int(text) <= 99 else 0
     return times, times > 0 and abs(row[0][0] - (reach - _OVERLAP)) > 1

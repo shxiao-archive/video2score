@@ -803,7 +803,29 @@ def repeat_signs(image: np.ndarray, staves: list[tuple[tuple[float, ...], float]
     for index, (lines, spacing) in enumerate(staves):
         left = left and _dot_pair(image, lines, spacing, bars[0], bars[0] + 2.5 * spacing, index > 0)
         right = right and _dot_pair(image, lines, spacing, bars[-1] - 2.5 * spacing, bars[-1] + 1, index > 0)
+    if len(staves) == 1:
+        # On TAB-only scores there is no paired standard staff to confirm dots: require a thick+thin double vertical barline.
+        lines, spacing = staves[0]
+        left = left and _double_bar(image, lines, spacing, bars[0], 1)
+        right = right and _double_bar(image, lines, spacing, bars[-1], -1)
     return left, right
+
+
+def _double_bar(image: np.ndarray, lines: tuple[float, ...], spacing: float, bar: int, side: int) -> bool:
+    """True if at least two distinct full-height vertical barline runs sit within 1.2 spacings inward of `bar`."""
+    height, width = image.shape[:2]
+    top, bottom = max(0, int(lines[0])), min(height, int(lines[-1]) + 1)
+    if bottom <= top:
+        return False
+    reach = int(round(1.2 * spacing))
+    margin = max(4, int(round(0.4 * spacing)))
+    x0 = max(0, bar - margin) if side > 0 else max(0, bar - reach)
+    x1 = min(width, bar + reach) if side > 0 else min(width, bar + margin + 1)
+    if x1 <= x0:
+        return False
+    full = (image[top:bottom, x0:x1] < 128).mean(axis=0) >= 0.85
+    runs = int(np.count_nonzero(np.diff(np.concatenate(([0], full.astype(np.int8), [0]))) == 1))
+    return runs >= 2
 
 
 def ending_bracket(image: np.ndarray, top: float, spacing: float, bars: tuple[int, ...]) -> bool:
@@ -838,6 +860,8 @@ def _dot_pair(image: np.ndarray, lines: tuple[float, ...], spacing: float, x0: f
     if ink.size == 0:
         return False
     whole = ink.copy()
+    # Erase full-height vertical barlines first so repeat dots touching the thin barline detach into isolated blobs.
+    ink[:, whole.mean(axis=0) >= 0.85] = 0
     for y in lines:  # Erase staff lines so dots sitting in spaces become isolated components.
         row = int(round(y)) - top
         ink[max(0, row - 1) : row + 2] = 0
@@ -938,6 +962,20 @@ def _bend_arrows(image: np.ndarray, staff: TabStaff, bank: Bank, bars: tuple[int
             # Small italics read weakly, but seldom both at once.
             if top and bottom and min(sure, certain) >= 0.5 and sure + certain >= 1.2 and digits[0][1] + digits[0][3] + 0.1 * spacing <= digits[-1][1] + digits[-1][3]:
                 amount = 2.0 * int(top) / int(bottom)
+                # Mixed-number bend ("1 1/2" = 3 semitones): a taller whole-step digit ("1" or "2") stands immediately left of the fraction numerator.
+                whole_bank = tuple(item for item in bank if item[0] in "12")
+                left_tall = [
+                    box
+                    for box in above
+                    if box[3] >= 1.2 * digits[0][3]
+                    and 0 <= digits[0][0] - (box[0] + box[2]) <= 0.8 * spacing
+                    and abs((box[1] + box[3]) - (digits[-1][1] + digits[-1][3])) <= 0.35 * spacing
+                ]
+                if left_tall and whole_bank:
+                    wx, wy, ww, wh = max(left_tall, key=lambda box: box[0])
+                    w_label, w_score, _w_second = classify(_fit_glyph(ink[wy : wy + wh, wx : wx + ww] > 0), whole_bank)
+                    if w_label and w_score >= 0.5:
+                        amount += 2.0 * int(w_label)
         found.append((x0 + tip_x, y0 + tip_y, amount, index >= solid))
     return found
 

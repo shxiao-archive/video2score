@@ -764,6 +764,12 @@ def _read_measure(
             head = start if start is not None else _header_end_of(record, image) or 0  # Clef letters on the TAB can read as frets
             if any(head < group.x < span[0] for group in groups):
                 return None, None
+        # A chord of >=3 TAB frets directly beneath the candidate cannot be a time signature (stacked hollow whole notes mimic two digits).
+        if span is not None and any(
+            span[0] - 0.5 * staff.spacing <= group.x <= span[1] + 0.5 * staff.spacing and len(group.notes) >= 3
+            for group in groups
+        ):
+            return None, None
         return best, span
 
     meter, span = signature(110)

@@ -32,7 +32,7 @@ from video2score.tab_segment import (  # noqa: F401
     _trim_sparse_edges, _without_tails, _x_beside,
 )
 from video2score.tab_marks import (  # noqa: F401
-    _arc_ends, _arcs, _attach_slashes, _attack_letter, _bend_arrows, _bend_tips, _between_slide, _cut_arc, _deepest, _dot_pair, _exit_slide,
+    _arc_ends, _arcs, _attach_slashes, _attack_letter, _bend_arrows, _bend_tips, _between_slide, _cut_arc, _deepest, _dot_pair, _double_bar, _exit_slide,
     _flat_slash, _ink_run, _joined_sl, _legato_text, _lone_slash, _loose_exit, _m_shaped, _number_at, _p_shaped, _paint_over, _period, _runs, _slung, _slung_ties, _stem_arcs,
     _trace, _waves, bass_attacks, legato_letters, drop_ghost_slides, ending_bracket, hooked_bends, lift_bends, loose_exits, mark_arcs, palm_spans, repeat_signs, staccato_dots, staff_attacks, vibratos,
 )
@@ -313,7 +313,7 @@ def _read_group(
                 read.append(prefix)
                 read.append((glyph, None, score, canvas))
                 continue
-        body = _without_tails(glyph, typical) if label is None and typical and glyph.width > 0.9 * typical else None
+        body = _without_tails(glyph, typical) if label is None and typical and glyph.width >= 0.85 * typical else None
         if body is not None and body.height >= 0.85 * typical:
             body_label, body_score, body_canvas = _read_glyph(body, region, bank)
             if body_label is not None and body_label.isdigit() and body_score >= 0.7:
