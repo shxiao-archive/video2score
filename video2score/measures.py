@@ -536,17 +536,37 @@ def _short_last_row(crop: np.ndarray, gray: np.ndarray, color: np.ndarray, last:
     """Detect an underfilled final system below `last` in page view (only 1-2 measures at song end), requiring matching
     staff structure, spacing, and left margin. Lowering the threshold page-wide would let beams mimic lines and disrupt full systems."""
     top = int(last.bottom + last.spacing)
-    if gray.shape[0] - top < last.bottom - last.top:
+    if gray.shape[0] - top < 0.5 * (last.bottom - last.top):
         return []
-    found = find_systems(crop[top:], _SHORT_ROW_COVER, gray[top:], color[top:])
-    return [
+    found = [
         replace(system, staves=tuple(replace(staff, lines=tuple(y + top for y in staff.lines)) for staff in system.staves))
-        for system in found
+        for system in find_systems(crop[top:], _SHORT_ROW_COVER, gray[top:], color[top:])
+    ]
+    return [
+        system
+        for system in (_finish_tab(system, last, gray.shape[0]) for system in found)
         if len(system.bars) >= 2
         and abs(system.left - last.left) <= last.spacing
         and [staff.count for staff in system.staves] == [staff.count for staff in last.staves]
         and all(abs(a.spacing - b.spacing) <= 0.1 * b.spacing for a, b in zip(system.staves, last.staves))
     ]
+
+
+def _finish_tab(system: System, model: System, height: int) -> System:
+    """Complete the TAB of an underfilled final system that runs off the bottom of the page after four lines or more: nothing scrolls it into view,
+    so what shows is all there will ever be. The missing lines are laid outside the frame at the spacing of the visible ones."""
+    *upper, tab = system.staves
+    missing = model.staves[-1].count - tab.count
+    if (
+        not upper
+        or len(system.staves) != len(model.staves)
+        or not 0 < missing <= model.staves[-1].count - 4
+        or tab.bottom + tab.spacing < height - 0.3 * tab.spacing
+        or system.right - system.left > 0.5 * (model.right - model.left)
+    ):
+        return system
+    lines = tab.lines + tuple(tab.bottom + step * tab.spacing for step in range(1, missing + 1))
+    return replace(system, staves=(*upper, replace(tab, lines=lines)))
 
 
 def _uncollected_page_rows(
@@ -621,8 +641,12 @@ def _band_edges(gray: np.ndarray, system: System, upper: float, lower: float) ->
             upper = float(y + 1)
             break
     if system.kind == "tab":
-        # Beams under a TAB-only score may span most of the width: a real edge stays different beyond their thickness.
-        edge = level_steps(gray[r0:r1, left:right], int(round(1.5 * spacing)))
+        # Beams under a TAB-only score may span most of the width: below them the paper comes back, below a real edge it does not.
+        reach = int(round(1.5 * spacing))
+        edge = level_steps(gray[r0:r1, left:right], reach)
+        paper = np.median(gray[int(system.bottom + 0.3 * spacing) : int(system.bottom + 1.2 * spacing), left:right], axis=0)
+        other = (np.abs(gray[r0:r1, left:right] - paper) > 6).mean(axis=1) >= 0.5
+        edge &= [other[index + 1 : index + 1 + reach].mean() >= 0.9 for index in range(len(edge))]
     start = int(round(system.bottom + 1.2 * spacing))
     stop = min(int(lower), rows)
     for y in range(max(start, 0), stop):
@@ -839,7 +863,7 @@ def _system_measures(
             layout=system.layout,
             lines=tuple(line - top for line in lines),
             darkness=np.zeros((1, 1), np.uint8),
-            cut=right == system.edge or system.clipped,
+            cut=right == system.edge or system.clipped or system.bottom > len(darkness),
             clipped=system.clipped,
         )
         ox, oy = measure.origin
@@ -1636,8 +1660,8 @@ def _row_span(left: Measure, right: Measure) -> tuple[int, int] | None:
     first = max(left.sig_rows[0], right.sig_rows[0])
     last = min(left.sig_rows[1], right.sig_rows[1], height)
     needed = int(round(_SIGNATURE_SPACING * 3.0))
-    # Clipped systems (`Measure.clipped`) expose only the upper standard staff: compare once visible through the 4th line.
-    clipped = any(getattr(item, "clipped", False) for item in (left, right))
+    # Systems running off the bottom of the frame may expose only the upper standard staff: compare once visible through the 4th line.
+    clipped = any(getattr(item, "cut", False) and item.valid[1] < PAD_ABOVE * item.spacing + item.lines[-1] for item in (left, right))
     if first > needed or last < (2 * needed if clipped else height - needed):
         return None
     return first, last

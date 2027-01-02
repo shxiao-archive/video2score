@@ -245,6 +245,8 @@ def _split_pair(glyph: _Glyph, region: np.ndarray, bank: Bank, typical: float) -
         read = [(half, *_read_glyph(half, region, bank)) for half in halves]
         if not all((label or "").isdigit() for _half, label, _score, _canvas in read) or read[0][1] == "0":
             continue
+        if read[0][1] == read[1][1] == "1" and glyph.mask[glyph.height // 2, cut - 1 : cut + 1].all():
+            continue  # The bar of an 'H'; bold ones touch higher up
         score = min(read[0][2], read[1][2])
         if score >= (best[0] if best else 0.75):
             best = (score, read)
@@ -252,9 +254,9 @@ def _split_pair(glyph: _Glyph, region: np.ndarray, bank: Bank, typical: float) -
 
 
 def _cut_digit(glyph: _Glyph, region: np.ndarray, bank: Bank, typical: float) -> tuple[_Glyph, str, float, np.ndarray] | None:
-    """Isolate a digit fused with a fragmented slide-slash stub (too broken by string lines to look like a single stroke).
+    """Isolate a digit fused with fragmented slide-slash stubs (too broken by string lines to look like a single stroke).
 
-    Sweeps plausible digit widths (0.5–0.8 glyph heights) from either side, requiring a short thin stub
+    Sweeps plausible digit widths (0.5–0.8 glyph heights) across the blob, requiring a short thin stub on either or both sides
     (<0.5 glyph height) and a full-height digit scoring >=0.78 with >=0.05 margin, constrained by hole count
     (a 1 px mis-cut makes '6' look like '5'). Does not emit the slash here; `_between_slide` / `_exit_slide`
     detect the slash once the digit edge is clean.
@@ -263,13 +265,12 @@ def _cut_digit(glyph: _Glyph, region: np.ndarray, bank: Bank, typical: float) ->
 
     best = None
     for width in range(int(round(0.5 * typical)), min(int(round(0.8 * typical)), glyph.width - 1) + 1):
-        for digit, rest in (
-            (_crop(glyph, 0, width), _crop(glyph, width, glyph.width)),
-            (_crop(glyph, glyph.width - width, glyph.width), _crop(glyph, 0, glyph.width - width)),
-        ):
-            if digit is None or rest is None or not 0.85 * typical <= digit.height <= 1.15 * typical:
+        for start in range(glyph.width - width + 1):
+            digit = _crop(glyph, start, start + width)
+            rests = [rest for rest in (_crop(glyph, 0, start), _crop(glyph, start + width, glyph.width)) if rest is not None]
+            if digit is None or not rests or not 0.85 * typical <= digit.height <= 1.15 * typical:
                 continue
-            if rest.height > 0.5 * typical or int(rest.mask.sum(axis=0).max()) > 0.35 * typical:
+            if any(rest.height > 0.5 * typical or int(rest.mask.sum(axis=0).max()) > 0.35 * typical for rest in rests):
                 continue
             canvas = fit_gray(np.where(digit.mask, region[digit.y0 : digit.y1, digit.x0 : digit.x1], 0))
             allowed = _HOLES.get(_holes(digit.mask), "0123456789")
@@ -485,18 +486,20 @@ def _slash_direction(glyph: _Glyph) -> str | None:
 
 
 def _hole_shapes(mask: np.ndarray) -> list[tuple[float, float]]:
-    """`(height, center y)` of every enclosed hole, as fractions of the glyph height."""
+    """`(height, center y)` of every enclosed hole but pinholes, as fractions of the glyph height."""
     height = mask.shape[0]
     count, labels, stats, centroids = cv2.connectedComponentsWithStats(np.pad(~mask, 1, constant_values=True).astype(np.uint8), connectivity=4)
-    return [(stats[index, cv2.CC_STAT_HEIGHT] / height, centroids[index][1] / (height + 1)) for index in range(1, count) if index != labels[0, 0]]
+    return [(stats[index, cv2.CC_STAT_HEIGHT] / height, centroids[index][1] / (height + 1)) for index in range(1, count) if index != labels[0, 0] and stats[index, cv2.CC_STAT_HEIGHT] > max(1, 0.1 * height)]
 
 
 def _by_shape(mask: np.ndarray, scores: dict[str, float]) -> str | None:
-    """Resolve close top-two ties (<0.12 margin) among {0, 9}, {0, 6}, or {5, 6} by hole/opening geometry:
-    '0' has a tall central hole (>=60% height), '9' an upper hole, '6' a lower hole, and an open '5' has a blank lower-left."""
-    (first, top), (second, runner) = sorted(scores.items(), key=lambda item: -item[1])[:2]
+    """Resolve close ties (<0.12 margin, or <0.2 below 0.8) of the best digit with the next best of those it is taken for, {0, 9}, {0, 6}, {5, 6}, or {6, 8}, by hole/opening geometry:
+    '0' has a tall central hole (>=60% height), '9' an upper hole, '6' a lower hole and a blank upper-right, and an open '5' has a blank lower-left."""
+    first = max(scores, key=lambda digit: scores[digit])
+    second = max({"0": "69", "5": "6", "6": "058", "8": "6", "9": "0"}.get(first, first), key=lambda digit: scores.get(digit, 0.0))
+    top, runner = scores[first], scores.get(second, 0.0)
     pair = {first, second}
-    if top - runner >= 0.12 or runner < MIN_SCORE or pair not in ({"0", "9"}, {"0", "6"}, {"5", "6"}):
+    if first == second or top - runner >= (0.12 if top >= 0.8 else 0.2) or runner < MIN_SCORE:
         return None
     height, width = mask.shape
     holes = _hole_shapes(mask)
@@ -509,6 +512,10 @@ def _by_shape(mask: np.ndarray, scores: dict[str, float]) -> str | None:
         rows = mask[int(0.45 * height) : int(0.75 * height)]
         blank = rows.any(axis=1) & ~rows[:, : max(1, int(0.4 * width))].any(axis=1)
         return "5" if blank.sum() >= 0.15 * height else None
+    if pair == {"6", "8"} and len(holes) == 1 and holes[0][1] > 0.55:
+        rows = mask[int(0.25 * height) : int(0.55 * height)]
+        blank = rows.any(axis=1) & ~rows[:, int(0.6 * width) :].any(axis=1)
+        return "6" if blank.any() else None
     return None
 
 
@@ -518,9 +525,12 @@ def _read_glyph(glyph: _Glyph, region: np.ndarray, bank: Bank) -> tuple[str | No
     label, score, margin = classify(canvas, bank, narrow=_narrow(glyph))
     if glyph.stray and label in ("/", "\\"):
         return None, score, canvas
-    if score < 0.9 and (label in ("0", "5", "6", "9") or label is None) and not _narrow(glyph):
+    if score < 0.9 and (label in ("0", "5", "6", "8", "9", "B") or label is None) and not _narrow(glyph):
         scores = _digit_scores(canvas, bank)
         shaped = _by_shape(glyph.mask, scores)
+        if shaped == "6" and (label != "6" or margin < MIN_MARGIN) and max("0589", key=lambda digit: scores.get(digit, 0.0)) == "8":
+            # Only its opening tells it from an 8, the templates do not: not sure, since print so small still gains from enlarging (`survey` counts from 0.8 on).
+            return shaped, min(scores[shaped], 0.79), canvas
         if shaped is not None:
             return shaped, scores[shaped], canvas
     if label is None or score < 0.8 or margin < MIN_MARGIN:

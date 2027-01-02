@@ -1,4 +1,4 @@
-"""Frozen glyph templates and font widths: templates used for measure numbers, frets, time signatures, tuplet digits, and tuning letters are pre-rendered into resources/glyphs.npz.
+"""Frozen glyph templates and font widths: templates used for measure numbers, frets, time signatures, tuplet digits, tuning letters, and the capo label are pre-rendered into resources/glyphs.npz.
 
 These templates were originally rendered at runtime from local system fonts (Times, Cambria, Segoe UI, ...), causing recognition accuracy to vary across machines (especially macOS) when fonts are missing.
 Pre-storing them ensures every machine uses the exact same template set for consistent results. Run `python -m video2score glyphs` on a Windows machine with all required fonts installed to regenerate it;
@@ -26,7 +26,7 @@ def _frozen() -> dict[str, np.ndarray] | None:
 
 
 def frozen_bank(name: str, numeric: bool = False) -> tuple | None:
-    """Load a saved template bank as ((label, 20x12 image), ...); return None if the file or bank is missing."""
+    """Load a saved template bank as ((label, image), ...); return None if the file or bank is missing."""
     data = _frozen()
     if data is None or f"{name}_labels" not in data:
         return None
@@ -37,7 +37,7 @@ def frozen_bank(name: str, numeric: bool = False) -> tuple | None:
 
 def build() -> dict[str, int]:
     """Render every template bank using local system fonts and write them to glyphs.npz; return the count per bank."""
-    from video2score.marks import _letter_bank_from_fonts
+    from video2score.marks import _capo_bank_from_fonts, _letter_bank_from_fonts
     from video2score.ocr import _generic_bank_from_fonts
     from video2score.rhythm import _tuplet_bank_from_fonts
     from video2score.tab import _tab_bank_from_fonts
@@ -49,6 +49,7 @@ def build() -> dict[str, int]:
         "tuplet": _tuplet_bank_from_fonts(),
         "signature": _signature_bank_from_fonts(),
         "letters": _letter_bank_from_fonts(),
+        "capo": _capo_bank_from_fonts(),
     }
     arrays: dict[str, np.ndarray] = {}
     for name, bank in banks.items():

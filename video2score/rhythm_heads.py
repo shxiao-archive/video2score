@@ -83,6 +83,40 @@ def _noteheads(ink: np.ndarray, spacing: float, left_bar: int, right_bar: int, s
     return sorted(heads)
 
 
+def _slit(darkness: np.ndarray, x: float, y: float, spacing: float) -> bool:
+    """Whether a head that passes for solid holds a small enclosed opening: a half or whole note drawn with a broad pen.
+    A ledger line through the middle parts the opening and fills it with gray, so it is judged against the black of the head itself."""
+    x0, y0 = max(0, int(x - 0.9 * spacing)), max(0, int(y - 0.6 * spacing))
+    box = darkness[y0 : int(y + 0.6 * spacing) + 1, x0 : int(x + 0.9 * spacing) + 1]
+    if not box.size:
+        return False
+    count, labels, stats, _centroids = cv2.connectedComponentsWithStats((box < 0.6 * np.percentile(box, 90)).astype(np.uint8), connectivity=4)
+    height, width = box.shape
+    area = 0
+    for index in range(1, count):
+        left, top, wide, high, size = (int(value) for value in stats[index])
+        rows, columns = np.nonzero(labels == index)
+        if left > 0 and top > 0 and left + wide < width and top + high < height and np.hypot(columns + x0 - x, rows + y0 - y).mean() <= 0.53 * spacing:  # The space beside a head, shut in by an accidental, lies farther out
+            area += size
+    return area >= max(4.0, 0.05 * spacing**2)
+
+
+def _join_flanks(
+    darkness: np.ndarray, heads: list[tuple[float, float, bool]], stems: list[tuple[int, int, int]], spacing: float
+) -> list[tuple[float, float, bool]]:
+    """Join the two flanks of a whole note drawn with a broad pen, which pass for two solid heads around its opening. The heads of a second have their stem between them."""
+    joined: list[tuple[float, float, bool]] = []
+    for head in heads:
+        last = joined[-1] if joined else None
+        if last is not None and not (last[2] or head[2]) and 0.7 * spacing <= head[0] - last[0] <= 1.3 * spacing and abs(head[1] - last[1]) <= 0.5 * spacing:
+            x, y = (last[0] + head[0]) / 2.0, (last[1] + head[1]) / 2.0
+            if not any(last[0] - 0.5 * spacing <= stem[0] <= head[0] + 0.5 * spacing and stem[1] - spacing <= y <= stem[2] + spacing for stem in stems) and _slit(darkness, x, y, spacing):
+                joined[-1] = (x, y, True)
+                continue
+        joined.append(head)
+    return joined
+
+
 def _accidental_box(ink: np.ndarray, cx: float, cy: float, spacing: float) -> bool:
     """Reject natural-sign boxes whose filled hole mimics a hollow notehead (or whose thick bars adjacent to a staff line mimic a solid head):
     the left vertical extends upward and the right vertical extends downward as thin strokes totaling >= 2 Sp.

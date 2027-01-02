@@ -19,7 +19,7 @@ import cv2
 import numpy as np
 
 from video2score.images import read_gray
-from video2score.header import key_signature
+from video2score.header import _clef_end, key_signature
 from video2score.inkcheck import tab_digit_ink
 from video2score.measures import ABOVE_OVERLAP
 from video2score.rhythm import (
@@ -170,14 +170,14 @@ def job_bass(job_dir: Path) -> bool | None:
 
 
 def score_marks(job_dir: Path) -> Marks:
-    """Read opening score markings: tuning letters (measures/prefix.png), opening key signature, and tempo above the first measure.
+    """Read opening score markings: tuning letters (measures/prefix.png), opening key signature, and tempo and capo above the first measure.
 
     When clef and key signature are printed in a separate segment before a forward repeat barline, that segment is folded
     into prefix.png (measures._header_only) and the key is read from there. If the clef is cropped off-screen leaving only
     accidentals in prefix.png, require at least two accidentals (without a clef as witness, a single one could be an instrument-label stroke).
     """
     from video2score.header import _header_end, key_fifths
-    from video2score.marks import read_tempo, read_tuning
+    from video2score.marks import read_capo, read_tempo, read_tuning
 
     library = json.loads((job_dir / "measures.json").read_text(encoding="utf-8"))
     if not library:
@@ -220,6 +220,11 @@ def score_marks(job_dir: Path) -> Marks:
     spacing = float(first["spacing"])
     tempos = [found for image in images if image is not None and (found := read_tempo(image, top, unit, tuple(first["bars"][:2]))) is not None]
     above_path = job_dir / "measures" / "tempo.png"
+    texts = [image[: max(0, int(top))] for image in images if image is not None] + ([read_gray(above_path)] if above_path.is_file() else [])
+    capos = Counter(found for text in texts if text is not None and text.size and (found := read_capo(text)) is not None)
+    if capos:
+        marks.capo = capos.most_common(1)[0][0]
+        marks.tuning = marks.tuning and tuple(pitch + marks.capo for pitch in marks.tuning)
     if not tempos and above_path.is_file():
         # Tempo printed high above the staff and clipped by the measure crop: read the dedicated strip spanning the top edge (absent in legacy jobs), whose bottom overlaps the measure crop by ABOVE_OVERLAP Sp.
         above = read_gray(above_path)
@@ -717,7 +722,10 @@ def _read_measure(
         hooks = _vote_bends([hooked_bends(frame, tab, bank) for frame in frames], tab.spacing)
         out: list[tuple[int, ScoreMeasure]] = []
         for votes, found in _distinct(results, lambda result: tuple((e.duration, e.rest, bool(e.notes)) for e in result.events)):
-            notes = [_score_note(event, event.notes) for event in found.events]
+            notes = [
+                ScoreNote(Fraction(0), frets=list(event.notes), kind="eighth", grace=True) if event.small else _score_note(event, event.notes)
+                for event in found.events
+            ]
             _attacks(notes, letters, tab.spacing, trusted=letters[-1] if trusted else None)
             _attacks(notes, dots, tab.spacing, trusted=None, kinds=("staccato",))
             _vibrato_notes(notes, waves, tab.spacing)
@@ -774,8 +782,13 @@ def _read_measure(
     if start is None and key is not None and key[0] == opening:
         # System-header template missed, yet the opening key signature and a clef to its left are present: still a system start where bold T/A/B letters can be misread as 1/8.
         # Ignore a clef detected to the right of the key signature (background lines touching notes can mimic a clef); a clef is wider than 1 Sp, so an end within that of the key's is the header's own.
-        clef = _header_end_of(record, clean if clean is not None and clean.shape == image.shape else image)
+        opened = clean if clean is not None and clean.shape == image.shape else image
+        clef = _header_end_of(record, opened)
         start = clef if clef is not None and clef <= key[1] + staff.spacing else None
+        if start is None and abs(key[0]) >= 2:
+            # A measure number or other lettering right of the header may have been taken along: several accidentals behind a clef are proof enough.
+            clef = _clef_end(opened, list(staff.lines), staff.spacing, bars[0], bars[-1])
+            start = key[1] if clef is not None and clef < key[1] else None
     if key is None and clean is not None and opening is not None:
         # Cleaned image missed the key signature (sharp vertical strokes occasionally misalign during multi-frame averaging): accept the opening key if >50% of raw frames detect it.
         # Do not recover other keys this way, as an eighth note flush against the barline (stem + flag) can mimic a flat in raw frames.
@@ -850,7 +863,7 @@ def _read_measure(
             link=lambda known, added: link_added(image, known, added, staff.spacing),
         )
         for note in notes:
-            if note.frets and note.x is not None and note.staff_y is not None and all(fret.dead for fret in note.frets):
+            if note.frets and note.x is not None and note.staff_y is not None and (len(note.frets) == 1 or all(fret.dead for fret in note.frets)):
                 note.altered = sum(has_accidental(frame, staff, note.x, staff.top + note.staff_y * staff.spacing) for frame in frames) * 2 > len(frames)
         _slide_owners(image, staff, notes)
         _tie_arcs(frames, staff, notes)
@@ -1064,7 +1077,6 @@ def _content_starts(loaded: list[_LoadedMeasure]) -> list[int | None]:
 def _sticky_clef(item: _LoadedMeasure) -> int | None:
     """Handle sticky left-edge system headers where the first bar after a scroll/page turn emerges from underneath:
     an interior vertical line connects staff and TAB followed by a clef. Returns the column past the clef (ordinary system starts where the left barline itself is that vertical line are ignored)."""
-    from video2score.header import _clef_end
 
     image, staff, tab = item.clean if item.clean is not None else (item.images[0] if item.images else None), item.staff, item.tab
     if image is None or staff is None or tab is None:
@@ -1123,7 +1135,9 @@ def _inner_bar(image: np.ndarray, tab, left: int, right: int) -> int | None:
         else:
             groups.append([column])
     groups = [group for group in groups if not strum_arrow(image < 128, tab.top, tab.bottom, tab.spacing, int(np.mean(group)))]
-    thin = [group for group in groups if len(group) <= 4]
+    # A note stem runs on below the TAB, and a '1' on the top string or a bend arrow completes it to full height.
+    below = image[y1 + int(round(0.4 * tab.spacing)) : y1 + int(round(1.2 * tab.spacing))] < 128
+    thin = [group for group in groups if len(group) <= 4 and not (len(below) and below[:, group].any(axis=1).mean() >= 0.9)]
     return int(round(np.mean(thin[0]))) if thin else None
 
 
@@ -1181,7 +1195,7 @@ def _notes_from_heads(measures: list[ScoreMeasure], marks: Marks) -> None:
         if total != measure.meter or not measure.notes:
             continue
         strings = measure.strings
-        tuning = marks.tuning if marks.tuning and len(marks.tuning) == strings else standard_tuning(strings, marks.bass) or TUNINGS[4]
+        tuning = marks.tuning if marks.tuning and len(marks.tuning) == strings else marks.standard(strings) or TUNINGS[4]
         bass = marks.bass if marks.bass is not None else min(tuning) < 36
         neighbours = [
             fret

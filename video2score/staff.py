@@ -682,8 +682,8 @@ def _line_colours(colour: np.ndarray, gray: np.ndarray, line_rows: list[int], co
 
 def _with_line_ends(system: System, gray: np.ndarray, open_end: bool = False) -> System:
     """When staff lines terminate inside the frame, use both ends as system boundaries alongside barlines.
-    If background luminance changes outside the right end, it is the score box edge and the system continues past it:
-    still include it as a boundary (so the clipped cell aids tracking), but record it in `edge` so full observations take priority during synthesis.
+    A system closes with a barline. If its lines stop without one, or background luminance changes outside the right end, it is the score box edge and the system
+    continues past it: still include it as a boundary (so the clipped cell aids tracking), but record it in `edge` so full observations take priority during synthesis.
     `open_end`: when staff lines run all the way to the right image edge (e.g., final measure cut off before video ends), also mark the right edge as truncated."""
     bars = list(system.bars)
     reach = max(6.0, system.spacing)
@@ -693,8 +693,10 @@ def _with_line_ends(system: System, gray: np.ndarray, open_end: bool = False) ->
     edge = None
     if system.right < gray.shape[1] - 3:
         ends.append(system.right - 1)
-        if _frame_edge(gray, system, system.right - 1):
+        if _frame_edge(gray, system, system.right - 1) or not _closing_stroke(gray, system, system.right - 1):
             edge = system.right - 1
+    elif bars and system.right - bars[-1] <= reach and _box_frame(gray, system, bars[-1]):
+        edge = bars[-1]
     elif open_end:
         ends.append(system.right - 1)
         edge = system.right - 1
@@ -708,6 +710,32 @@ def _with_line_ends(system: System, gray: np.ndarray, open_end: bool = False) ->
 
 # Grayscale median difference (between rows within 1 Sp inside vs. outside the right line end) indicating a score-box edge rather than the end of the system.
 _EDGE_STEP = 10.0
+
+
+def _box_frame(gray: np.ndarray, system: System, x: int) -> bool:
+    """Return True if the "barline" at `x` next to the image border is the dark frame of the score box: unlike a closing barline it also runs on above and below the staves."""
+    reach = int(round(system.spacing))
+    if x - reach < 0 or x + 5 > gray.shape[1]:
+        return False
+    for first, last in ((system.top - 2 * reach, system.top - 0.5 * reach), (system.bottom + 0.5 * reach, system.bottom + 2 * reach)):
+        rows = slice(max(0, int(first)), max(0, int(last)))
+        beside, beyond = gray[rows, x - reach : x - 1], gray[rows, x + 1 : x + 5]
+        if not beside.size or float(np.median(np.median(beside, axis=1) - beyond.max(axis=1))) <= 3 * _EDGE_STEP:
+            return False
+    return True
+
+
+def _closing_stroke(gray: np.ndarray, system: System, x: int) -> bool:
+    """Return True if something upright runs down every staff at the right line end `x`, however faint, and stops with the staves: an undetected barline.
+    One staff is enough if it runs all the way down it a little before `x`: a picture over the other hides the barline there and draws the line ends out."""
+    reach = int(round(0.5 * system.spacing))
+
+    def upright(staff: Staff, left: int) -> float:
+        rows = [y for y in range(int(staff.top) + 1, int(staff.bottom)) if min(abs(y - line) for line in staff.lines) > 2]
+        inner = np.median(gray[rows, max(0, left - 2 * reach) : max(1, left)], axis=1)
+        return float((inner[:, None] - gray[rows, max(0, left) : x + reach + 1] > 12).mean(axis=0).max())
+
+    return min(upright(staff, x - reach) for staff in system.staves) >= 0.7 or max(upright(staff, x - 4 * reach) for staff in system.staves) >= 0.98
 
 
 def _frame_edge(gray: np.ndarray, system: System, x: int) -> bool:

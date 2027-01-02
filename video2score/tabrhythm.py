@@ -106,7 +106,7 @@ def read_tab_rhythm(
             match = None
         if match is not None:
             remaining.remove(match)
-        beams = _count_beams(horizontal, stem, spacing) or _count_flags(ink, horizontal, stem, spacing)
+        beams = _count_beams(horizontal, stem, spacing) or _count_flags(ink, stem, spacing)
         if beams:
             base = BASE[min(beams, 3)]
         else:
@@ -120,9 +120,14 @@ def read_tab_rhythm(
             # Stem extends out of the TAB interior, so a fret digit should be present but went unread.
             issues.append(f"x={stem.x} 有符干、TAB 数字没读到")
         events.append(Event(x=float(stem.x), duration=duration, dots=dots, beams=beams, notes=notes, strum=strum))
+    graces: list[Event] = []
     for group in remaining:
         if group.x <= bars[0] + 1.2 * spacing:
             continue  # Letters of the TAB clef
+        if all(note.small for note in group.notes) and any(0 < other.x - group.x <= 3.0 * spacing and not all(note.small for note in other.notes) for other in groups):
+            # A small number without a stem right before another note: a grace note.
+            graces.append(Event(x=group.x, duration=Fraction(0), notes=list(group.notes), small=True))
+            continue
         if not stems:
             # Unstemmed onset: whole note.
             events.append(Event(x=group.x, duration=Fraction(1, 1), notes=list(group.notes)))
@@ -132,6 +137,7 @@ def read_tab_rhythm(
     events.sort(key=lambda event: event.x)
     baseline = int(np.median([stem.bottom for stem in stems])) if stems else int(staff.bottom + 2.5 * spacing)
     _apply_tuplets(ink, events, baseline, bars, spacing)
+    events = sorted(events + graces, key=lambda event: event.x)
     return TabRhythm(events=events, meter=meter, signature_seen=signature is not None, issues=issues)
 
 
@@ -192,7 +198,7 @@ def _count_beams(horizontal: np.ndarray, stem: _Stem, spacing: float) -> int:
     return best
 
 
-def _count_flags(ink: np.ndarray, horizontal: np.ndarray, stem: _Stem, spacing: float) -> int:
+def _count_flags(ink: np.ndarray, stem: _Stem, spacing: float) -> int:
     """Count flags on an unbeamed note: short strokes curving up-right from the bottom of the stem and connected to it.
 
     Detached augmentation dots to the right of the stem are excluded.
@@ -200,17 +206,15 @@ def _count_flags(ink: np.ndarray, horizontal: np.ndarray, stem: _Stem, spacing: 
     reach = int(round(1.2 * spacing))
     y0, y1 = max(0, stem.bottom - int(round(1.6 * spacing))), min(ink.shape[0], stem.bottom + 2)
     x0, x1 = max(0, stem.x - 1), min(ink.shape[1], stem.x + reach)
-    window = (ink[y0:y1, x0:x1] & ~horizontal[y0:y1, x0:x1]).astype(np.uint8)
-    # Include the stem column itself so flags remain connected to it.
-    window[:, : min(3, window.shape[1])] |= ink[y0:y1, x0 : x0 + min(3, window.shape[1])]
+    # No beam reaches this stem: rows as wide as one belong to the foot of a flag, which hangs on the stem by them.
+    window = ink[y0:y1, x0:x1].astype(np.uint8)
     count, labels, _stats, _centroids = cv2.connectedComponentsWithStats(window, connectivity=8)
     stem_labels = set(np.unique(labels[:, 1 : min(3, window.shape[1])])) - {0}
     attached = np.isin(labels, list(stem_labels))
     column = max(3, int(round(0.3 * spacing))) + 1
     if column >= window.shape[1]:
         return 0
-    # The broad foot of one large flag has rows as wide as a beam, taken off above: they part no flags.
-    edges = np.flatnonzero(np.diff(np.concatenate(([0], ink[y0:y1, x0 + column].astype(np.int8), [0]))))
+    edges = np.flatnonzero(np.diff(np.concatenate(([0], window[:, column].astype(np.int8), [0]))))
     return min(sum(int(attached[first:end, column].sum()) >= 2 for first, end in zip(edges[::2], edges[1::2])), 3)
 
 
@@ -243,23 +247,25 @@ def _dot_before(ink: np.ndarray, horizontal: np.ndarray, previous: _Stem, stem: 
 def _dots(ink: np.ndarray, horizontal: np.ndarray, stem: _Stem, spacing: float, reach: float = 1.0) -> int:
     """Count augmentation dots to the right of `stem` above the baseline."""
     x0 = stem.x + max(2, int(round(0.15 * spacing)))
-    x1 = stem.x + int(round(reach * spacing))
+    near = int(round(reach * spacing)) - max(2, int(round(0.15 * spacing)))
+    x1 = x0 + near + int(round(0.5 * spacing))  # Room for a second dot, which stands right behind the first
     y0 = stem.bottom - int(round(1.6 * spacing))
     y1 = stem.bottom + int(round(0.3 * spacing))
     patch = (ink & ~horizontal)[max(0, y0) : max(0, y1), max(0, x0) : max(0, x1)]
     if patch.size == 0:
         return 0
     count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(patch.astype(np.uint8), connectivity=8)
-    dots = 0
-    for index in range(1, count):
-        x, y, width, height, area = (int(value) for value in stats[index])
+    dots: list[tuple[int, int]] = []
+    for x, y, width, height, area in sorted(stats[1:].tolist()):
         if x == 0 or y == 0 or x + width >= patch.shape[1] or y + height >= patch.shape[0]:
             continue
         if not 0.12 * spacing <= max(width, height) <= 0.45 * spacing:
             continue
+        if x + width >= near and not any(x - right <= 0.35 * spacing and abs(y - top) <= 1 for right, top in dots):
+            continue
         if 0.6 <= width / max(1, height) <= 1.6 and area >= 0.5 * width * height:
-            dots += 1
-    return min(dots, 2)
+            dots.append((x + width, y))
+    return min(len(dots), 2)
 
 
 def _rests(
@@ -348,7 +354,7 @@ def _rests(
                 duration = Fraction(1, 4)
         if duration is not None:
             dots = _rest_dots(ink, x1, top + y0, spacing, taken)
-            duration *= Fraction(3, 2) if dots else 1
+            duration *= Fraction(7, 4) if dots > 1 else Fraction(3, 2) if dots else 1
             rests.append(Event(x=centre, duration=duration, rest=True, dots=dots))
             continue
         if 0.5 * spacing <= width <= 1.1 * spacing and 0.2 * spacing <= height <= 0.55 * spacing and fill >= 0.75:
@@ -370,22 +376,25 @@ def _touching(a: list[list[int]], b: list[list[int]], gap: int) -> bool:
 
 
 def _rest_dots(ink: np.ndarray, right: int, top: int, spacing: float, taken: list[tuple[float, float]]) -> int:
-    """Detect an augmentation dot to the upper-right of a rest."""
-    x0, x1 = right, right + int(round(0.8 * spacing))
+    """Count augmentation dots to the upper-right of a rest."""
+    near = int(round(0.8 * spacing))
+    x0, x1 = right, right + near + int(round(0.5 * spacing))  # Room for a second dot, which stands right behind the first
     y0, y1 = max(0, top - int(round(0.3 * spacing))), top + int(round(0.9 * spacing))
     patch = ink[y0:y1, x0:x1]
     if patch.size == 0:
         return 0
     count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(patch, connectivity=8)
-    for index in range(1, count):
-        x, y, width, height, area = (int(value) for value in stats[index])
+    dots: list[tuple[int, int]] = []
+    for x, y, width, height, _area in sorted(stats[1:].tolist()):
         if x == 0 or x + width >= patch.shape[1] or y + height >= patch.shape[0]:
             continue
         if any(a <= x0 + x <= b for a, b in taken):
             continue
+        if dots and not (x - dots[-1][0] <= 0.35 * spacing and abs(y - dots[-1][1]) <= 1) or not dots and x + width >= near:
+            continue
         if 0.12 * spacing <= max(width, height) <= 0.4 * spacing and 0.6 <= width / max(1, height) <= 1.6:
-            return 1
-    return 0
+            dots.append((x + width, y))
+    return min(len(dots), 2)
 
 
 def time_signature(
@@ -828,9 +837,9 @@ def _apply_tuplets(ink: np.ndarray, events: list[Event], baseline: int, bars: tu
         for j in range(i + 1, len(segments)):
             bx0, by, bx1 = segments[j]
             gap = bx0 - ax1
-            if used[j] or abs(by - ay) > 2 or not 0.4 * spacing <= gap <= 2.5 * spacing:
+            if used[j] or abs(by - ay) > max(2, 0.2 * spacing) or not 0.4 * spacing <= gap <= 2.5 * spacing:
                 continue
-            if min(ax1 - ax0, bx1 - bx0) < long and not all(_ticked(region, x, ay, spacing) for x in (ax0, bx1 - 1)):
+            if min(ax1 - ax0, bx1 - bx0) < long and not all(_ticked(region, x, y, spacing) for x, y in ((ax0, ay), (bx1 - 1, by))):
                 continue
             number = _tuplet_number(region, ax1, bx0, ay, spacing)
             if number is None:

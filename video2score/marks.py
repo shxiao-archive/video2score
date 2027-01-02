@@ -2,6 +2,7 @@
 
 - Tuning: in the opening prefix crop (`measures/prefix.png`), take the rightmost letter at each TAB line's y-coordinate (vertical text further left is the instrument name).
   Letters are matched against font-rendered templates, restricted to within 2 semitones of standard tuning (e.g., Drop D puts the lowest string at D1).
+- Capo: "Capo. fret 2" / "Capo 2" above measure 1: the word is matched as a whole (its small letters touch), then the number behind it is read.
 - Tempo: "♩ = 140" above measure 1: locate the equals sign (two stacked short horizontal bars) and read the digits to its right, skipping "c." / "ca." in "♩ = c. 100".
 """
 
@@ -74,6 +75,74 @@ def read_tuning(prefix: np.ndarray, tab_lines: list[float], standard: tuple[int,
             pitch = next(value for value in (pitch, open_string) if (value % 12 == _SEMITONES["D"]) == wide)
         tuning.append(pitch)
     return tuple(tuning)
+
+
+# Grid (width, height) the whole word "Capo" is scaled to. The printed word correlates 0.76 or more with it, any other text on the page below 0.3.
+_CAPO_GRID = (40, 20)
+
+
+@lru_cache(maxsize=1)
+def _capo_bank() -> tuple[tuple[str, np.ndarray], ...]:
+    """Templates of the word "Capo": frozen templates (resources/glyphs.npz), falling back to local fonts."""
+    from video2score.glyphs import frozen_bank
+
+    return frozen_bank("capo") or _capo_bank_from_fonts()
+
+
+def _capo_bank_from_fonts() -> tuple[tuple[str, np.ndarray], ...]:
+    from PIL import Image, ImageDraw, ImageFont
+
+    bank = []
+    for path in _font_paths():
+        try:
+            font = ImageFont.truetype(str(path), 64)
+        except OSError:
+            continue
+        canvas = Image.new("L", (420, 110), 0)
+        ImageDraw.Draw(canvas).text((20, 10), "Capo", fill=255, font=font)
+        word = np.array(canvas)
+        rows, columns = np.flatnonzero((word > 127).any(axis=1)), np.flatnonzero((word > 127).any(axis=0))
+        bank.append(("Capo", _fit_word(word[rows[0] : rows[-1] + 1, columns[0] : columns[-1] + 1])))
+    return tuple(bank)
+
+
+def _fit_word(darkness: np.ndarray) -> np.ndarray:
+    return cv2.resize(darkness.astype(np.float32), _CAPO_GRID, interpolation=cv2.INTER_AREA)
+
+
+def read_capo(region: np.ndarray) -> int | None:
+    """Read the capo fret from the text above the first measure ("Capo. fret 2", "Capo 2"); None if no capo is printed or its number is unreadable."""
+    ink = region < 128
+    count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
+    words: list[list] = []  # [left, top, right, bottom, pieces (x, y, width, height)]
+    for x, y, w, h in sorted(tuple(int(value) for value in stats[index][:4]) for index in range(1, count) if stats[index][cv2.CC_STAT_AREA] >= 3):
+        for word in words:
+            if x - word[2] <= max(1.0, 0.22 * max(h, word[3] - word[1])) and y < word[3] and y + h > word[1]:
+                word[:4] = [word[0], min(word[1], y), max(word[2], x + w), max(word[3], y + h)]
+                word[4].append((x, y, w, h))
+                break
+        else:
+            words.append([x, y, x + w, y + h, [(x, y, w, h)]])
+    for left, top, right, bottom, pieces in words:
+        if len(pieces) > 1 and pieces[-1][3] <= 0.35 * (bottom - top):
+            right = max(x + w for x, _y, w, _h in pieces[:-1])  # Period of the abbreviation
+        if bottom - top < 8 or not 1.4 <= (right - left) / (bottom - top) <= 2.9:
+            continue
+        shape = _fit_word(255 - region[top:bottom, left:right])
+        if max(_glyph_corr(shape, template) for _label, template in _capo_bank()) < 0.6:
+            continue
+        # 'p' hangs below the baseline by about a fifth of the word; digits stand on the baseline, as tall as the 'C'.
+        base = bottom - 0.22 * (bottom - top)
+        tall = base - top
+        standing = [word for word in sorted(words) if right <= word[0] <= right + 8 * tall and abs(word[3] - base) <= 0.18 * tall + 1]
+        for index, (x0, _y0, x1, _y1, digits) in enumerate(standing):
+            if index + 1 < len(standing) and standing[index + 1][0] - x1 <= 0.5 * tall:  # "11" stands wider apart than letters do
+                x1, digits = standing[index + 1][2], digits + standing[index + 1][4]
+            if len(digits) <= 2 and x1 - x0 <= 1.6 * tall and all(h >= 0.8 * tall for _x, _y, _w, h in digits):
+                text = _digit_text([ink[y : y + h, x : x + w] for x, y, w, h in digits])
+                if text is not None and 1 <= int(text) <= 12:
+                    return int(text)
+    return None
 
 
 def _letter_at(ink: np.ndarray, y: float, gap: float) -> tuple[np.ndarray, int] | None:
@@ -157,6 +226,20 @@ def read_tempo(image: np.ndarray, staff_top: float, spacing: float, bars: tuple[
             break
         if equals:
             break
+    tallest = 2.0
+    if equals is None:
+        # Handwritten bars run into each other at one end: a single blob right of the note, full across its top and bottom but not in between. The digits are larger, too.
+        for index in range(1, count):
+            x, y, w, h, _area = (int(value) for value in stats[index])
+            if not 0.8 * spacing <= w <= 1.8 * spacing or not 0.5 * spacing <= h <= 1.1 * spacing:
+                continue
+            if not any(0 <= x - left - width <= 2.5 * spacing and height >= 2.0 * spacing for left, _top, width, height, _size in stats[1:]):
+                continue
+            full = (labels[y : y + h, x : x + w] == index).mean(axis=1)
+            third = max(1, h // 3)
+            if min(full[:third].max(), full[-third:].max()) >= 0.8 and full[third : h - third].min(initial=1.0) <= 0.5:
+                equals, tallest = (x + w, y + h / 2.0), 3.0
+                break
     if equals is None:
         return None
     right, middle = equals
@@ -166,7 +249,7 @@ def read_tempo(image: np.ndarray, staff_top: float, spacing: float, bars: tuple[
         x, y, w, h, _area = (int(value) for value in stats[index])
         if x < right or x > right + 5.0 * spacing or abs(y + h / 2 - middle) > 0.6 * spacing:
             continue
-        if not 0.5 * spacing <= h <= 2.0 * spacing:
+        if not 0.5 * spacing <= h <= tallest * spacing:
             continue
         digits.append((x, x + w, index))
     if not digits:

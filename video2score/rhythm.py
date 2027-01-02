@@ -24,7 +24,7 @@ import numpy as np
 # Helpers moved to `rhythm_heads`; re-exported here to preserve existing import paths.
 from video2score.rhythm_heads import (  # noqa: F401
     _RING_ANGLES, _RING_COS, _RING_SIN, _TILT, _TILT_COS, _TILT_SIN, _X_ARMS, _X_BEYOND, _X_GAPS, _accent, _accidental_box,
-    _check_whole_heads, _crosses, _dot_past_flag, _dots, _fill_holes, _hollow_heads_on_stems, _ledger_dot, _ledgered, _line_rows, _longest_true_run,
+    _check_whole_heads, _crosses, _slit, _dot_past_flag, _dots, _fill_holes, _hollow_heads_on_stems, _join_flanks, _ledger_dot, _ledgered, _line_rows, _longest_true_run,
     _noteheads, _ring_score, _runs, _slashed_dot, _small_head, _staccato, _tip_dot, _touching_dot, _wedge, _without_foreign_dots,
     _x_head_center, _x_shaped,
 )
@@ -240,7 +240,7 @@ def _read_window(
     if thick:
         faint_stems = _drop_sweeps(beams, heads, faint_stems, spacing)[1]
         heads, stems = _drop_sweeps(beams, heads, stems, spacing)
-    heads = _check_whole_heads(ink, heads, stems, lines, spacing)
+    heads = _join_flanks(darkness, _check_whole_heads(ink, heads, stems, lines, spacing), stems, spacing)
     # A stem with no head at either end may be cut off from it by something drawn over the stem: the lower threshold bridges the cut.
     for index, (x, y0, y1) in enumerate(stems):
         whole = next((faint for faint in faint_stems if abs(faint[0] - x) <= 0.15 * spacing and faint[1] <= y0 - spacing and y1 <= faint[2]), None)
@@ -270,6 +270,8 @@ def _read_window(
             # X-heads initially detected as hollow have their true center 0.5 Sp further outward.
             outward = (0.0, 0.5 if event.stem_up else -0.5) if event.crossed or event.hollow else (0.0,)
             event.x_head = any(_x_shaped(ink, line_rows, event.x, event.head_y + shift * spacing, spacing) for shift in outward)
+            if not (event.hollow or event.x_head or event.beams) and _slit(darkness, event.x, event.head_y, spacing):
+                event.hollow, event.duration = True, 2 * event.duration
     _link_beams(solid, events, spacing)
     graces = [stem for stem in stems if _small_head(ink, stem, spacing)]
     height, width = ink.shape
@@ -1369,7 +1371,9 @@ def _apply_tuplets(
     thin = _flat_strokes(mask, spacing)
     for index in range(1, count):
         x, y, width, height, _area = (int(value) for value in stats[index])
-        if not 0.6 * spacing <= height <= 1.6 * spacing or not 0.35 * spacing <= width <= 1.2 * spacing:
+        # Handwritten faces draw them larger, which only a bracket with both its hooks can vouch for.
+        tall = height > 1.6 * spacing
+        if not 0.6 * spacing <= height <= 2.1 * spacing or not 0.35 * spacing <= width <= 1.2 * spacing:
             continue
         # Tuplet digits are taller than wide; roughly square shapes are slide slashes or other symbols.
         if width > 0.9 * height:
@@ -1413,6 +1417,8 @@ def _apply_tuplets(
             level = _bracket(ruled.astype(np.uint8), _flat_strokes(ruled, spacing), x, x + width, y, height, spacing)
             if level is not None and all(_hooked(ruled, end, y, height, above, spacing) for end in level):
                 span = level
+        if tall and (span is None or not all(_hooked(mask, end, y, height, above, spacing) for end in span)):
+            continue
         clear = label in "356" and score >= 0.6 and score - ranked[1][1] >= 0.05
         # Bold italic "3" scores lower against templates: relax threshold to 0.5 when centered directly over an isolated equal-duration beamed triple.
         clear = clear or (label == "3" and score >= 0.5 and score - ranked[1][1] >= 0.05 and _beamed_triple(events, cx, spacing))

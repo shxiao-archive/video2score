@@ -11,7 +11,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 from video2score.tabscore_model import (
     _ALTERS, _STEPS, DIVISIONS, TUNINGS, Marks, ScoreMeasure, ScoreNote, _measure_keys,
-    _rest_notes, _time, standard_tuning,
+    _rest_notes, _time,
 )
 from video2score.tabscore_tuning import _settle_dead_frets
 
@@ -47,7 +47,7 @@ def write_musicxml(
     measures = deepcopy(measures)
     marks = marks or Marks()
     strings = max((measure.strings for measure in measures), default=4)
-    tuning = tuning or marks.tuning or standard_tuning(strings, marks.bass) or TUNINGS[4]
+    tuning = tuning or marks.tuning or marks.standard(strings) or TUNINGS[4]
     keys = _measure_keys(measures, marks.key or 0)
     bass = marks.bass if marks.bass is not None else min(tuning) < 36
     name, program = ("Electric Bass", 34) if bass else ("Electric Guitar", 28)

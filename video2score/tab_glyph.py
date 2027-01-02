@@ -177,7 +177,49 @@ def _glyph_region(image: np.ndarray, staff: TabStaff) -> tuple[np.ndarray, list[
         left, right = max(0, hook.x0 - 2), min(region.shape[1], hook.x1 + 2)
         rows = slice(max(0, hook.y0 + top - y0 - 2), max(0, hook.y1 + top - y0 + 2))
         region[rows, left:right] = np.minimum(region[rows, max(0, left - 1)], region[rows, min(region.shape[1] - 1, right)])[:, None]
+    for x0, x1, top, bottom in _release_heads(region, [line - y0 for line in staff.lines], size):
+        region[top:bottom, x0:x1] = np.minimum(region[top:bottom, max(0, x0 - 1)], region[top:bottom, min(region.shape[1] - 1, x1)])[:, None]
     return region, [line - y0 for line in staff.lines], size
+
+
+def _release_heads(region: np.ndarray, lines: list[float], size: float) -> list[tuple[int, int, int, int]]:
+    """Boxes `(x0, x1, y0, y1)` covering the arrows that let a bend down onto a fret number: a solid triangle 0.3-0.6 glyph sizes wide whose point
+    touches the top of the number, which it would turn into another digit or a parenthesis, and the shaft above it row by row."""
+    runs = [_runs_of(row) for row in region >= 110]
+    found: dict[tuple[int, int], list[tuple[int, int, int, int]]] = {}
+    for line in lines:
+        bottom = int(round(line - 0.42 * size))
+        for top in range(max(1, int(round(line - 0.85 * size))), bottom - 2):
+            for x0, x1 in runs[top]:
+                if not 0.3 * size <= x1 - x0 <= 0.6 * size or (bottom, x0) in found or (bottom, x0 - 1) in found or (bottom, x0 + 1) in found:
+                    continue
+                # Every row below is one run inside the run above; the last one before the number is at most three quarters as wide.
+                left, right = x0, x1
+                for row in runs[top + 1 : bottom + 1]:
+                    inside = [(a, b) for a, b in row if a >= left and b <= right]
+                    if len(inside) != 1:
+                        break
+                    left, right = inside[0]
+                else:
+                    if right - left > 0.75 * (x1 - x0) or abs(left + right - x0 - x1) > 0.2 * size:
+                        continue
+                    boxes, middle = [(x0 - 1, x1 + 1, top - 1, bottom)], (x0 + x1 - 1) / 2.0
+                    for y in range(top - 1, -1, -1):
+                        near = [(a, b) for a, b in runs[y] if a - 2 <= middle <= b + 1 and b - a <= 0.25 * size]
+                        if near:
+                            middle = (near[0][0] + near[0][1] - 1) / 2.0
+                            boxes.append((near[0][0] - 1, near[0][1] + 1, y, y + 1))
+                        elif y < top - 2:  # The barbs of the head may spread over two rows
+                            break
+                    if len(boxes) > 0.3 * size or boxes[-1][2] == 0:  # The strip may start right above the head
+                        found[bottom, x0] = boxes
+    return [box for boxes in found.values() for box in boxes]
+
+
+def _runs_of(row: np.ndarray) -> list[tuple[int, int]]:
+    """Return the `(start, end)` of every inked run."""
+    edges = np.flatnonzero(np.diff(np.concatenate(([0], row.astype(np.int8), [0]))))
+    return list(zip(edges[::2].tolist(), edges[1::2].tolist()))
 
 
 @dataclass
@@ -274,7 +316,9 @@ def _glyphs(region: np.ndarray, lines: list[float], spacing: float, size: float 
     """Extract glyph-sized ink components near the string lines. `size` is the effective glyph height (`TabStaff.size`, floored at `spacing`)."""
     size = max(size, spacing)
     ink = (region >= 110).astype(np.uint8)
-    ink = _without_rings(ink, lines, size) if size > spacing else _without_ovals(ink, lines, spacing)
+    if size == spacing:
+        ink = _without_ovals(ink, lines, spacing)  # Before the rings: the end of an oval with a digit beside it passes for one
+    ink = _without_rings(ink, lines, size, size == spacing)
     # First erase stems and barlines: vertical lines longer than 1.1x glyph size (no single digit stroke is that tall).
     # Must happen before erasing string lines while stems are still unbroken across strings.
     tall = max(9, int(round(1.1 * size)))
@@ -302,6 +346,17 @@ def _glyphs(region: np.ndarray, lines: list[float], spacing: float, size: float 
     without_stems = cv2.subtract(ink, stems)
     cleaned = cv2.subtract(without_stems, long_runs & band)
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(cleaned, connectivity=8)
+    # An arc squeezed in between two strings joins the numbers of a chord on them: part them midway.
+    parted = False
+    for index in range(1, count) if size == spacing else ():
+        _x, y, width, height, _area = (int(value) for value in stats[index])
+        for upper, lower in zip(lines, lines[1:]):
+            if width > 1.3 * size and y <= upper - 0.3 * size and lower + 0.3 * size <= y + height:
+                row = int(round((upper + lower) / 2.0))
+                cleaned[row][labels[row] == index] = 0
+                parted = True
+    if parted:
+        count, labels, stats, _centroids = cv2.connectedComponentsWithStats(cleaned, connectivity=8)
     pieces: list[_Glyph] = []
     for index in range(1, count):
         x, y, width, height, area = (int(value) for value in stats[index])
@@ -411,11 +466,13 @@ def _part_brackets(ink: np.ndarray, strings: np.ndarray, lines: list[float], siz
                     ink[y + cut, x : x + width][mask[cut]] = 0
 
 
-def _without_rings(ink: np.ndarray, lines: list[float], size: float) -> np.ndarray:
-    """Erase thin circular rings around oversized digits (half/whole notes) on the raw ink image so the inner digit survives string erasure.
+def _without_rings(ink: np.ndarray, lines: list[float], size: float, stacked: bool = False) -> np.ndarray:
+    """Erase thin circular rings around digits (half/whole notes) on the raw ink image so the inner digit survives string erasure.
 
     A ring is a clean circle centered on a string line with radius 0.65–0.95 glyph sizes:
     >=90% inked along the circumference and mostly blank just outside it.
+    `stacked`: digits are small enough to stand on every string, so the parentheses of a held chord make a circle with the digits above and below them;
+    their strokes go on outside it, whereas a string line there is thin.
     """
     height, width = ink.shape
     angles = np.linspace(0.0, 2.0 * np.pi, 72, endpoint=False)
@@ -423,7 +480,7 @@ def _without_rings(ink: np.ndarray, lines: list[float], size: float) -> np.ndarr
     near = cv2.dilate(ink, np.ones((3, 3), np.uint8))
     outer = max(3, int(round(0.15 * size)))
 
-    def covered(image: np.ndarray, line: float, radius: float) -> np.ndarray:
+    def covered(image: np.ndarray, line: float, radius: float, angles: np.ndarray = angles) -> np.ndarray:
         """Fraction of circumference pixels inked for each column center on `line`; out-of-bounds samples count as blank."""
         ys = np.round(line + radius * np.sin(angles)).astype(int)
         xs = np.round(columns + radius * np.cos(angles)).astype(int)
@@ -434,12 +491,27 @@ def _without_rings(ink: np.ndarray, lines: list[float], size: float) -> np.ndarr
     ys, xs = np.mgrid[0:height, 0:width]
     for line in lines:
         radii = np.arange(0.65 * size, 0.95 * size, 1.0)
+        # To cover 90% of the circle, at most 7 of the 72 angles may miss, so 17 of any 24 must hit.
+        if max(covered(near, line, radius, angles[::3]).max() for radius in radii) < 17 / 24 - 1e-6:
+            continue
         cover = np.stack([covered(near, line, radius) for radius in radii])
         cover[np.stack([covered(ink, line, radius + outer) for radius in radii]) > 0.4] = 0.0
+        if stacked and cover.max() >= 0.9:
+            for arc in (angles[np.sin(angles) > 0.8], angles[np.sin(angles) < -0.8]):
+                cover[np.stack([np.minimum(covered(ink, line, radius + outer, arc), covered(ink, line, radius + outer + 2, arc)) for radius in radii]) > 0.1] = 0.0
         while cover.max() >= 0.9:
             index, column = np.unravel_index(int(cover.argmax()), cover.shape)
-            distance = np.hypot(ys - line, xs - column)
-            result[np.abs(distance - radii[index]) <= max(2.5, 0.1 * size)] = 0
+            # Dilated ink covers several neighbouring circles equally well: the ring is the middle one.
+            tied = np.argwhere(cover[:, : column + int(0.5 * size)] >= cover[index, column] - 1e-6)
+            radius, centre = np.interp(tied[:, 0].mean(), np.arange(len(radii)), radii), tied[:, 1].mean()
+            distance = np.hypot(ys - line, xs - centre)
+            inner = outside = max(2.5, 0.1 * size)
+            # A bold ring is thicker than that: take in every radius inked most of the way around.
+            while inner < 0.5 * radius and ink[np.abs(distance - radius + inner) <= 0.5].mean() > 0.6:
+                inner += 0.5
+            while outside < 0.5 * radius and ink[np.abs(distance - radius - outside) <= 0.5].mean() > 0.6:
+                outside += 0.5
+            result[(distance >= radius - inner) & (distance <= radius + outside)] = 0
             cover[:, max(0, column - int(size)) : column + int(size)] = 0.0
     return result
 
@@ -485,7 +557,7 @@ def _without_ovals(ink: np.ndarray, lines: list[float], spacing: float) -> np.nd
             slope = np.hypot(dy / tall, dx / wide) / radius  # How fast `radius` grows per pixel
             if result is ink:
                 result = ink.copy()
-            result[np.abs(radius - 1.0) / np.maximum(slope, 1e-6) <= max(1.6, 0.1 * spacing)] = 0
+            result[np.abs(radius - 1.0) / np.maximum(slope, 1e-6) <= max(1.6, 0.13 * spacing)] = 0
     return result
 
 
@@ -804,6 +876,12 @@ def _rejoin(
                 overlap = min(upper.x1, lower.x1) - max(upper.x0, lower.x0)
                 if overlap < 0.4 * min(upper.width, lower.width):
                     continue
+                # A slide, tie or bend arrow ending right under (or over) a whole digit: halves of one digit have its strokes running through the gap.
+                # Across 1-2 blank rows, which a faint digit may have itself, the whole one must sit right on its string, unless both together are too tall for a digit.
+                if not ink[upper.y1 : max(upper.y1, lower.y0), min(upper.x0, lower.x0) : max(upper.x1, lower.x1)].any(axis=1).all() and any(
+                    piece.height >= 0.75 * spacing and _on_string(piece, centres, spacing, 0.3 if gap > 2 or lower.y1 - upper.y0 > 1.25 * spacing else 0.1) is not None for piece in (upper, lower)
+                ):
+                    continue
                 pieces[i] = _union(upper, lower, ink)
                 pieces.pop(j)
                 merged = True
@@ -813,12 +891,12 @@ def _rejoin(
     return pieces
 
 
-def _on_string(piece: _Glyph, centres: list[float], spacing: float) -> int | None:
-    """Return the string index if a piece is at least ~0.6 spacings tall and centered within 0.3 spacings of a string line, else None."""
+def _on_string(piece: _Glyph, centres: list[float], spacing: float, off: float = 0.3) -> int | None:
+    """Return the string index if a piece is at least ~0.6 spacings tall and centered within `off` spacings of a string line, else None."""
     if piece.height < 0.6 * spacing:
         return None
     centre = (piece.y0 + piece.y1) / 2.0
-    near = [index for index, line in enumerate(centres) if abs(centre - line) <= 0.3 * spacing]
+    near = [index for index, line in enumerate(centres) if abs(centre - line) <= off * spacing]
     return near[0] if near else None
 
 
@@ -880,6 +958,9 @@ def classify(canvas: np.ndarray, bank: Bank, narrow: bool | None = None) -> tupl
 _CLEAR_MARGIN = 0.08
 # Two cluster centroids with correlation >= this value are treated as the same digit.
 _TWIN = 0.92
+# A cluster below `MIN_SCORE` takes an unclaimed digit from this many glyphs and this correlation on.
+_LEFTOVER = 5
+_LEFTOVER_SCORE = 0.55
 
 
 def _chamfer_decide(
@@ -974,6 +1055,7 @@ def adapted_tab_bank(
     # Assign most confident groups first, then less confident ones.
     claimed: list[tuple[str, np.ndarray, bool]] = []  # (digit, centroid, confident)
     own: list[tuple[str, np.ndarray]] = []
+    unsure: list[tuple[int, dict[str, float], np.ndarray, list[int]]] = []
     for indices in sorted(members.values(), key=lambda indices: -max(labelled[index][3] for index in indices)):
         best = max(indices, key=lambda index: labelled[index][3])
         total = sum(weights[index][0] for index in indices)
@@ -993,13 +1075,24 @@ def adapted_tab_bank(
         if chosen is None and top >= MIN_SCORE and _label in allowed:
             chosen = _label  # Another rasterization of a digit already claimed: its loops say so, and unlabeled it would be read by the other digits' shapes.
         if chosen is None:
+            unsure.append((total, scores, centroid, indices))
             continue
         sure = chosen == _label and margin >= _CLEAR_MARGIN
         for index in indices:
-            # Follow the group's label as long as this sub-cluster still reads as a digit.
-            if index == best or labelled[index][2] >= MIN_SCORE:
+            # Follow the group's label as long as this sub-cluster still reads as a digit, or has the loops of this one.
+            if index == best or labelled[index][2] >= MIN_SCORE or chosen in _HOLES.get(_holes(labelled[index][0] >= 0.5 * float(labelled[index][0].max())), ""):
                 claimed.append((chosen, labelled[index][0], sure))
                 own.append((chosen, labelled[index][0]))
+    # A face far from every template (handwriting) scores too low to claim its digits outright, so what is left over is told by elimination: drawn like
+    # a labeled cluster it is that digit, otherwise its best match nobody claimed. Its loops must fit, which keeps arcs and slide lines out.
+    for total, scores, centroid, indices in sorted(unsure, key=lambda item: -item[0]):
+        fitting = _HOLES.get(_holes(centroid >= 0.5 * float(centroid.max())), "2357")
+        alike, twin = max(((_shifted_corr(centroid, other), digit) for digit, other in own if digit in fitting), default=(0.0, ""))
+        top, digit = max((score, digit) for digit, score in scores.items() if digit in fitting)
+        if alike < _TWIN:
+            twin = digit if total >= _LEFTOVER and top >= _LEFTOVER_SCORE and all(digit != label for label, _other in own) else ""
+        if twin:
+            own.extend((twin, labelled[index][0]) for index in indices)
     return tuple(own) + bank
 
 

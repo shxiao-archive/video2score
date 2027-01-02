@@ -62,7 +62,7 @@ class ScoreNote:
     slide_owner: str | None = None
     # Whether a tie arc is visible on the staff between this note and the previous one (intra-measure only; None if indeterminate).
     tie_arc: bool | None = None
-    # Dead note (X) with an accidental printed to its left.
+    # An accidental is printed to its left (measured on single notes and dead notes).
     altered: bool = False
     # Slash in place of the frets: the previous chord struck again (`_link_ties` copies its frets).
     strum: bool = False
@@ -151,8 +151,15 @@ class Marks:
     tempo_estimated: bool = False
     # User-selected instrument: True for bass, False for guitar, None if unspecified (inferred from tuning/strings).
     bass: bool | None = None
+    # Printed capo fret: every open string sounds this many semitones higher than its tuning (0 = none).
+    capo: int = 0
     # Key signature was estimated by counting vertical strokes (no clef in prefix image); a positional reading from measure 1 is more reliable and replaces it in read_job.
     key_guessed: bool = False
+
+    def standard(self, strings: int) -> tuple[int, ...] | None:
+        """Standard tuning for this instrument, raised by the capo."""
+        found = standard_tuning(strings, self.bass)
+        return found and tuple(pitch + self.capo for pitch in found)
 
 
 def standard_tuning(strings: int, bass: bool | None = None) -> tuple[int, ...] | None:

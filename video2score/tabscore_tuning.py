@@ -6,7 +6,7 @@ Re-exported by tabscore.
 from __future__ import annotations
 
 from collections import Counter
-from video2score.tabscore_model import _STEPS, TUNINGS, Marks, ScoreMeasure, _measure_keys, standard_tuning
+from video2score.tabscore_model import _STEPS, TUNINGS, Marks, ScoreMeasure, _measure_keys
 
 
 # Key-change validation: minimum number of single notes unaffected by the key change required on a string to establish its baseline.
@@ -78,7 +78,7 @@ def _settle_dead_frets(measures: list[ScoreMeasure], tuning: tuple[int, ...], ke
                     ]
                     # Accidentals carry through the end of the measure: an earlier X at the same height with a printed accidental also applies.
                     natural = any(
-                        other.altered and other.staff_y is not None and abs(other.staff_y - note.staff_y) < 0.3
+                        other.altered and all(item.dead for item in other.frets) and other.staff_y is not None and abs(other.staff_y - note.staff_y) < 0.3
                         for other in measure.notes[: index + 1]
                     )
                     guess = same[0] if same else _fret_from_head(note.staff_y, fret.string, tuning, fifths, bass, dead=True, natural=natural)
@@ -158,7 +158,7 @@ def tuning_from_heads(measures: list[ScoreMeasure], marks: Marks) -> tuple[int, 
     if marks.key is None or not measures:
         return None
     strings = max(measure.strings for measure in measures)
-    standard = standard_tuning(strings, marks.bass)
+    standard = marks.standard(strings)
     if standard is None:
         return None
     bass = marks.bass if marks.bass is not None else min(standard) < 36
@@ -173,9 +173,13 @@ def tuning_from_heads(measures: list[ScoreMeasure], marks: Marks) -> tuple[int, 
         tuning were genuinely a semitone lower, all seven scale degrees would appear and ~2/7 would have diatonic pitch+1.
         Conversely, the notes 1 semitone higher (unsharpened) would have to be flat accidentals under the lowered tuning,
         yet some of them have diatonic pitch-1 (Cb, Fb). Both signals must be clear; sparse pitch sets (e.g., pentatonic
-        basslines) remain indeterminate and keep the raw vote.
+        basslines) remain indeterminate, unless the accidentals themselves are seen: printed in front of most notes that
+        voted for the lower tuning and hardly any of the notes a semitone above it.
         """
-        gaps = [(off - (low if string == strings else shift), written, fifths) for string, off, written, fifths in heads]
+        low_signs, high_signs = ([sign for string, off, *_rest, sign in heads if off - (low if string == strings else shift) == gap] for gap in (0, 1))
+        if min(len(low_signs), len(high_signs)) >= _TUNE_SAMPLES and sum(low_signs) >= 0.8 * len(low_signs) and sum(high_signs) <= 0.1 * len(high_signs):
+            return True
+        gaps = [(off - (low if string == strings else shift), written, fifths) for string, off, written, fifths, _sign in heads]
         chosen = [natural(written + 1, fifths) for gap, written, fifths in gaps if gap == 0]
         above = [natural(written - 1, fifths) for gap, written, fifths in gaps if gap == 1]
         return (
@@ -186,9 +190,12 @@ def tuning_from_heads(measures: list[ScoreMeasure], marks: Marks) -> tuple[int, 
         )
 
     votes: list[Counter] = [Counter() for _ in range(strings)]
-    heads: list[tuple[int, int, int, int]] = []  # (string, semitone offset, written notehead pitch, key fifths)
+    heads: list[tuple[int, int, int, int, bool]] = []  # (string, semitone offset, written notehead pitch, key fifths, accidental in force)
     for measure, fifths in zip(measures, _measure_keys(measures, marks.key)):
+        signed: list[float] = []  # Notehead heights with an accidental, which stays in force to the end of the measure
         for note in measure.notes:
+            if note.altered and note.staff_y is not None:
+                signed.append(note.staff_y)
             # Single notes only: chord noteheads cannot be unambiguously paired to strings; skip ties, grace notes, and dead notes.
             if note.rest or note.grace or note.tie_from_previous or note.staff_y is None or len(note.frets) != 1:
                 continue
@@ -198,7 +205,7 @@ def tuning_from_heads(measures: list[ScoreMeasure], marks: Marks) -> tuple[int, 
             written = _written_from_head(note.staff_y, fifths, bass)
             off = written - 12 - fret.fret - standard[fret.string - 1]
             votes[fret.string - 1][off] += 1
-            heads.append((fret.string, off, written, fifths))
+            heads.append((fret.string, off, written, fifths, any(abs(note.staff_y - y) < 0.3 for y in signed)))
     seen: dict[int, int] = {}
     for string, counter in enumerate(votes, start=1):
         ranked = counter.most_common(2) + [(0, 0)] * 2
@@ -236,7 +243,7 @@ def _check_heads(measures: list[ScoreMeasure], marks: Marks) -> None:
     if not measures:
         return
     strings = max(measure.strings for measure in measures)
-    tuning = marks.tuning or standard_tuning(strings, marks.bass) or TUNINGS[4]
+    tuning = marks.tuning or marks.standard(strings) or TUNINGS[4]
     bass = marks.bass if marks.bass is not None else min(tuning) < 36
     for measure, fifths in zip(measures, _measure_keys(measures, marks.key or 0)):
         found = []

@@ -197,7 +197,7 @@ def mark_arcs(image: np.ndarray, staff: TabStaff, notes: list[FretNote], bars: t
             if y1 - y0 < 3:
                 continue
             window = cleaned[y0:y1, left:right].astype(bool)
-            found = sorted(_arcs(window, side, spacing, min_width=0.8))
+            found = sorted(_arcs(window, side, spacing, min_width=0.8, stroke=0.28))
             for first_arc, second_arc in zip(found, found[1:]):
                 # A long arc whose apex crossed a string line was split into two halves: both broken ends sit at each half's deepest point
                 # (unlike two separate arcs whose ends curve back toward the string), so link the pair of notes straddling the gap.
@@ -948,17 +948,21 @@ def _trace(ink: np.ndarray, x: float, y: float, dx: float, dy: float, lines: Seq
     The trace ends where the curve does, turns back, or runs into something broader."""
     half, thick = max(3, int(round(0.2 * spacing))), max(3.0, 0.2 * spacing)
     upright, bent, turned = dy > dx, 0.0, 0  # How far it has turned (0-1), and where that was
+
+    def facing(dx: float, dy: float) -> float:
+        return float(np.arctan2(dy, dx)) + (2 * np.pi if upright and dy < 0 else 0.0)  # An upright curve ends level to the left, where the sign changes
+
     path: list[tuple[float, float, bool]] = []
     pieces: list[list[int]] = []  # Of each stretch without a gap: first and last + 1 index in `path`, gap before it
-    lost, offsets, heading = 3, np.arange(-half, half + 1), [float(np.arctan2(dy, dx))]
+    lost, offsets, heading = 3, np.arange(-half, half + 1), [facing(dx, dy)]
     bow = max(8, int(round(0.6 * spacing)))
-    while lost <= (0.6 * spacing if abs(dx) > abs(dy) else 0.8 * spacing if 0.1 < bent and upright else 3) and len(path) < 20 * spacing:
+    while lost <= (0.6 * spacing if abs(dx) > abs(dy) else 0.8 * spacing if 0.03 < bent and upright else 3 if upright else max(3, 0.25 * spacing)) and len(path) < 20 * spacing:
         if lost and len(heading) > bow:
             # Out of sight it goes on turning as before, until level.
-            angle = np.arctan2(dy, dx) + (heading[-1] - heading[-1 - bow]) / bow
+            angle = facing(dx, dy) + (heading[-1] - heading[-1 - bow]) / bow
             dx, dy = (float(np.cos(angle)), float(np.sin(angle))) if not upright or angle < np.pi else (-1.0, 0.0)
         x, y = x + dx, y + dy
-        columns, rows = np.round(x - dy * offsets).astype(int), np.round(y + dx * offsets).astype(int)
+        columns, rows = np.floor(x - dy * offsets + 0.5).astype(int), np.floor(y + dx * offsets + 0.5).astype(int)  # Not `np.round`: from a half it skips every other pixel
         if rows.min() < 0 or rows.max() >= ink.shape[0] or columns.min() < 0 or columns.max() >= ink.shape[1]:
             break
         path.append((x, y, abs(dy) >= abs(dx)))
@@ -966,15 +970,16 @@ def _trace(ink: np.ndarray, x: float, y: float, dx: float, dy: float, lines: Seq
             lost += abs(dx) > abs(dy)
             continue  # Ink of the string line says nothing about the curve, which does not run along it for long either
         edges = np.flatnonzero(np.diff(np.concatenate(([0], ink[rows, columns].astype(np.int8), [0]))))
-        runs = [((first + end - 1) / 2.0 - half, end - first) for first, end in zip(edges[::2], edges[1::2])]
+        centers = [((columns[first] + columns[end - 1]) / 2.0, (rows[first] + rows[end - 1]) / 2.0, end - first) for first, end in zip(edges[::2], edges[1::2])]
+        runs = [(dx * (row - y) - dy * (column - x), width) for column, row, width in centers]  # From the pixels themselves, which lie up to half a pixel off `(x, y)`
         shift, width = min(runs, key=lambda run: abs(run[0]), default=(0.0, 0))
-        # Nothing lies right above a level stretch; a stroke inside a number passes for one, but has more of the number over it.
+        # Nothing lies right above a level stretch on a string; a stroke inside a number passes for one, but has more of the number over it.
         first, last = max(0, int(y - 0.45 * spacing)), max(0, int(y - max(2.5, 0.12 * spacing)))
-        over = abs(dx) > 2 * abs(dy) and ink[first:last, int(round(x))].any() and not any(first - 2 <= line <= last + 2 for line in lines)
+        over = upright and abs(dx) > 2 * abs(dy) and ink[first:last, int(round(x))].any() and not any(first - 2 <= line <= last + 2 for line in lines)
         if not width or width > thick or abs(shift) > 0.5 * half + (lost <= 2) or over:
             lost += 1
             continue
-        if lost > 2:
+        if lost > (2 if abs(dy) >= abs(dx) else 0):  # Level, it ends at the blank around its number
             pieces.append([len(path) - 1, 0, lost])
         lost, pieces[-1][1] = 0, len(path)
         x, y = x - dy * shift, y + dx * shift
@@ -983,11 +988,11 @@ def _trace(ink: np.ndarray, x: float, y: float, dx: float, dy: float, lines: Seq
         length = float(np.hypot(x - back[0], y - back[1]))
         if length >= 2:
             dx, dy = (x - back[0]) / length, (y - back[1]) / length
-        heading.append(float(np.arctan2(dy, dx)))
+        heading.append(facing(dx, dy))
         turn = 1.0 - dy if upright else dy
         if turn >= bent:
             bent, turned = turn, len(path)
-        elif turn < bent - 0.35 or upright and dx > 0.2:
+        elif turn < bent - 0.35 or upright and dx > 0.2 and length >= 4:  # Over a shorter stretch a single column is a slope
             pieces = [[first, min(end, turned), gap] for first, end, gap in pieces if first < turned]
             break
     # What follows a gap for a moment only is a stroke of the number.
@@ -1006,6 +1011,21 @@ def _paint_over(image: np.ndarray, rows: slice, columns: slice, across: bool) ->
     else:
         beside = np.maximum(image[max(0, y0 - 1), x0:x1], image[min(image.shape[0] - 1, y1), x0:x1])[None, :]
     image[y0:y1, x0:x1] = np.maximum(image[y0:y1, x0:x1], beside)
+
+
+def _number_at(image: np.ndarray, line: float, x: float, reach: int, bars: tuple[int, int]) -> bool:
+    """True if the string line is blanked out on both sides of `x`, as it is around a number and not around a curve that crosses it."""
+    rows = image[max(0, int(round(line)) - 1) : int(round(line)) + 2].min(axis=0)
+    column = int(round(x))
+    sides = [rows[max(0, column - reach - 2) : max(0, column - reach)], rows[column + reach + 1 : column + reach + 3]]
+    string = float(np.median(rows[bars[0] : bars[1]]))
+    return string < 235 and all(side.size and float(side.min()) > (string + 255) / 2 for side in sides)
+
+
+def _ink_run(row: np.ndarray, x: int) -> int:
+    """Length of the run of ink in `row` that holds column `x`."""
+    blank = np.flatnonzero(~row)
+    return int(min(blank[blank > x], default=len(row)) - max(blank[blank < x], default=-1) - 1) if row[x] else 0
 
 
 def lift_bends(
@@ -1032,13 +1052,31 @@ def lift_bends(
                 continue
             found.append((tip_x, amount, tip_x - 0.5 * spacing, 0))
             continue
-        path = _trace(ink, max(0, int(tip_x) - side) + float(near.mean()), neck, 0.0, 1.0, staff.lines, spacing)
+        # The line of a release may come down beside the shaft already: the shaft is right below the tip.
+        near = min((run.mean() for run in np.split(near, np.flatnonzero(np.diff(near) > 1) + 1)), key=lambda x: abs(max(0, int(tip_x) - side) + x - tip_x))
+        path = _trace(ink, max(0, int(tip_x) - side) + float(near), neck, 0.0, 1.0, staff.lines, spacing)
         if pale and (not path or path[-1][1] < staff.top - 0.8 * spacing):
             continue  # Lettering above the TAB (a bold "mf"): no shaft comes down from it
         # A released bend runs on from the tip and comes down to a second arrowhead.
         down = _trace(ink, tip_x + 0.3 * spacing, tip_y + 1, 1.0, 0.0, staff.lines, spacing)
         released = down and down[-1][2] and down[-1][1] - tip_y >= 0.8 * spacing
-        for x, y, steep in path + (down if released else []):
+        beside = np.flatnonzero(np.diff(np.concatenate(([0], ink[min(neck, len(ink) - 1), int(tip_x + 0.2 * spacing) : int(tip_x + spacing)].astype(np.int8), [0]))))
+        if not released and len(beside):
+            # A quick release turns down at once, too sharply to follow from the tip: pick its line up beside the shaft, mirrored, as it leans the other way.
+            start = int(tip_x + 0.2 * spacing) + (beside[0] + beside[1] - 1) / 2.0
+            down = [(image.shape[1] - 1 - x, y, steep) for x, y, steep in _trace(ink[:, ::-1], image.shape[1] - 1 - start, neck, 0.0, 1.0, staff.lines, spacing)]
+            # It ends at its arrowhead, and not in the number that one points at.
+            ahead = [(down[-1][0], down[-1][1] + step, True) for step in range(1, int(0.3 * spacing) + 1)] if down else []
+            head = next((index for index, (x, y, _steep) in enumerate(down + ahead) if y < len(ink) and min(abs(y - line) for line in staff.lines) > 2 and _ink_run(ink[int(round(y))], int(round(x))) > max(3, 0.2 * spacing) + 1), None)
+            down = down[:head]
+            released = head is not None and down and down[-1][1] - tip_y >= 0.8 * spacing
+            if released:
+                _paint_over(out, slice(tip_y - 2, neck + 1), slice(int(tip_x), int(start) + reach + 1), True)
+        curve = path + (down if released else [])
+        numbers = [line for line in staff.lines if any(steep and abs(y - line) <= (0.5 * spacing if (x, y, steep) == path[-1] else 1) and _number_at(image, line, x, reach, bars) for x, y, steep in curve)]
+        for x, y, steep in curve:
+            if any(abs(y - line) <= 0.5 * spacing for line in numbers):
+                continue  # The curve is hidden behind a number there: what was followed is its '1'
             row, column = int(round(y)), int(round(x))
             if steep:
                 _paint_over(out, slice(row, row + 1), slice(column - reach, column + reach + 1), True)
@@ -1048,6 +1086,8 @@ def lift_bends(
         for x, tip, step in [(tip_x, tip_y - 1, 1)] + ([(down[-1][0], int(down[-1][1] + 0.6 * spacing), -1)] if released else []):
             for index in range(neck - tip_y + 1):
                 row, wide = tip + step * index, 1 + 0.28 * spacing * index / (neck - tip_y)
+                if step < 0 and row > min((line for line in staff.lines if line > down[-1][1] + 0.3 * spacing), default=np.inf) - 0.4 * spacing:
+                    continue  # Already in the number it points at
                 _paint_over(out, slice(row, row + 1), slice(int(round(x - wide)), int(round(x + wide)) + 1), True)
         string = 1 + int(np.argmin([abs(path[-1][1] - line) for line in staff.lines])) if path and not path[-1][2] else 0
         found.append((tip_x, amount, path[-1][0] if path else tip_x - 0.5 * spacing, string))

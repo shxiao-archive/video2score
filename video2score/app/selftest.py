@@ -90,7 +90,7 @@ def selftest() -> int:
         checks.append("页面")
     finally:
         app.server.shutdown()
-    for name in ("generic", "tab", "tuplet", "signature", "letters"):
+    for name in ("generic", "tab", "tuplet", "signature", "letters", "capo"):
         assert frozen_bank(name) is not None, f"glyphs.npz 里缺少冻结的字形模板：{name}"
     checks.append("字形模板")
     _check_download_libraries()

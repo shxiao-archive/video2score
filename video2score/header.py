@@ -432,7 +432,7 @@ def _tall_flats(strokes: list[tuple[int, int, int, int]], ink: np.ndarray, start
     count = right = 0
     last = start
     for x, y, w, h in strokes:
-        if x < start or not 3.2 * spacing <= h <= 3.75 * spacing or w > 0.35 * spacing:
+        if x < start or not 3.2 * spacing <= h <= 3.75 * spacing or w > 0.45 * spacing:
             continue
         if x - last > (1.4 if count else 2.5) * spacing or count >= len(steps):
             break
@@ -543,8 +543,8 @@ def _clef_end(image: np.ndarray, lines: list[float], spacing: float, x0: int, x1
     ink = cv2.subtract(ink, cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, max(5, int(round(1.5 * spacing)))), np.uint8)))
     ink = cv2.subtract(ink, cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((int(round(3.5 * spacing)), 1), np.uint8)))
     segments = _segments(ink.sum(axis=0) > 0, max(1, int(round(0.3 * spacing))))
-    # Discard 1-2 px vertical slivers left behind by imperfect barline erasure, and what is left of the bars up to `origin`.
-    segments = [(a, b) for a, b in segments if b - a >= 0.3 * spacing and b > origin + 2]
+    # Discard 1-2 px vertical slivers left behind by imperfect barline erasure, and what is left of the bars up to `origin` and of their blurred flank.
+    segments = [(a, b) for a, b in segments if b - a >= 0.3 * spacing and b > origin + max(2, 0.5 * spacing)]
     if not segments:
         return None
     a, b = segments[0]

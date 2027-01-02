@@ -19,9 +19,9 @@ from video2score.ocr import _font_paths, fit_gray
 
 # These symbols moved to submodules; re-export them here so existing import paths keep working.
 from video2score.tab_glyph import (  # noqa: F401
-    _CLEAR_MARGIN, _EXTRA, _TWIN, MIN_MARGIN, MIN_SCORE, _Glyph, Bank, BendHook, FretNote, Onset, TabStaff,
+    _CLEAR_MARGIN, _EXTRA, _LEFTOVER, _LEFTOVER_SCORE, _TWIN, MIN_MARGIN, MIN_SCORE, _Glyph, Bank, BendHook, FretNote, Onset, TabStaff,
     _chamfer_decide, _circle_digit, _claim, _cluster, _columns, _digit_scores, _distinct, _end_height, _glyph_region, _glyphs, _keep_brackets,
-    _large_digits, _longest_run, _on_string, _open_circle, _part_brackets, _part_stacked, _ranked, _rejoin, _render, _shifted_corr,
+    _large_digits, _longest_run, _on_string, _open_circle, _part_brackets, _part_stacked, _ranked, _rejoin, _release_heads, _render, _runs_of, _shifted_corr,
     _stem_link, _string_bands, _tab_bank_from_fonts, _through_line, _trim_line_stubs, _union, _unit_rows, _widen, _without_ovals, _without_rings,
     adapted_tab_bank, bend_hooks, classify, tab_bank,
 )
@@ -33,7 +33,7 @@ from video2score.tab_segment import (  # noqa: F401
 )
 from video2score.tab_marks import (  # noqa: F401
     _arc_ends, _arcs, _attach_slashes, _attack_letter, _bend_arrows, _bend_tips, _between_slide, _cut_arc, _deepest, _dot_pair, _exit_slide,
-    _flat_slash, _joined_sl, _legato_text, _lone_slash, _loose_exit, _m_shaped, _p_shaped, _paint_over, _period, _runs, _slung, _slung_ties, _stem_arcs,
+    _flat_slash, _ink_run, _joined_sl, _legato_text, _lone_slash, _loose_exit, _m_shaped, _number_at, _p_shaped, _paint_over, _period, _runs, _slung, _slung_ties, _stem_arcs,
     _trace, _waves, bass_attacks, legato_letters, drop_ghost_slides, ending_bracket, hooked_bends, lift_bends, loose_exits, mark_arcs, palm_spans, repeat_signs, staccato_dots, staff_attacks, vibratos,
 )
 
@@ -105,6 +105,9 @@ def read_frets(
         lone: list[tuple[_Glyph, str]] = []
         for group in _groups(row, typical, region, lines[string], bool(staff.size)):
             read = _read_group(group, region, string, bank, typical)
+            # The end of an arc or its two legs cut off by a string line cross like an 'X', but even a small one is larger, above all if its shape alone tells it (score 0.6).
+            least = min(0.6 * spacing, 0.8 * typical)
+            read = [note for note in read if not note.dead or any(max(glyph.width, glyph.height) >= (0.5 * spacing if note.score > 0.6 else least) for glyph in group if glyph.x0 <= note.x <= glyph.x1)]
             # No digits read, only 1–2 consistently sloped strokes (slashes are often split into upper/lower halves by a string line): a standalone slash.
             slashes = [_lone_slash(glyph, region, bank, typical) for glyph in group] if not read and len(group) <= 2 else []
             if slashes and slashes[0] is not None and all(slash == slashes[0] for slash in slashes):
@@ -213,8 +216,11 @@ def _read_group(
             read.append((glyph, slash, 0.0, np.zeros((20, 12), np.float32)))
             continue
         label, score, canvas = _read_glyph(glyph, region, bank)
-        # Two digits touching: wider than one digit is tall, but no taller. Together they may pass for a letter ("13" for 'B').
-        pair = _split_pair(glyph, region, bank, typical) if typical and not (label or "").isdigit() and label not in ("x", "X") and glyph.width >= typical and 0.85 * typical <= glyph.height <= 1.2 * typical else None
+        if glyph.stray and label in (None, "1", "7"):
+            read.append((glyph, None, score, canvas))  # The end of an arc or slide: no digit to look for
+            continue
+        # Two digits touching: wider than one digit is tall, or nearly so if they are narrow and read as nothing ("11"), but no taller. Together they may pass for a letter ("13" for 'B').
+        pair = _split_pair(glyph, region, bank, typical) if typical and not (label or "").isdigit() and label not in ("x", "X") and glyph.width >= (0.8 if label is None else 1.0) * typical and 0.85 * typical <= glyph.height <= 1.2 * typical else None
         if pair is not None:
             read.extend(pair)
             continue
@@ -288,9 +294,9 @@ def _read_group(
                 cut_label, cut_score, cut_canvas = _read_glyph(cut, region, bank)
                 if cut_label is not None and cut_label.isdigit() and cut_score >= 0.7:
                     glyph, label, score, canvas = cut, cut_label, cut_score, cut_canvas
-        if label is None and typical and glyph.width > 0.9 * typical:
+        if label is None and typical and glyph.width > (0.9 if score >= 0.8 else 0.7) * typical:
             # Slash fused with a digit ("\2", "5/"): split vertically if one half is a slash and the other reads as a digit.
-            pair = _split_slash(glyph, region, bank)
+            pair = _split_slash(glyph, region, bank) if glyph.width > 0.9 * typical else None
             if pair is not None:
                 read.extend(pair)
                 continue
@@ -302,7 +308,7 @@ def _read_group(
             # but immediately after a note with a full slash on its left half, attach the slash to the previous note
             # and leave the remainder unreadable (to be filled from the standard staff notehead if present).
             previous = read[-1][1] if read else None
-            prefix = _slash_prefix(glyph, typical) if previous is not None and (previous.isdigit() or previous == ")") else None
+            prefix = _slash_prefix(glyph, typical) if glyph.width > 0.9 * typical and previous is not None and (previous.isdigit() or previous == ")") else None
             if prefix is not None:
                 read.append(prefix)
                 read.append((glyph, None, score, canvas))
@@ -417,6 +423,10 @@ def _read_group(
                 for glyph, label in digits
             )
         ) or any(glyph is grace for glyph, _label in digits for grace in graces)
+        # Erasing stems takes the straight middle of a parenthesis with it and leaves an upright sliver on either side of the number.
+        posts = [glyph for glyph in group if typical and glyph.width < 0.15 * typical and glyph.height >= 0.75 * typical]
+        if any(0 <= note.left - post.x1 <= 0.35 * typical for post in posts) and any(0 <= post.x0 - note.right <= 0.35 * typical for post in posts):
+            note.paren = True
         if not notes:
             note.slide_in = leading
         notes.append(note)

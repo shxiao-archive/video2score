@@ -63,11 +63,28 @@ def arrange(slots: list[Slot], rows: Iterable[tuple[int, ...]] = ()) -> tuple[li
         for slot in slots:
             slot.number, slot.number_score = None, 0.0
         readings = {key: [None] * len(found) for key, found in readings.items()}
+    rows = list(rows)
+    chained = _count_along(slots, rows)
+    slips = Counter(slip[2] for slot in slots if slot.number is not None and (slip := _slip(slot.number, chained.get(slot.id, slot.number))))
+    if any(count >= 3 and int(digit) not in samples.keys() | learned for digit, count in slips.items()):
+        # A digit never learned reads as its learned neighbour (6 as 5): the counted numbers teach it.
+        samples = {}
+        for slot in slots:
+            _add_glyphs(samples, chained.get(slot.id, 0), readings[id(slot)])
+        readings = _heed_right(slots, _read_all(slots, adapted_bank(samples)))
+        _vote_all(slots, readings)
+    for slot in slots:
+        if slot.id in chained:
+            # What a slot read itself still tells a whole measure from a cut-off repeat of it.
+            own = slot.number_score if slot.number == chained[slot.id] else 0.0
+            slot.number, slot.number_score = chained[slot.id], max(own, _SURE_MERGE + 0.05)
+            readings[id(slot)] = [item if item is not None and item.number == slot.number else None for item in readings[id(slot)]]
     _heed_pinned(slots, readings)
-    settled = _agree_in_rows(slots, rows)
+    settled = _agree_in_rows(slots, rows) | chained.keys()
     proven = {slot.id: slot.number for slot in slots if slot.id in settled}
     slots, split = _split(slots, readings, settled)
     misread_first = _clear_late_first(slots) + _clear_twin_numbers(slots)
+    proven = _before_replays(slots) | proven
     # Reorder by number first so tracker duplicates become adjacent before merging.
     slots, moved, misread = _reorder(slots)
     slots, merged, cleared = _merge(slots)
@@ -478,6 +495,64 @@ def _heed_pinned(slots: list[Slot], readings: dict[int, list[Reading | None]]) -
         readings[id(slot)] = [item if item is not None and item.number == number else None for item in readings[id(slot)]]
 
 
+# Slots a run linked across screens must hold before its count outweighs what the single slots read.
+_CHAIN = 12
+
+
+def _count_along(slots: list[Slot], rows: Iterable[tuple[int, ...]]) -> dict[int, int]:
+    """Numbers by slot id for long runs of measures linked across screens: a score scrolling by less than a screen shows its last measures again
+    on the next row, so place after place the run is one count, and most of its readings must agree on where it starts.
+
+    A run that contradicts itself (one slot at two places, or several slots off by the same amount without one digit explaining it: a slot too many
+    or too few between), that fits on a single row, or whose readings do not reach a majority is left alone, and so are its ends beyond the first
+    and last slot read as counted."""
+    known = {slot.id: slot for slot in slots}
+    rests = {slot.id for slot in slots if is_multirest(slot.latest)}
+    beside: dict[int, set[tuple[int, int]]] = {}
+    longest = 0
+    for row in set(rows):
+        longest = max(longest, len(row))
+        for a, b in zip(row, row[1:]):
+            if a in known and b in known and a not in rests:
+                beside.setdefault(a, set()).add((b, 1))
+                beside.setdefault(b, set()).add((a, -1))
+    counted: dict[int, int] = {}
+    seen: set[int] = set()
+    for start in beside:
+        if start in seen:
+            continue
+        place, waiting, sound = {start: 0}, [start], True
+        while waiting:
+            here = waiting.pop()
+            for other, step in beside[here]:
+                if other not in place:
+                    place[other] = place[here] + step
+                    waiting.append(other)
+                sound = sound and place[other] == place[here] + step
+        seen |= place.keys()
+        length = max(place.values()) - min(place.values()) + 1
+        starts = Counter(known[key].number - at for key, at in place.items() if known[key].number is not None)
+        if not sound or length < max(_CHAIN, longest + 1) or not starts:
+            continue
+        first, votes = starts.most_common(1)[0]
+        read = {key: (known[key].number, first + at) for key, at in place.items() if known[key].number is not None}
+        shifted = {start for start, count in starts.items() if start != first and count > 1}
+        if 2 * votes <= starts.total() or any(
+            len(slips := {(_slip(number, due) or (0,))[1:] for number, due in read.values() if number - due == start - first}) > 1 or () in slips for start in shifted
+        ):
+            continue
+        agreed = [due for number, due in read.values() if number == due]
+        width = {number: known[key].latest.darkness.shape[1] for key, (number, due) in read.items() if number == due}
+
+        def joined(key: int, due: int) -> bool:
+            # A barline missed in between joins two measures, which carry the number of the first but stand next to what follows the second.
+            whole = known[key].latest
+            return known[key].number == due - 1 and abs(whole.darkness.shape[1] - width.get(due - 1, 0) - width.get(due, 0)) <= whole.spacing
+
+        counted |= {key: first + at for key, at in place.items() if min(agreed) <= first + at <= max(agreed) and not joined(key, first + at)}
+    return counted
+
+
 def _agree_in_rows(slots: list[Slot], rows: Iterable[tuple[int, ...]]) -> set[int]:
     """Within a single system row, adjacent measures increment by +1 (except across multirests). When >= 2 slots in a row
     agree on a consistent base number, fill unread slots and correct low-confidence (< `_SURE_MERGE`, uncorroborated) or
@@ -561,6 +636,8 @@ def _agree_in_rows(slots: list[Slot], rows: Iterable[tuple[int, ...]]) -> set[in
             slot = known.get(key)
             # Don't number slots that only have truncated observations; doing so would displace the full copy appearing later.
             if slot is None or all(item.cut for item in slot.observations):
+                if slot is not None and slot.number == number:
+                    settled.add(key)
                 continue
             if number < 1:
                 # Pickup/anacrusis measures before measure 1 aren't numbered; any reading there is a rehearsal mark or tempo digit.
@@ -742,6 +819,20 @@ def _off_the_end(slots: list[Slot], proven: Mapping[int, int | None]) -> dict[in
     """`proven` without the slots seen right of the last numbered slot in one frame: they follow it, whatever number their row was taken for."""
     last = next((slot for slot in reversed(slots) if slot.number is not None), None)
     return {slot.id: proven[slot.id] for slot in slots if slot.id in proven and not (last and _shown_before(last, slot))}
+
+
+def _before_replays(slots: list[Slot]) -> dict[int, int]:
+    """Unread slots shown before a repeat of measure `n` (a player winding back after the end), as slot id -> `n`: whatever precedes a measure
+    already shown was shown already too. The repeat must look like the measure holding its number, since a truncated 127 reads 12 as well."""
+    owners: dict[int, Slot] = {}
+    repeats = []
+    for slot in slots:
+        if slot.number is None:
+            continue
+        owner = owners.setdefault(slot.number, slot)
+        if owner.first_seconds + _LATE < slot.first_seconds and slot.number_score >= CONFIDENT and loosely_same(owner.latest, slot.latest):
+            repeats.append(slot)
+    return {slot.id: repeat.number for slot in slots if slot.number is None for repeat in repeats if _shown_before(slot, repeat)}
 
 
 def _drop_redundant(slots: list[Slot], proven: Mapping[int, int | None] = MappingProxyType({})) -> tuple[list[Slot], int]:
@@ -948,7 +1039,13 @@ def _merge(slots: list[Slot]) -> tuple[list[Slot], int, int]:
         sure = min(earlier.number_score, slot.number_score) >= _SURE_MERGE
         if near and ((confident and loosely_same(earlier.latest, slot.latest)) or sure):
             tail, whole = sorted((earlier, slot), key=lambda item: item.latest.left)
-            if not whole.glimpsed and _is_tail(tail.latest, whole.latest, edge):
+            full = whole.latest
+            if full.left <= edge + 3.0 * full.spacing:
+                # The whole one scrolled on to the left edge as well: a clearly narrower one is the tail, judged against the other at its widest.
+                (narrow, short), (wide, long) = sorted(((_widest(item), item) for item in (earlier, slot)), key=lambda item: item[0].darkness.shape[1])
+                if wide.darkness.shape[1] > narrow.darkness.shape[1] + full.spacing:
+                    tail, whole, full = short, long, wide
+            if not whole.glimpsed and _is_tail(tail.latest, full, edge):
                 # Mixing a left-cropped tail with a full measure during cleaning blurs or erases notes; mark it glimpsed so its pixels are skipped.
                 tail.glimpsed = True
             earlier.absorb(slot)
@@ -963,6 +1060,10 @@ def _merge(slots: list[Slot]) -> tuple[list[Slot], int, int]:
         cleared += 1
         result.append(slot)
     return result, merged, cleared
+
+
+def _widest(slot: Slot) -> Measure:
+    return max(slot.observations, key=lambda seen: seen.darkness.shape[1])
 
 
 def _is_tail(tail: Measure, whole: Measure, edge: int) -> bool:
